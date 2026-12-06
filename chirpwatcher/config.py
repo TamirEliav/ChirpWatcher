@@ -1,0 +1,110 @@
+"""Configuration: a YAML file merged over built-in defaults.
+
+Every key is optional; see ``config.example.yaml`` for documentation.
+"""
+from __future__ import annotations
+
+import copy
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+DEFAULTS: dict[str, Any] = {
+    "watch": {
+        "roots": [],                 # folders to scan (recursively)
+        "recursive": True,
+        "extensions": [".wav"],
+        "poll_seconds": 60,          # how often the watcher looks for new files
+        "settle_seconds": 10,        # skip files modified more recently than this
+        "report_every_minutes": 30,  # how often the watcher refreshes reports
+    },
+    "filenames": {
+        "format": "auto",            # auto | chirp | sap | regex
+        "regex": None,               # used when format == regex (named groups)
+        "datetime_format": None,     # strptime format for a (?P<datetime>...) group
+        "source": "auto",            # auto | prefix | suffix | folder | regex
+        "fallback_to_mtime": True,   # unparseable names: use file mtime
+    },
+    "output_dir": "output",
+    "resources": {
+        "priority": "below_normal",  # normal | below_normal | idle
+        "max_threads": 4,            # CPU threads for numpy/TensorFlow
+        "device": "auto",            # auto | cpu | gpu
+    },
+    "tier1": {
+        "band_hz": [500, 10000],     # band used for loudness/sound detection
+        "nfft": 512,
+        "hop": 256,
+        "threshold_db_above_floor": 12.0,  # sound = band energy this far above the noise floor
+        "min_syllable_ms": 10,
+        "min_gap_ms": 5,
+        "gate_min_sound_sec": 0.1,   # files with less sound than this skip Perch
+    },
+    "perch": {
+        "enabled": True,
+        "model": "perch_v2",         # perch_v2 | perch_v2_cpu | path to a SavedModel folder
+        "window_seconds": 5.0,
+        "hop_seconds": 5.0,          # < window_seconds for overlapping windows
+        "batch_size": 16,
+        "channel": "mean",           # mean | 0 | 1 ...
+        "target_labels": ["Taeniopygia guttata"],  # Perch class names used by the zero-shot score
+        "store_embeddings": True,
+    },
+    "song": {
+        "method": "auto",            # auto | zero_shot | trained
+        "head_path": None,           # default: <output_dir>/models/song_head.joblib
+        "threshold": 0.5,            # window is "song" when score >= threshold
+        "zero_shot_logit_offset": 0.0,  # added to the target logit before the sigmoid
+    },
+    "report": {
+        "day_start_hour": 0,         # a "day" starts at this local hour
+        "top_n_files": 30,
+    },
+}
+
+
+def _merge(base: dict, override: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+class Config(dict):
+    """Nested dict with attribute access for the top level and a few helpers."""
+
+    path: Path | None = None
+
+    @property
+    def output_dir(self) -> Path:
+        p = Path(os.path.expandvars(os.path.expanduser(self["output_dir"])))
+        if not p.is_absolute() and self.path is not None:
+            p = self.path.parent / p
+        return p
+
+    @property
+    def db_path(self) -> Path:
+        return self.output_dir / "chirpwatcher.sqlite"
+
+    @property
+    def head_path(self) -> Path:
+        hp = self["song"].get("head_path")
+        return Path(hp) if hp else self.output_dir / "models" / "song_head.joblib"
+
+
+def load_config(path: str | os.PathLike | None) -> Config:
+    data: dict = {}
+    if path is not None:
+        with open(path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+    cfg = Config(_merge(DEFAULTS, data))
+    cfg.path = Path(path).resolve() if path is not None else None
+    unknown = set(data) - set(DEFAULTS)
+    if unknown:
+        print(f"[config] warning: unknown top-level keys ignored: {sorted(unknown)}")
+    return cfg

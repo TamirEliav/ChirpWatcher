@@ -1,0 +1,26 @@
+# Conda environment for ChirpWatcher.
+#   conda env create -f environment.yml
+#   conda activate chirpwatcher
+#   pip install -e .
+name: chirpwatcher
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - numpy
+  - scipy
+  - pandas
+  - pyarrow
+  - pyyaml
+  - psutil
+  - plotly
+  - scikit-learn
+  - pytest
+  - pip
+  - pip:
+      # pip wheel bundles libsndfile, so it works even without `conda activate`.
+      - soundfile
+      # Perch (Google) ships as a TensorFlow SavedModel on Kaggle.
+      # Native Windows TensorFlow is CPU-only; GPU needs Linux/WSL2.
+      - tensorflow>=2.20
+      - kagglehub

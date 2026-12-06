@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+
+# Local config and outputs (paths, results, models)
+config.yaml
+output/
+models/
+*.sqlite
+*.sqlite-journal
+*.npz
+*.wav
+*.log
+
+.claude/settings.local.json

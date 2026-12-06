@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chirpwatcher"
+version = "0.1.0"
+description = "First-pass triage of Chirp/SAP bird recordings: data volume over time and Perch-based song detection."
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "pandas",
+    "soundfile",
+    "pyyaml",
+    "psutil",
+    "plotly",
+    "scikit-learn",
+]
+
+[project.optional-dependencies]
+perch = ["tensorflow>=2.20", "kagglehub"]
+
+[project.scripts]
+chirpwatcher = "chirpwatcher.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["chirpwatcher*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

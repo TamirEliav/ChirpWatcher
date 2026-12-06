@@ -1,0 +1,200 @@
+"""Discovery + processing of recordings (tiers 0-2)."""
+from __future__ import annotations
+
+import datetime as dt
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+
+from chirpwatcher import audio, features
+from chirpwatcher.db import Store
+from chirpwatcher.filenames import FilenameParser
+
+SKIP_SUFFIXES = (".tmp", ".part")
+
+
+# ---------------------------------------------------------------- tier 0 --
+def iter_audio_files(cfg) -> list[os.DirEntry]:
+    exts = tuple(e.lower() for e in cfg["watch"]["extensions"])
+    out: list[os.DirEntry] = []
+
+    def walk(d: str):
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    if e.is_dir(follow_symlinks=False):
+                        if cfg["watch"]["recursive"]:
+                            walk(e.path)
+                    elif e.name.lower().endswith(exts) and not e.name.lower().endswith(SKIP_SUFFIXES):
+                        out.append(e)
+        except OSError as err:
+            print(f"[scan] cannot read {d}: {err}")
+
+    for root in cfg["watch"]["roots"]:
+        walk(str(root))
+    return out
+
+
+def discover(cfg, store: Store, parser: FilenameParser) -> int:
+    """Register new/changed files (header metadata only). Returns count."""
+    known = store.known()
+    settle_before = time.time() - float(cfg["watch"]["settle_seconds"])
+    rows = []
+    for e in iter_audio_files(cfg):
+        try:
+            st = e.stat()
+        except OSError:
+            continue
+        if st.st_mtime > settle_before:
+            continue  # may still be written
+        path = os.path.normpath(e.path)
+        prev = known.get(path)
+        if prev and prev[0] == st.st_size and abs(prev[1] - st.st_mtime) < 1e-3:
+            continue
+        row = {"path": path, "size": st.st_size, "mtime": st.st_mtime, "error": None,
+               "source": None, "rec_time": None, "name_fmt": None,
+               "duration": None, "samplerate": None, "channels": None}
+        try:
+            p = parser.parse(path)
+            if p is None:
+                row["error"] = "unparseable filename"
+            else:
+                row.update(source=p.source, rec_time=p.time.isoformat(sep=" ", timespec="milliseconds"), name_fmt=p.fmt)
+            row.update(audio.info(path))
+        except Exception as err:
+            row["error"] = f"{type(err).__name__}: {err}"
+        rows.append(row)
+        if len(rows) >= 2000:
+            store.upsert_meta(rows)
+            rows = []
+    store.upsert_meta(rows)
+    return len(rows)
+
+
+# ------------------------------------------------------------- tiers 1+2 --
+class Processor:
+    def __init__(self, cfg, store: Store):
+        self.cfg, self.store = cfg, store
+        self.model = self.scorer = None
+        self.perch_enabled = bool(cfg["perch"]["enabled"])
+        self._emb_buf: list[tuple[str, np.ndarray, np.ndarray]] = []
+
+    def _ensure_model(self):
+        if self.model is None:
+            from chirpwatcher.perch import PerchModel
+            from chirpwatcher.song import SongScorer
+            t0 = time.time()
+            self.model = PerchModel(self.cfg["perch"]["model"], self.cfg["resources"]["device"])
+            self.scorer = SongScorer(self.cfg, self.model)
+            print(f"[perch] loaded {self.model.name} on {self.model.device} "
+                  f"({len(self.model.labels)} labels, scoring={self.scorer.method}) in {time.time() - t0:.1f}s")
+
+    def run(self, limit: int | None = None, progress: bool = True) -> dict:
+        todo = self.store.pending(self.perch_enabled, limit)
+        stats = {"files": 0, "t1": 0, "t2": 0, "skipped": 0, "errors": 0, "windows": 0, "seconds": 0.0}
+        if not todo:
+            return stats
+        if self.perch_enabled:
+            self._ensure_model()
+        t_start = time.time()
+        queue: list[dict] = []  # files waiting for a Perch batch
+        n_queued_windows = 0
+        bs = int(self.cfg["perch"]["batch_size"])
+
+        for i, (path, t1_done, t2_done) in enumerate(todo):
+            try:
+                x, sr = audio.load_mono(path, self.cfg["perch"]["channel"])
+                t1 = features.compute(x, sr, self.cfg["tier1"])
+                if not t1_done:
+                    self.store.save_t1(path, t1.as_row())
+                    stats["t1"] += 1
+                if self.perch_enabled and not t2_done:
+                    if t1.sound_sec < float(self.cfg["tier1"]["gate_min_sound_sec"]):
+                        self.store.save_t2(path, {"t2_skipped": 1, "t2_model": None, "n_windows": 0,
+                                                  "song_score_max": 0.0, "song_windows": 0,
+                                                  "song_sec": 0.0, "is_song": 0}, [])
+                        stats["skipped"] += 1
+                    else:
+                        from chirpwatcher.perch import SAMPLE_RATE, frame
+                        x32 = audio.resample(x, sr, SAMPLE_RATE)
+                        wins, starts = frame(x32, self.cfg["perch"]["window_seconds"],
+                                             self.cfg["perch"]["hop_seconds"])
+                        queue.append({"path": path, "t1": t1, "wins": wins, "starts": starts})
+                        n_queued_windows += len(wins)
+                        if n_queued_windows >= bs * 4:
+                            stats["t2"] += self._flush(queue, stats)
+                            queue, n_queued_windows = [], 0
+            except Exception as err:
+                self.store.set_error(path, f"{type(err).__name__}: {err}")
+                stats["errors"] += 1
+            stats["files"] += 1
+            if progress and (i + 1) % 100 == 0:
+                self.store.commit()
+                rate = (i + 1) / (time.time() - t_start)
+                print(f"  {i + 1}/{len(todo)} files  ({rate:.1f} files/s)", flush=True)
+
+        if queue:
+            stats["t2"] += self._flush(queue, stats)
+        self._write_embeddings()
+        self.store.commit()
+        stats["seconds"] = time.time() - t_start
+        return stats
+
+    def _flush(self, queue: list[dict], stats: dict) -> int:
+        allw = np.concatenate([q["wins"] for q in queue])
+        bs = int(self.cfg["perch"]["batch_size"])
+        embs, logits = [], []
+        for s in range(0, len(allw), bs):
+            e, l = self.model.infer(allw[s:s + bs])
+            embs.append(e)
+            logits.append(l)
+        emb = np.concatenate(embs)
+        lg = np.concatenate(logits)
+        scores = self.scorer.score(emb, lg)
+        stats["windows"] += len(allw)
+
+        thr = self.scorer.threshold
+        win_s = float(self.cfg["perch"]["window_seconds"])
+        k = 0
+        for q in queue:
+            n = len(q["wins"])
+            sc = scores[k:k + n]
+            rows = []
+            song_sec = 0.0
+            for j, (start, s) in enumerate(zip(q["starts"], sc)):
+                snd = features.sound_seconds_in(q["t1"], float(start), float(start) + win_s)
+                rows.append((j, float(start), float(s), snd))
+            # Song time = sound inside song windows (overlapping windows counted once).
+            song_mask = np.zeros_like(q["t1"].sound_mask)
+            ft = q["t1"].frame_times
+            for (_, start, s, _) in rows:
+                if s >= thr and ft.size:
+                    song_mask |= (ft >= start) & (ft < start + win_s) & q["t1"].sound_mask
+            if ft.size > 1:
+                song_sec = float(song_mask.sum() * np.median(np.diff(ft)))
+            n_song = int((sc >= thr).sum())
+            self.store.save_t2(q["path"], {
+                "t2_skipped": 0, "t2_model": self.scorer.tag, "n_windows": n,
+                "song_score_max": float(sc.max()), "song_windows": n_song,
+                "song_sec": song_sec, "is_song": int(n_song > 0),
+            }, rows)
+            if self.cfg["perch"]["store_embeddings"]:
+                self._emb_buf.append((q["path"], q["starts"], emb[k:k + n].astype(np.float16)))
+            k += n
+        if sum(len(b[1]) for b in self._emb_buf) >= 5000:
+            self._write_embeddings()
+        return len(queue)
+
+    def _write_embeddings(self):
+        if not self._emb_buf:
+            return
+        d = self.cfg.output_dir / "embeddings"
+        d.mkdir(parents=True, exist_ok=True)
+        paths = np.concatenate([[p] * len(s) for p, s, _ in self._emb_buf])
+        starts = np.concatenate([s for _, s, _ in self._emb_buf])
+        emb = np.concatenate([e for _, _, e in self._emb_buf])
+        name = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".npz"
+        np.savez_compressed(d / name, path=paths, start=starts, embedding=emb, model=self.scorer.tag)
+        self._emb_buf = []

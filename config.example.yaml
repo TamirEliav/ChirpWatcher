@@ -1,0 +1,58 @@
+# ChirpWatcher configuration. Copy to config.yaml and edit.
+# Every key is optional; the values shown are the defaults unless noted.
+
+watch:
+  roots:                       # folders to scan, recursively (REQUIRED)
+    - D:/data/birds/box1
+  recursive: true
+  extensions: [".wav"]
+  poll_seconds: 60             # watcher: look for new files this often
+  settle_seconds: 10           # ignore files modified in the last N seconds (still being written)
+  report_every_minutes: 30     # watcher: refresh HTML reports this often
+
+filenames:
+  # auto  : try Chirp, then SAP (then `regex` if given)
+  # chirp : [prefix_]<epoch_ms>_<YYYYMMDD>_<HHMMSS>_<mmm>[_suffix].wav
+  # sap   : <bird>_<excel_serial>.<ms_since_midnight>_<M>_<D>_<h>_<m>_<s>.wav
+  # regex : your own pattern with named groups (see README)
+  format: auto
+  regex: null
+  datetime_format: null        # strptime format when the regex has a (?P<datetime>...) group
+  source: auto                 # bird/box id from: auto | prefix | suffix | folder | regex
+  fallback_to_mtime: true      # unparseable names: use the file's modified time
+
+output_dir: output             # database, reports, embeddings, trained models
+
+resources:
+  priority: below_normal       # normal | below_normal | idle  (keep the recorder responsive)
+  max_threads: 4               # CPU threads for numpy/TensorFlow
+  device: auto                 # auto | cpu | gpu  (native Windows TensorFlow is CPU-only)
+
+tier1:                         # cheap signal features; also gates Perch
+  band_hz: [500, 10000]
+  nfft: 512
+  hop: 256
+  threshold_db_above_floor: 12.0
+  min_syllable_ms: 10
+  min_gap_ms: 5
+  gate_min_sound_sec: 0.1      # files with less detected sound skip Perch
+
+perch:
+  enabled: true
+  model: perch_v2              # perch_v2 (auto-switches to perch_v2_cpu without a GPU) | perch_v2_cpu | folder path
+  window_seconds: 5.0
+  hop_seconds: 5.0             # smaller = overlapping windows (more CPU)
+  batch_size: 16
+  channel: mean                # mean | 0 | 1 ...
+  target_labels: ["Taeniopygia guttata"]   # zero-shot species (e.g. "Lonchura striata", "Serinus canaria")
+  store_embeddings: true       # keep 1536-d embeddings for later repertoire analysis
+
+song:
+  method: auto                 # auto (trained head if it exists, else zero_shot) | zero_shot | trained
+  head_path: null              # default: <output_dir>/models/song_head.joblib
+  threshold: 0.5
+  zero_shot_logit_offset: 0.0
+
+report:
+  day_start_hour: 0            # e.g. 6 to count 00:00-05:59 as the previous day
+  top_n_files: 30
