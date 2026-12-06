@@ -34,6 +34,12 @@ def test_scan_and_report(tmp_path):
     _wav(data / "24250_45517.10002000_8_13_2_46_42.wav", [])  # whole second: no fraction in ISO time
     _wav(data / "24250_45517.10002944_8_13_2_46_42.wav", [1.0])
     (data / "bird1_1784199905829_20260716_130505_829.wav.123.tmp").write_bytes(b"x")
+    # A WAV still being written: header present, data missing. Recent -> retried, not flagged.
+    partial = data / "bird1_1784199999999_20260716_130639_999.wav"
+    full = (data / "bird1_1784286305829_20260717_080505_829.wav").read_bytes()
+    partial.write_bytes(full[:2000])
+    t = time.time() - 30
+    os.utime(partial, (t, t))
 
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(yaml.safe_dump({
@@ -55,6 +61,13 @@ def test_scan_and_report(tmp_path):
     assert set(df["source"]) == {"bird1", "24250"}
     syl = df.sort_values("rec_time")["n_syllables"].tolist()
     assert syl == [0, 1, 2, 0]  # two 2024 SAP files, then the two Chirp days
+
+    # Once older than the grace period, the truncated file is registered as an error.
+    t = time.time() - 3600
+    os.utime(partial, (t, t))
+    assert discover(cfg, store, parser) == 1
+    err = store.files_df().set_index("path").loc[str(partial), "error"]
+    assert "truncated" in err
 
     out = write_reports(cfg, store)
     pages = sorted(p.name for p in out.glob("*.html"))

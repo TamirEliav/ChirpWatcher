@@ -53,41 +53,73 @@ def cmd_watch(args):
     from chirpwatcher.report import write_reports
     store, parser = _open(cfg)
     proc = Processor(cfg, store)
-    poll = float(cfg["watch"]["poll_seconds"])
-    report_every = float(cfg["watch"]["report_every_minutes"]) * 60
-    last_report = 0.0
-    dirty_days: set = set()
-    print(f"[watch] watching {cfg['watch']['roots']} every {poll:.0f}s; Ctrl+C to stop")
+    w = cfg["watch"]
+    poll = float(w["poll_seconds"])
+    day_every = float(w["today_report_minutes"]) * 60
+    overview_every = float(w["overview_report_minutes"]) * 60
+    shift = int(cfg["report"]["day_start_hour"])
+    chunk = 100  # small chunks: new files never wait long behind a backlog
+
+    print(f"[watch] watching {w['roots']} every {poll:.0f}s; Ctrl+C to stop")
+    write_reports(cfg, store)
+    last_day = last_overview = time.time()
+    since = _db_now(store)  # files updated after this need their day page rewritten
     try:
         while True:
             n = discover(cfg, store, parser)
             if n:
                 print(f"[watch] {dt.datetime.now():%H:%M:%S} {n} new files")
-            # Process in chunks so reports refresh during a long backlog.
             while True:
-                s = proc.run(limit=500, progress=False)
+                s = proc.run(limit=chunk, progress=False)
                 if s["files"]:
                     _print_stats(s)
-                    dirty_days.add(None)
-                if s["files"] < 500 or time.time() - last_report > report_every:
+                now = time.time()
+                if now - last_day >= day_every:
+                    days = _days_updated_since(store, since, shift)
+                    if days:
+                        since = _db_now(store)
+                        overview = now - last_overview >= overview_every
+                        write_reports(cfg, store, only_days=days, overview=overview)
+                        print(f"[watch] {dt.datetime.now():%H:%M:%S} reports updated: "
+                              f"{', '.join(str(d) for d in sorted(days))}{' + overview' if overview else ''}")
+                        last_overview = now if overview else last_overview
+                    last_day = now
+                if s["files"] < chunk:
                     break
-            if dirty_days and time.time() - last_report > report_every:
-                today = (dt.datetime.now() - dt.timedelta(hours=int(cfg["report"]["day_start_hour"]))).date()
-                yesterday = today - dt.timedelta(days=1)
-                # A full rewrite only on the first pass; then just recent days + overview.
-                write_reports(cfg, store, only_days=None if last_report == 0 else {today, yesterday})
-                print(f"[watch] {dt.datetime.now():%H:%M:%S} reports updated")
-                last_report, dirty_days = time.time(), set()
+                n = discover(cfg, store, parser)  # pick up files that arrived during the backlog
             time.sleep(poll)
     except KeyboardInterrupt:
         print("\n[watch] stopping; writing reports")
         write_reports(cfg, store)
 
 
+def _db_now(store) -> str:
+    return store.con.execute("SELECT datetime('now','localtime')").fetchone()[0]
+
+
+def _days_updated_since(store, since: str, shift_hours: int) -> set:
+    rows = store.con.execute(
+        "SELECT DISTINCT date(rec_time, ?) FROM files WHERE updated_at >= ? AND rec_time IS NOT NULL",
+        (f"-{shift_hours} hours", since)).fetchall()
+    return {dt.date.fromisoformat(r[0]) for r in rows if r[0]}
+
+
 def cmd_report(args):
     cfg = load_config(args.config)
     from chirpwatcher.report import write_reports
     store, _ = _open(cfg)
+    print(f"[report] {write_reports(cfg, store) / 'index.html'}")
+
+
+def cmd_rethreshold(args):
+    cfg = load_config(args.config)
+    from chirpwatcher.report import _threshold, write_reports
+    store, _ = _open(cfg)
+    thr = args.threshold if args.threshold is not None else _threshold(cfg, store.files_df())
+    n = store.rethreshold(thr)
+    print(f"[rethreshold] {n} files re-flagged at song threshold {thr}")
+    if args.threshold is not None and cfg["song"].get("threshold") != args.threshold:
+        print(f"  note: set song.threshold: {args.threshold} in the config so new files use it too")
     print(f"[report] {write_reports(cfg, store) / 'index.html'}")
 
 
@@ -200,6 +232,8 @@ def main(argv=None):
     p.add_argument("--redo-perch", action="store_true", help="re-run Perch scoring on all files")
     add("watch", cmd_watch, "keep watching the folders and update reports")
     add("report", cmd_report, "rewrite the HTML reports from the database")
+    p = add("rethreshold", cmd_rethreshold, "re-flag song files from stored scores (fast, no Perch)")
+    p.add_argument("--threshold", type=float, default=None, help="default: config / method default")
     p = add("train", cmd_train, "train a song/not-song head from labelled folders")
     p.add_argument("--song", nargs="+", required=True)
     p.add_argument("--not-song", nargs="+", required=True)

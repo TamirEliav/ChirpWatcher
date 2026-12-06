@@ -38,12 +38,40 @@ chirpwatcher benchmark -c config.yaml   # how fast is Perch on this PC?
 
 `python -m chirpwatcher ...` works too.
 
+## Running on the fly
+
+`chirpwatcher watch` processes files as soon as they are finished, not overnight:
+
+* Chirp writes each recording to a `.tmp` file and renames it to `.wav` only when it is
+  complete, so a `.wav` that exists is final. As a safety margin (and for recorders that
+  write in place, like SAP) a file must also be unchanged for `settle_seconds` and its
+  size must match what its WAV header declares; files that fail are retried until
+  `invalid_grace_seconds` have passed, then flagged as errors.
+* New files are processed newest-first in small chunks, so this morning's recordings never
+  wait behind a backlog.
+* Pages of days with new results are rewritten every `today_report_minutes` (default 5),
+  the overview every `overview_report_minutes` (default 30). Each day page shows
+  "analysed up to HH:MM / N pending" so you know how current it is.
+
+With the default 4 threads, a day of ~1,800 files (~12 h of audio) takes ~25 min of CPU
+spread over the day, so the backlog at any moment is a few files.
+
 ## Song scoring
 
-* **zero_shot** (default until you train): Perch's own score for the species in
-  `perch.target_labels` (zebra finch = `Taeniopygia guttata`). No labelling, but it
-  responds to calls as well as song, and to playbacks of song.
-* **trained** (recommended): a small logistic-regression head on Perch embeddings.
+Every analysed window gets two scores:
+
+* **vocal**: Perch's own score for the species in `perch.target_labels` (zebra finch =
+  `Taeniopygia guttata`). It responds to any sound of the species, calls included, so the
+  reports use it to split "calls only" from "no bird sound".
+* **song**, by one of three methods:
+  * **reference** (recommended): similarity to the bird's own song. Point
+    `song.reference.by_source` at a folder of that bird's song recordings; no labelling
+    of calls or noise needed. The reference is "purified" (the least song-like windows,
+    such as calls between motifs, are dropped) and cached. Default threshold 0.5; try
+    others instantly with `chirpwatcher rethreshold -c config.yaml --threshold 0.55`
+    (reuses stored scores, no Perch run) and look at the "Max song score per file" plot.
+    For juveniles whose song is still changing, refresh the reference now and then.
+  * **trained**: a small logistic-regression head on Perch embeddings.
 
   ```powershell
   chirpwatcher sample -c config.yaml --n 150 --out labels
@@ -51,6 +79,10 @@ chirpwatcher benchmark -c config.yaml   # how fast is Perch on this PC?
   chirpwatcher train -c config.yaml --song labels/song --not-song labels/not_song
   chirpwatcher scan -c config.yaml --redo-perch   # re-score everything with the new head
   ```
+  * **zero_shot**: the vocal score used as the song score. Not a song detector; only a fallback.
+
+Night-time playbacks of song are detected as song (they are song). Exclude them by
+time of day when reading the reports.
 
 "Song time" is the amount of detected sound (tier 1) inside windows scored as song,
 so it approximates vocal time rather than counting whole 5 s windows.

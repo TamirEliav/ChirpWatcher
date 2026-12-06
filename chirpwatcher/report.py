@@ -14,7 +14,18 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-SONG_C, OTHER_C, SKIP_C, PEND_C = "#d1495b", "#4f6d7a", "#c0c5c9", "#e8c547"
+SONG_C, CALL_C, SKIP_C, PEND_C, UNSC_C = "#d1495b", "#4f8fc0", "#c0c5c9", "#e8c547", "#9b7fc4"
+STATUS_ORDER = [("song", SONG_C), ("calls only", CALL_C), ("no bird sound", SKIP_C),
+                ("unscored", UNSC_C), ("pending", PEND_C)]
+
+
+def _threshold(cfg, df: pd.DataFrame) -> float:
+    from chirpwatcher.song import DEFAULT_THRESHOLDS
+    if cfg["song"].get("threshold") is not None:
+        return float(cfg["song"]["threshold"])
+    tags = " ".join(df["t2_model"].dropna().unique())
+    method = "reference" if "+ref" in tags else ("trained" if "+head" in tags else "zero_shot")
+    return DEFAULT_THRESHOLDS[method]
 
 CSS = """
 :root { --bg:#fafafa; --fg:#1d1f21; --muted:#6b7177; --card:#fff; --line:#e3e5e8; --accent:#d1495b; }
@@ -53,8 +64,14 @@ def _page(title: str, body: str) -> str:
 
 
 def _fig_html(fig: go.Figure) -> str:
-    fig.update_layout(template="plotly_white", margin=dict(l=50, r=20, t=40, b=40),
-                      paper_bgcolor="rgba(0,0,0,0)", font=dict(size=12))
+    # Transparent backgrounds + mid-grey text/grid read well in both light and dark mode.
+    grid = "rgba(128,128,128,0.25)"
+    fig.update_layout(template="plotly_white", margin=dict(l=50, r=20, t=50, b=40),
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                      font=dict(size=12, color="#8a9097"))
+    fig.update_xaxes(gridcolor=grid, zerolinecolor=grid, linecolor=grid)
+    fig.update_yaxes(gridcolor=grid, zerolinecolor=grid, linecolor=grid)
+    fig.update_annotations(font_color="#8a9097")
     return '<div class="fig">' + fig.to_html(full_html=False, include_plotlyjs=False,
                                              config={"displaylogo": False}) + "</div>"
 
@@ -76,9 +93,14 @@ def _prepare(df: pd.DataFrame, day_start_hour: int) -> pd.DataFrame:
     df["day"] = shifted.dt.date
     df["hour"] = df["rec_time"].dt.hour
     df["tod"] = df["rec_time"].dt.hour + df["rec_time"].dt.minute / 60 + df["rec_time"].dt.second / 3600
+    done = df["t2_done"] == 1
     df["status"] = np.select(
-        [df["is_song"] == 1, (df["t2_done"] == 1) & (df["t2_skipped"] == 1), df["t2_done"] == 1],
-        ["song", "no sound", "no song"], default="pending")
+        [df["is_song"] == 1,
+         done & (df["t2_skipped"] == 1),
+         done & df["is_song"].isna(),
+         done & (df["vocal_windows"].fillna(0) > 0),
+         done],
+        ["song", "no bird sound", "unscored", "calls only", "no bird sound"], default="pending")
     df["song_sec"] = df["song_sec"].fillna(0.0)
     df["duration"] = df["duration"].fillna(0.0)
     return df
@@ -132,22 +154,24 @@ def daily_page(df_day: pd.DataFrame, day: dt.date, days: list, cfg, model_tags: 
              f'<div class="sub">Generated {dt.datetime.now():%Y-%m-%d %H:%M} &middot; model: {html.escape(model_tags)}</div>']
 
     analysed = int((df_day["t2_done"] == 1).sum())
+    calls = int((df_day["status"] == "calls only").sum())
+    pending = int((df_day["status"] == "pending").sum())
+    latest = df_day.loc[df_day["t2_done"] == 1, "rec_time"].max()
     parts.append(_cards([
-        ("files", f"{len(df_day):,}"),
-        ("recorded", _fmt_min(df_day["duration"].sum())),
-        ("analysed by Perch / gated", f"{int(((df_day['t2_done'] == 1) & (df_day['t2_skipped'] != 1)).sum()):,} / "
-                                      f"{int((df_day['t2_skipped'] == 1).sum()):,}"),
         ("song files", f"{len(song):,} ({100 * len(song) / max(1, analysed):.0f}%)"),
         ("song time (vocal)", _fmt_min(song["song_sec"].sum())),
         ("first / last song", (f"{song['rec_time'].min():%H:%M} / {song['rec_time'].max():%H:%M}"
                                if len(song) else "-")),
+        ("calls-only files", f"{calls:,} ({100 * calls / max(1, analysed):.0f}%)"),
+        ("files / recorded", f"{len(df_day):,} / {_fmt_min(df_day['duration'].sum())}"),
+        ("analysed up to / pending", f"{latest:%H:%M} / {pending:,}" if pd.notna(latest) else f"- / {pending:,}"),
     ]))
     parts.append("<h2>Per source</h2>" + _summary_table(df_day))
 
     # Files per hour, stacked by status; one row per source.
     n = len(sources)
     fig = make_subplots(rows=n, cols=1, shared_xaxes=True, subplot_titles=sources, vertical_spacing=0.08)
-    order = [("song", SONG_C), ("no song", OTHER_C), ("no sound", SKIP_C), ("pending", PEND_C)]
+    order = STATUS_ORDER
     for r, src in enumerate(sources, 1):
         d = df_day[df_day["source"].astype(str) == src]
         counts = d.groupby(["hour", "status"]).size().unstack(fill_value=0).reindex(range(24), fill_value=0)
@@ -180,7 +204,7 @@ def daily_page(df_day: pd.DataFrame, day: dt.date, days: list, cfg, model_tags: 
                           marker=dict(size=5, opacity=0.6),
                           text=[Path(p).name for p in d["path"]],
                           hovertemplate="%{text}<br>%{x|%H:%M:%S}<br>score %{y:.2f}<extra></extra>")
-    thr = float(cfg["song"]["threshold"])
+    thr = _threshold(cfg, df_day)
     fig.add_hline(y=thr, line_dash="dot", annotation_text=f"threshold {thr}")
     fig.update_layout(title="Max song score per file", height=340, yaxis=dict(range=[-0.02, 1.02], title="score"))
     parts.append(_fig_html(fig))
@@ -242,12 +266,13 @@ def overview_page(df: pd.DataFrame, cfg, model_tags: str) -> str:
         cnt = d.groupby(["day", "hour"]).size().unstack(fill_value=0).reindex(columns=range(24), fill_value=0)
         sm = (d[d["status"] == "song"].groupby(["day", "hour"])["song_sec"].sum().unstack(fill_value=0)
               .reindex(index=cnt.index, columns=range(24), fill_value=0) / 60)
-        fig = make_subplots(rows=1, cols=2, shared_yaxes=True, horizontal_spacing=0.06,
+        fig = make_subplots(rows=1, cols=2, shared_yaxes=True, horizontal_spacing=0.14,
                             subplot_titles=(f"{src}: files per hour", f"{src}: song minutes per hour"))
         ylab = [str(x) for x in cnt.index]
         fig.add_heatmap(z=cnt.values, x=list(range(24)), y=ylab, colorscale="Blues", row=1, col=1,
-                        colorbar=dict(x=0.46, len=0.9), hovertemplate="%{y} %{x}:00<br>%{z} files<extra></extra>")
+                        colorbar=dict(x=0.44, len=0.9, thickness=12), hovertemplate="%{y} %{x}:00<br>%{z} files<extra></extra>")
         fig.add_heatmap(z=sm.values, x=list(range(24)), y=ylab, colorscale="Reds", row=1, col=2,
+                        colorbar=dict(thickness=12),
                         hovertemplate="%{y} %{x}:00<br>%{z:.1f} min song<extra></extra>")
         fig.update_xaxes(title_text="hour of day", dtick=2)
         fig.update_yaxes(autorange="reversed", type="category", row=1, col=1)
@@ -263,7 +288,10 @@ def overview_page(df: pd.DataFrame, cfg, model_tags: str) -> str:
                           text=[Path(p).name for p in d["path"]],
                           hovertemplate="%{text}<extra></extra>")
     fig.update_layout(title="Song raster (one dot per song file)", height=420,
-                      yaxis=dict(title="time of day (h)", range=[24, 0], dtick=2), xaxis_title="day")
+                      yaxis=dict(title="time of day (h)", range=[24, 0], dtick=2),
+                      xaxis=dict(title="day", type="date", tickformat="%Y-%m-%d", dtick=86400000,
+                                 range=[pd.Timestamp(days[0]) - pd.Timedelta(days=1),
+                                        pd.Timestamp(days[-1]) + pd.Timedelta(days=1)]))
     parts.append(_fig_html(fig))
 
     parts.append("<h2>Days</h2>" + _summary_table(df, link_days=True))
@@ -271,7 +299,7 @@ def overview_page(df: pd.DataFrame, cfg, model_tags: str) -> str:
 
 
 # ------------------------------------------------------------------ write --
-def write_reports(cfg, store, only_days: set | None = None) -> Path:
+def write_reports(cfg, store, only_days: set | None = None, overview: bool = True) -> Path:
     out = cfg.output_dir / "reports"
     out.mkdir(parents=True, exist_ok=True)
     js = out / "plotly.min.js"
@@ -290,5 +318,6 @@ def write_reports(cfg, store, only_days: set | None = None) -> Path:
         if only_days is not None and day not in only_days:
             continue
         (out / f"{day}.html").write_text(daily_page(df[df["day"] == day], day, days, cfg, tags), encoding="utf-8")
-    (out / "index.html").write_text(overview_page(df, cfg, tags), encoding="utf-8")
+    if overview or not (out / "index.html").exists():
+        (out / "index.html").write_text(overview_page(df, cfg, tags), encoding="utf-8")
     return out

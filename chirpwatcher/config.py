@@ -16,9 +16,11 @@ DEFAULTS: dict[str, Any] = {
         "roots": [],                 # folders to scan (recursively)
         "recursive": True,
         "extensions": [".wav"],
-        "poll_seconds": 60,          # how often the watcher looks for new files
-        "settle_seconds": 10,        # skip files modified more recently than this
-        "report_every_minutes": 30,  # how often the watcher refreshes reports
+        "poll_seconds": 30,          # how often the watcher looks for new files
+        "settle_seconds": 5,         # skip files modified more recently than this
+        "invalid_grace_seconds": 600,  # unreadable files younger than this are retried, not flagged
+        "today_report_minutes": 5,   # watcher: refresh today's page at most this often
+        "overview_report_minutes": 30,  # watcher: refresh the overview this often
     },
     "filenames": {
         "format": "auto",            # auto | chirp | sap | regex
@@ -53,9 +55,16 @@ DEFAULTS: dict[str, Any] = {
         "store_embeddings": True,
     },
     "song": {
-        "method": "auto",            # auto | zero_shot | trained
+        "method": "auto",            # auto | reference | trained | zero_shot
+        "reference": {
+            "default": [],           # folders/files of song used for any bird without its own
+            "by_source": {},         # {bird_id: [folders/files]}
+            "purify_iterations": 3,
+            "keep_fraction": 0.5,
+        },
         "head_path": None,           # default: <output_dir>/models/song_head.joblib
-        "threshold": 0.5,            # window is "song" when score >= threshold
+        "threshold": None,           # window is "song" when score >= threshold (None = per-method default)
+        "vocal_threshold": 0.5,      # species score above this = "vocal activity" (calls or song)
         "zero_shot_logit_offset": 0.0,  # added to the target logit before the sigmoid
     },
     "report": {

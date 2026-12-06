@@ -40,7 +40,9 @@ def iter_audio_files(cfg) -> list[os.DirEntry]:
 def discover(cfg, store: Store, parser: FilenameParser) -> int:
     """Register new/changed files (header metadata only). Returns count."""
     known = store.known()
-    settle_before = time.time() - float(cfg["watch"]["settle_seconds"])
+    now = time.time()
+    settle_before = now - float(cfg["watch"]["settle_seconds"])
+    grace = float(cfg["watch"].get("invalid_grace_seconds", 600))
     rows = []
     for e in iter_audio_files(cfg):
         try:
@@ -62,8 +64,15 @@ def discover(cfg, store: Store, parser: FilenameParser) -> int:
                 row["error"] = "unparseable filename"
             else:
                 row.update(source=p.source, rec_time=p.time.isoformat(sep=" ", timespec="milliseconds"), name_fmt=p.fmt)
-            row.update(audio.info(path))
+            info = audio.info(path)
+            if info["frames"] <= 0:
+                raise ValueError("WAV has no audio frames")
+            if info["expected_bytes"] and st.st_size < info["expected_bytes"]:
+                raise ValueError(f"WAV truncated: {st.st_size} of {info['expected_bytes']} bytes")
+            row.update({k: info[k] for k in ("duration", "samplerate", "channels")})
         except Exception as err:
+            if now - st.st_mtime < grace:
+                continue  # probably still being written by a non-atomic recorder: retry next poll
             row["error"] = f"{type(err).__name__}: {err}"
         rows.append(row)
         if len(rows) >= 2000:
@@ -74,6 +83,12 @@ def discover(cfg, store: Store, parser: FilenameParser) -> int:
 
 
 # ------------------------------------------------------------- tiers 1+2 --
+def _f(v) -> float | None:
+    v = float(v)
+    return None if np.isnan(v) else v
+
+
+
 class Processor:
     def __init__(self, cfg, store: Store):
         self.cfg, self.store = cfg, store
@@ -103,7 +118,7 @@ class Processor:
         n_queued_windows = 0
         bs = int(self.cfg["perch"]["batch_size"])
 
-        for i, (path, t1_done, t2_done) in enumerate(todo):
+        for i, (path, t1_done, t2_done, source) in enumerate(todo):
             try:
                 x, sr = audio.load_mono(path, self.cfg["perch"]["channel"])
                 t1 = features.compute(x, sr, self.cfg["tier1"])
@@ -114,14 +129,15 @@ class Processor:
                     if t1.sound_sec < float(self.cfg["tier1"]["gate_min_sound_sec"]):
                         self.store.save_t2(path, {"t2_skipped": 1, "t2_model": None, "n_windows": 0,
                                                   "song_score_max": 0.0, "song_windows": 0,
-                                                  "song_sec": 0.0, "is_song": 0}, [])
+                                                  "song_sec": 0.0, "is_song": 0,
+                                                  "vocal_score_max": 0.0, "vocal_windows": 0}, [])
                         stats["skipped"] += 1
                     else:
                         from chirpwatcher.perch import SAMPLE_RATE, frame
                         x32 = audio.resample(x, sr, SAMPLE_RATE)
                         wins, starts = frame(x32, self.cfg["perch"]["window_seconds"],
                                              self.cfg["perch"]["hop_seconds"])
-                        queue.append({"path": path, "t1": t1, "wins": wins, "starts": starts})
+                        queue.append({"path": path, "source": source, "t1": t1, "wins": wins, "starts": starts})
                         n_queued_windows += len(wins)
                         if n_queued_windows >= bs * 4:
                             stats["t2"] += self._flush(queue, stats)
@@ -152,33 +168,41 @@ class Processor:
             logits.append(l)
         emb = np.concatenate(embs)
         lg = np.concatenate(logits)
-        scores = self.scorer.score(emb, lg)
+        sources = [q["source"] for q in queue for _ in range(len(q["wins"]))]
+        scores = self.scorer.score(emb, lg, sources)
+        vocal = self.scorer.species_score(lg)
         stats["windows"] += len(allw)
 
         thr = self.scorer.threshold
+        vthr = float(self.cfg["song"]["vocal_threshold"])
         win_s = float(self.cfg["perch"]["window_seconds"])
         k = 0
         for q in queue:
             n = len(q["wins"])
-            sc = scores[k:k + n]
+            sc, vc = scores[k:k + n], vocal[k:k + n]
             rows = []
-            song_sec = 0.0
-            for j, (start, s) in enumerate(zip(q["starts"], sc)):
+            for j, (start, s, v) in enumerate(zip(q["starts"], sc, vc)):
                 snd = features.sound_seconds_in(q["t1"], float(start), float(start) + win_s)
-                rows.append((j, float(start), float(s), snd))
+                rows.append((j, float(start), _f(s), snd, _f(v)))
+            scored = not np.all(np.isnan(sc))
             # Song time = sound inside song windows (overlapping windows counted once).
-            song_mask = np.zeros_like(q["t1"].sound_mask)
+            song_sec = 0.0
             ft = q["t1"].frame_times
-            for (_, start, s, _) in rows:
-                if s >= thr and ft.size:
-                    song_mask |= (ft >= start) & (ft < start + win_s) & q["t1"].sound_mask
-            if ft.size > 1:
+            if scored and ft.size > 1:
+                song_mask = np.zeros_like(q["t1"].sound_mask)
+                for (_, start, s, _, _) in rows:
+                    if s is not None and s >= thr:
+                        song_mask |= (ft >= start) & (ft < start + win_s) & q["t1"].sound_mask
                 song_sec = float(song_mask.sum() * np.median(np.diff(ft)))
-            n_song = int((sc >= thr).sum())
+            n_song = int(np.nansum(sc >= thr)) if scored else None
             self.store.save_t2(q["path"], {
                 "t2_skipped": 0, "t2_model": self.scorer.tag, "n_windows": n,
-                "song_score_max": float(sc.max()), "song_windows": n_song,
-                "song_sec": song_sec, "is_song": int(n_song > 0),
+                "song_score_max": float(np.nanmax(sc)) if scored else None,
+                "song_windows": n_song,
+                "song_sec": song_sec if scored else None,
+                "is_song": int(n_song > 0) if scored else None,
+                "vocal_score_max": _f(np.nanmax(vc)) if not np.all(np.isnan(vc)) else None,
+                "vocal_windows": int(np.nansum(vc >= vthr)),
             }, rows)
             if self.cfg["perch"]["store_embeddings"]:
                 self._emb_buf.append((q["path"], q["starts"], emb[k:k + n].astype(np.float16)))

@@ -6,9 +6,12 @@ watch:
     - D:/data/birds/box1
   recursive: true
   extensions: [".wav"]
-  poll_seconds: 60             # watcher: look for new files this often
-  settle_seconds: 10           # ignore files modified in the last N seconds (still being written)
-  report_every_minutes: 30     # watcher: refresh HTML reports this often
+  poll_seconds: 30             # watcher: look for new files this often
+  settle_seconds: 5            # ignore files modified in the last N seconds (Chirp publishes
+                               # finished files atomically, so this is only a safety margin)
+  invalid_grace_seconds: 600   # unreadable/truncated files younger than this are retried, not flagged
+  today_report_minutes: 5      # watcher: rewrite pages of days with new results this often
+  overview_report_minutes: 30  # watcher: rewrite the overview this often
 
 filenames:
   # auto  : try Chirp, then SAP (then `regex` if given)
@@ -48,9 +51,20 @@ perch:
   store_embeddings: true       # keep 1536-d embeddings for later repertoire analysis
 
 song:
-  method: auto                 # auto (trained head if it exists, else zero_shot) | zero_shot | trained
+  # auto: trained head if it exists, else reference if configured, else zero_shot
+  # reference: similarity to the bird's own song (recommended; needs only song examples)
+  # trained:   head trained with `chirpwatcher train` on labelled clips
+  # zero_shot: Perch's species score; detects calls too, so not a real song detector
+  method: auto
+  reference:
+    default: []                # song folders/files used for any bird without its own
+    by_source:                 # bird/box id (as parsed from filenames) -> song folders/files
+      # "24250": ["D:/data/birds/24250/song_examples"]
+    purify_iterations: 3       # drop the least song-like reference windows (calls, gaps) ...
+    keep_fraction: 0.5         # ... keeping this fraction each iteration
   head_path: null              # default: <output_dir>/models/song_head.joblib
-  threshold: 0.5
+  threshold: null              # null = method default (0.5); tune with `chirpwatcher rethreshold --threshold X`
+  vocal_threshold: 0.5         # species score above this counts as "bird sound" (calls or song)
   zero_shot_logit_offset: 0.0
 
 report:

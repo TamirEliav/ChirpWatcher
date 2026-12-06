@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS files (
     song_windows   INTEGER,
     song_sec       REAL,           -- sound seconds inside song windows
     is_song        INTEGER,
+    vocal_score_max REAL,          -- species score: any vocalization (calls or song)
+    vocal_windows   INTEGER,
     error       TEXT,
     updated_at  TEXT DEFAULT (datetime('now', 'localtime'))
 );
@@ -44,9 +46,17 @@ CREATE TABLE IF NOT EXISTS windows (
     start   REAL,
     score   REAL,
     sound_sec REAL,
+    vocal   REAL,
     PRIMARY KEY (path, idx)
 );
 """
+
+# Columns added after the first release: (table, column, type).
+MIGRATIONS = [
+    ("files", "vocal_score_max", "REAL"),
+    ("files", "vocal_windows", "INTEGER"),
+    ("windows", "vocal", "REAL"),
+]
 
 
 class Store:
@@ -55,6 +65,11 @@ class Store:
         self.con = sqlite3.connect(str(db_path), timeout=30)
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.executescript(SCHEMA)
+        for table, col, typ in MIGRATIONS:
+            cols = {r[1] for r in self.con.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                self.con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+        self.con.commit()
 
     def close(self):
         self.con.close()
@@ -84,9 +99,12 @@ class Store:
         self.con.commit()
 
     # ---- processing ------------------------------------------------------
-    def pending(self, need_t2: bool, limit: int | None = None) -> list[tuple[str, int, int]]:
+    def pending(self, need_t2: bool, limit: int | None = None) -> list[tuple[str, int, int, str]]:
+        """Unprocessed files, newest first, so the most recent recordings show up
+        in reports right away even while an old backlog is being worked through."""
         cond = "t1_done=0" + (" OR t2_done=0" if need_t2 else "")
-        q = f"SELECT path, t1_done, t2_done FROM files WHERE error IS NULL AND ({cond}) ORDER BY rec_time"
+        q = (f"SELECT path, t1_done, t2_done, source FROM files WHERE error IS NULL AND ({cond}) "
+             "ORDER BY rec_time DESC")
         if limit:
             q += f" LIMIT {int(limit)}"
         return list(self.con.execute(q))
@@ -102,21 +120,36 @@ class Store:
         self.con.execute(f"UPDATE files SET {sets}, t1_done=1, updated_at=datetime('now','localtime') WHERE path=:path",
                          {**row, "path": path})
 
-    def save_t2(self, path: str, row: dict, windows: list[tuple[int, float, float, float]]):
+    def save_t2(self, path: str, row: dict, windows: list[tuple[int, float, float, float, float]]):
         sets = ", ".join(f"{k}=:{k}" for k in row)
         self.con.execute(f"UPDATE files SET {sets}, t2_done=1, updated_at=datetime('now','localtime') WHERE path=:path",
                          {**row, "path": path})
         self.con.execute("DELETE FROM windows WHERE path=?", (path,))
-        self.con.executemany("INSERT INTO windows (path, idx, start, score, sound_sec) VALUES (?,?,?,?,?)",
+        self.con.executemany("INSERT INTO windows (path, idx, start, score, sound_sec, vocal) VALUES (?,?,?,?,?,?)",
                              [(path, *w) for w in windows])
 
     def set_error(self, path: str, msg: str):
         self.con.execute("UPDATE files SET error=? WHERE path=?", (msg[:500], path))
 
     def reset_t2(self):
-        self.con.execute("UPDATE files SET t2_done=0, t2_skipped=0")
+        self.con.execute("UPDATE files SET t2_done=0, t2_skipped=0, t2_model=NULL, n_windows=NULL, "
+                         "song_score_max=NULL, song_windows=NULL, song_sec=NULL, is_song=NULL, "
+                         "vocal_score_max=NULL, vocal_windows=NULL")
         self.con.execute("DELETE FROM windows")
         self.con.commit()
+
+    def rethreshold(self, threshold: float) -> int:
+        """Recompute song flags from stored window scores (no Perch run).
+        Song time is the sum of per-window sound, exact for non-overlapping windows."""
+        n = self.con.execute(
+            """UPDATE files SET
+                 song_windows = (SELECT COUNT(*) FROM windows w WHERE w.path=files.path AND w.score >= :t),
+                 song_sec = (SELECT COALESCE(SUM(sound_sec), 0) FROM windows w
+                             WHERE w.path=files.path AND w.score >= :t),
+                 is_song = (SELECT COUNT(*) > 0 FROM windows w WHERE w.path=files.path AND w.score >= :t)
+               WHERE t2_done=1 AND t2_skipped=0 AND is_song IS NOT NULL""", {"t": threshold}).rowcount
+        self.con.commit()
+        return n
 
     def commit(self):
         self.con.commit()
