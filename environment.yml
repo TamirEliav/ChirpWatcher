@@ -15,6 +15,8 @@ dependencies:
   - psutil
   - plotly
   - scikit-learn
+  - pyqt=5          # GUI (chirpwatcher gui)
+  - matplotlib
   - pytest
   - pip
   - pip:

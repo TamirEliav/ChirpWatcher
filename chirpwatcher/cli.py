@@ -8,15 +8,21 @@ import sys
 import time
 from pathlib import Path
 
-from chirpwatcher import resources
+from chirpwatcher import resources, runtime
 from chirpwatcher.config import load_config
 
 
 def _setup(args):
     cfg = load_config(args.config)
+    runtime.tee_to_log(cfg.output_dir)
+    print(f"[{args.cmd}] config {cfg.path}")
     resources.apply(cfg)  # before numpy/TensorFlow start their thread pools
     if not cfg["watch"]["roots"] and args.cmd in ("scan", "watch"):
         sys.exit("No watch.roots configured.")
+    if args.cmd in ("scan", "train") or getattr(args, "redo_perch", False):
+        pid = runtime.running_watcher(cfg.output_dir)
+        if pid:
+            sys.exit(f"A watcher (PID {pid}) is running on {cfg.output_dir}; stop it first.")
     return cfg
 
 
@@ -51,6 +57,8 @@ def cmd_watch(args):
     cfg = _setup(args)
     from chirpwatcher.pipeline import Processor, discover
     from chirpwatcher.report import write_reports
+    out = cfg.output_dir
+    runtime.acquire_lock(out)
     store, parser = _open(cfg)
     proc = Processor(cfg, store)
     w = cfg["watch"]
@@ -60,37 +68,69 @@ def cmd_watch(args):
     shift = int(cfg["report"]["day_start_hour"])
     chunk = 100  # small chunks: new files never wait long behind a backlog
 
-    print(f"[watch] watching {w['roots']} every {poll:.0f}s; Ctrl+C to stop")
+    status = runtime.Status(out)
+    stop = lambda: runtime.stop_requested(out)  # noqa: E731
+    totals = {"files": 0, "errors": 0, "windows": 0, "busy_seconds": 0.0}
+
+    def on_file(i, n, path):
+        status.update(state="loading model" if i < 0 else "processing",
+                      current=Path(path).name if i >= 0 else path, chunk_progress=f"{max(i, 0)}/{n}")
+
+    print(f"[watch] watching {w['roots']} every {poll:.0f}s; Ctrl+C or the GUI to stop")
+    status.update(force=True, state="starting", config=str(cfg.path), roots=w["roots"],
+                  poll_seconds=poll, threads=cfg["resources"]["max_threads"])
     write_reports(cfg, store)
     last_day = last_overview = time.time()
     since = _db_now(store)  # files updated after this need their day page rewritten
     try:
-        while True:
+        while not stop():
+            status.update(state="scanning folders", current=None)
             n = discover(cfg, store, parser)
             if n:
                 print(f"[watch] {dt.datetime.now():%H:%M:%S} {n} new files")
-            while True:
-                s = proc.run(limit=chunk, progress=False)
+            status.update(force=True, last_scan=runtime._now(), new_files_last_scan=n,
+                          pending=len(store.pending(proc.perch_enabled)))
+            while not stop():
+                s = proc.run(limit=chunk, progress=False, should_stop=stop, on_file=on_file)
                 if s["files"]:
                     _print_stats(s)
+                    for k in ("files", "errors", "windows"):
+                        totals[k] += s[k]
+                    totals["busy_seconds"] += s["seconds"]
+                    status.update(force=True, totals=totals, last_processed=runtime._now(),
+                                  pending=len(store.pending(proc.perch_enabled)),
+                                  model=getattr(proc.scorer, "tag", None),
+                                  device=getattr(proc.model, "device", None))
                 now = time.time()
                 if now - last_day >= day_every:
                     days = _days_updated_since(store, since, shift)
                     if days:
+                        status.update(force=True, state="writing reports", current=None)
                         since = _db_now(store)
                         overview = now - last_overview >= overview_every
                         write_reports(cfg, store, only_days=days, overview=overview)
                         print(f"[watch] {dt.datetime.now():%H:%M:%S} reports updated: "
                               f"{', '.join(str(d) for d in sorted(days))}{' + overview' if overview else ''}")
+                        status.update(force=True, last_report=runtime._now())
                         last_overview = now if overview else last_overview
                     last_day = now
                 if s["files"] < chunk:
                     break
                 n = discover(cfg, store, parser)  # pick up files that arrived during the backlog
-            time.sleep(poll)
+            status.update(force=True, state="idle", current=None, chunk_progress=None)
+            t_wake = time.time() + poll
+            while time.time() < t_wake and not stop():
+                time.sleep(0.5)
+        print("[watch] stop requested")
     except KeyboardInterrupt:
-        print("\n[watch] stopping; writing reports")
+        print("\n[watch] interrupted")
+    finally:
+        status.update(force=True, state="stopping: writing reports", current=None)
         write_reports(cfg, store)
+        status.update(force=True, state="stopped", stopped=runtime._now())
+        runtime.clear_stop(out)
+        runtime.release_lock(out)
+        print("[watch] stopped")
 
 
 def _db_now(store) -> str:
@@ -104,15 +144,20 @@ def _days_updated_since(store, since: str, shift_hours: int) -> set:
     return {dt.date.fromisoformat(r[0]) for r in rows if r[0]}
 
 
+def cmd_gui(args):
+    from chirpwatcher.gui.main import main as gui_main
+    sys.exit(gui_main(args.config if Path(args.config).exists() else None))
+
+
 def cmd_report(args):
-    cfg = load_config(args.config)
+    cfg = _setup(args)
     from chirpwatcher.report import write_reports
     store, _ = _open(cfg)
     print(f"[report] {write_reports(cfg, store) / 'index.html'}")
 
 
 def cmd_rethreshold(args):
-    cfg = load_config(args.config)
+    cfg = _setup(args)
     from chirpwatcher.report import _threshold, write_reports
     store, _ = _open(cfg)
     thr = args.threshold if args.threshold is not None else _threshold(cfg, store.files_df())
@@ -177,7 +222,7 @@ def cmd_train(args):
 
 def cmd_sample(args):
     """Copy files for labelling into <out>/to_label, spread over the score range."""
-    cfg = load_config(args.config)
+    cfg = _setup(args)
     import numpy as np
     store, _ = _open(cfg)
     df = store.files_df()
@@ -242,6 +287,7 @@ def main(argv=None):
     p.add_argument("--out", default="labels")
     p = add("benchmark", cmd_benchmark, "time Perch inference on this machine")
     p.add_argument("--windows", type=int, default=128)
+    add("gui", cmd_gui, "open the control panel (settings, watcher control, tools)")
 
     args = ap.parse_args(argv)
     args.fn(args)

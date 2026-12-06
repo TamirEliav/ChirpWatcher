@@ -106,12 +106,17 @@ class Processor:
             print(f"[perch] loaded {self.model.name} on {self.model.device} "
                   f"({len(self.model.labels)} labels, scoring={self.scorer.method}) in {time.time() - t0:.1f}s")
 
-    def run(self, limit: int | None = None, progress: bool = True) -> dict:
+    def run(self, limit: int | None = None, progress: bool = True,
+            should_stop=None, on_file=None) -> dict:
+        """Process pending files. ``should_stop()`` is checked between files;
+        ``on_file(i, n, path)`` is called before each file (for status displays)."""
         todo = self.store.pending(self.perch_enabled, limit)
         stats = {"files": 0, "t1": 0, "t2": 0, "skipped": 0, "errors": 0, "windows": 0, "seconds": 0.0}
         if not todo:
             return stats
         if self.perch_enabled:
+            if self.model is None and on_file:
+                on_file(-1, len(todo), "loading Perch model")
             self._ensure_model()
         t_start = time.time()
         queue: list[dict] = []  # files waiting for a Perch batch
@@ -119,6 +124,10 @@ class Processor:
         bs = int(self.cfg["perch"]["batch_size"])
 
         for i, (path, t1_done, t2_done, source) in enumerate(todo):
+            if should_stop and should_stop():
+                break
+            if on_file:
+                on_file(i, len(todo), path)
             try:
                 x, sr = audio.load_mono(path, self.cfg["perch"]["channel"])
                 t1 = features.compute(x, sr, self.cfg["tier1"])

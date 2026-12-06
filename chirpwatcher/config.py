@@ -106,6 +106,24 @@ class Config(dict):
         return Path(hp) if hp else self.output_dir / "models" / "song_head.joblib"
 
 
+def save_config(data: dict, path: str | os.PathLike):
+    """Write a full config (all keys, defaults included) as YAML."""
+    plain = json_safe(data)
+    text = ("# ChirpWatcher configuration (written by the GUI; all options, see config.example.yaml)\n"
+            + yaml.safe_dump(plain, sort_keys=False, allow_unicode=True, default_flow_style=None))
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def json_safe(d):
+    if isinstance(d, dict):
+        return {str(k): json_safe(v) for k, v in d.items()}
+    if isinstance(d, (list, tuple)):
+        return [json_safe(v) for v in d]
+    return d
+
+
 def load_config(path: str | os.PathLike | None) -> Config:
     data: dict = {}
     if path is not None:

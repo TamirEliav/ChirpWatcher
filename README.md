@@ -26,7 +26,28 @@ pip install -e .
 
 The Perch model (~400 MB) downloads from Kaggle on first use and is cached in `~/.cache/kagglehub`.
 
-## Use
+## GUI
+
+```powershell
+chirpwatcher gui            # or chirpwatcher-gui (no console window)
+```
+
+The GUI is a control panel; it never shows analysis plots (those are the HTML reports,
+which it opens in your browser).
+
+* **Run**: start/stop the watcher, what it is doing now, backlog, last activity,
+  CPU/memory, free disk, a per-bird recording-health table (time since the newest file,
+  files/recorded hours/errors/song files today), buttons to open reports, and the live log.
+* **Settings**: every config option with help tooltips; advanced ones hidden by default.
+* **Filenames**: shows how the newest files in a folder are parsed (time, bird id, format,
+  sample rate, truncated/unreadable files) using the current, even unsaved, settings.
+* **Tools**: analyse everything once, rewrite reports, re-flag song files at a new
+  threshold, re-score with Perch, measure Perch speed, and the labelling/training steps.
+
+The watcher runs as its own background process: closing the GUI does not stop it, and
+reopening the GUI picks it up again (via `output/status.json` and `output/watcher.lock`).
+
+## Command line
 
 ```powershell
 copy config.example.yaml config.yaml   # then edit watch.roots

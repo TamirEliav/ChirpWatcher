@@ -1,0 +1,329 @@
+"""Config form: one declarative list of fields -> editor widgets.
+
+Each field maps a dotted config key to a widget with get()/set(). Adding a
+config option to the GUI is one line in SECTIONS.
+"""
+from __future__ import annotations
+
+import os
+
+from PyQt5.QtCore import QEvent, QObject, Qt, pyqtSignal
+from PyQt5.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
+                             QHBoxLayout, QHeaderView, QLineEdit, QListWidget, QPushButton, QSpinBox,
+                             QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+CPU = os.cpu_count() or 4
+
+# (section title, advanced?, [(key, label, kind, options, help)])
+SECTIONS = [
+    ("Folders", False, [
+        ("watch.roots", "Folders to watch", "dirlist", None,
+         "Recording folders. Subfolders are included when 'Include subfolders' is on."),
+        ("watch.recursive", "Include subfolders", "bool", None, ""),
+        ("output_dir", "Output folder", "dir", None,
+         "Database, HTML reports, logs and model caches go here. Relative paths are relative to the config file."),
+    ]),
+    ("Song detection", False, [
+        ("song.method", "Method", "choice", ["auto", "reference", "trained", "zero_shot"],
+         "auto: trained head if present, else reference songs if set, else zero_shot.\n"
+         "reference: similarity to the bird's own song (recommended).\n"
+         "trained: head trained on labelled clips (Tools tab).\n"
+         "zero_shot: Perch's species score; responds to calls too."),
+        ("song.reference.by_source", "Reference songs per bird", "sourcemap", None,
+         "Bird/box id (as parsed from filenames) and folder(s) of that bird's song recordings."),
+        ("song.reference.default", "Reference songs for other birds", "dirlist", None,
+         "Used for any bird without its own reference."),
+        ("song.threshold", "Song threshold", "optfloat", (0.0, 1.0, 0.01, 0.5),
+         "A window counts as song when its score is at least this. Unchecked: method default (0.5)."),
+        ("perch.target_labels", "Species (Perch class names)", "strlist", None,
+         "Used for the 'bird sound' score, e.g. Taeniopygia guttata, Lonchura striata, Serinus canaria."),
+        ("song.vocal_threshold", "Bird-sound threshold", "float", (0.0, 1.0, 0.01), ""),
+    ]),
+    ("Performance", False, [
+        ("resources.max_threads", "CPU threads", "int", (1, CPU),
+         f"Threads for Perch/numpy. This PC has {CPU}. Fewer = gentler on the recorder."),
+        ("resources.priority", "Process priority", "choice", ["below_normal", "idle", "normal"], ""),
+        ("resources.device", "Device", "choice", ["auto", "cpu", "gpu"],
+         "Native Windows TensorFlow is CPU-only; GPU needs Linux/WSL2."),
+    ]),
+    ("Watching", False, [
+        ("watch.poll_seconds", "Check for new files every (s)", "int", (2, 3600), ""),
+        ("watch.settle_seconds", "File must be unchanged for (s)", "float", (0, 600, 1), ""),
+        ("watch.invalid_grace_seconds", "Retry unreadable files for (s)", "int", (0, 86400), ""),
+        ("watch.today_report_minutes", "Update day pages every (min)", "float", (0.1, 1440, 1), ""),
+        ("watch.overview_report_minutes", "Update overview every (min)", "float", (1, 1440, 1), ""),
+    ]),
+    ("Filenames", False, [
+        ("filenames.format", "Format", "choice", ["auto", "chirp", "sap", "regex"],
+         "Check how names are parsed on the Filenames tab."),
+        ("filenames.source", "Bird/box id from", "choice", ["auto", "prefix", "suffix", "folder", "regex"], ""),
+        ("filenames.regex", "Custom regex", "str", None,
+         "Named groups: (?P<datetime>...) or year month day hour minute second [ms]; optional (?P<source>...)."),
+        ("filenames.datetime_format", "Datetime format (strptime)", "str", None, "e.g. %Y%m%d_%H%M%S"),
+        ("filenames.fallback_to_mtime", "Unparseable names: use file time", "bool", None, ""),
+        ("watch.extensions", "File extensions", "strlist", None, ""),
+    ]),
+    ("Reports", False, [
+        ("report.day_start_hour", "Day starts at hour", "int", (0, 23),
+         "e.g. 6 to count 00:00-05:59 as the previous day."),
+        ("report.top_n_files", "Top song files listed", "int", (0, 1000), ""),
+    ]),
+    ("Perch model", True, [
+        ("perch.enabled", "Run Perch", "bool", None, "Off = only file counts and signal features."),
+        ("perch.model", "Model", "editchoice", ["perch_v2", "perch_v2_cpu"], "Or a SavedModel folder path."),
+        ("perch.window_seconds", "Window (s)", "float", (1, 10, 0.5), ""),
+        ("perch.hop_seconds", "Hop (s)", "float", (0.5, 10, 0.5), "Smaller than the window = overlap (more CPU)."),
+        ("perch.batch_size", "Batch size", "int", (1, 256), ""),
+        ("perch.channel", "Channel", "editchoice", ["mean", "0", "1"], ""),
+        ("perch.store_embeddings", "Store embeddings", "bool", None, "Needed for future repertoire analysis."),
+        ("song.reference.purify_iterations", "Reference purify iterations", "int", (0, 10), ""),
+        ("song.reference.keep_fraction", "Reference keep fraction", "float", (0.05, 1, 0.05), ""),
+        ("song.zero_shot_logit_offset", "Zero-shot logit offset", "float", (-10, 10, 0.1), ""),
+    ]),
+    ("Signal features (tier 1)", True, [
+        ("tier1.band_hz", "Band (Hz)", "pair", (0, 48000), ""),
+        ("tier1.nfft", "FFT size", "int", (64, 8192), ""),
+        ("tier1.hop", "FFT hop", "int", (16, 8192), ""),
+        ("tier1.threshold_db_above_floor", "Sound threshold (dB above floor)", "float", (0, 60, 0.5), ""),
+        ("tier1.min_syllable_ms", "Min syllable (ms)", "float", (0, 1000, 1), ""),
+        ("tier1.min_gap_ms", "Min gap (ms)", "float", (0, 1000, 1), ""),
+        ("tier1.gate_min_sound_sec", "Skip Perch below sound (s)", "float", (0, 60, 0.05), ""),
+    ]),
+]
+
+
+def get_key(d: dict, key: str):
+    for k in key.split("."):
+        d = d[k]
+    return d
+
+
+def set_key(d: dict, key: str, value):
+    parts = key.split(".")
+    for k in parts[:-1]:
+        d = d.setdefault(k, {})
+    d[parts[-1]] = value
+
+
+class Field(QWidget):
+    changed = pyqtSignal()
+
+
+class BoolField(Field):
+    def __init__(self, *_):
+        super().__init__()
+        self.w = QCheckBox()
+        self.w.stateChanged.connect(self.changed)
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.addWidget(self.w); lay.addStretch()
+
+    def get(self): return self.w.isChecked()
+    def set(self, v): self.w.setChecked(bool(v))
+
+
+class IntField(Field):
+    def __init__(self, opts):
+        super().__init__()
+        self.w = QSpinBox(); self.w.setRange(*opts)
+        self.w.valueChanged.connect(self.changed)
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.addWidget(self.w); lay.addStretch()
+
+    def get(self): return int(self.w.value())
+    def set(self, v): self.w.setValue(int(v))
+
+
+class FloatField(Field):
+    def __init__(self, opts):
+        super().__init__()
+        lo, hi, step = opts[:3]
+        self.w = QDoubleSpinBox(); self.w.setRange(lo, hi); self.w.setSingleStep(step)
+        self.w.setDecimals(3 if step < 0.1 else 2)
+        self.w.valueChanged.connect(self.changed)
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.addWidget(self.w); lay.addStretch()
+
+    def get(self): return float(self.w.value())
+    def set(self, v): self.w.setValue(float(v))
+
+
+class OptFloatField(Field):
+    """Checkbox 'custom' + value; unchecked means None (use the default)."""
+
+    def __init__(self, opts):
+        super().__init__()
+        lo, hi, step, self.default = opts
+        self.cb = QCheckBox("custom")
+        self.w = QDoubleSpinBox(); self.w.setRange(lo, hi); self.w.setSingleStep(step); self.w.setDecimals(3)
+        self.cb.stateChanged.connect(lambda: (self.w.setEnabled(self.cb.isChecked()), self.changed.emit()))
+        self.w.valueChanged.connect(self.changed)
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.cb); lay.addWidget(self.w); lay.addStretch()
+
+    def get(self): return float(self.w.value()) if self.cb.isChecked() else None
+
+    def set(self, v):
+        self.cb.setChecked(v is not None)
+        self.w.setValue(float(v if v is not None else self.default))
+        self.w.setEnabled(v is not None)
+
+
+class StrField(Field):
+    def __init__(self, *_):
+        super().__init__()
+        self.w = QLineEdit()
+        self.w.textChanged.connect(self.changed)
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.addWidget(self.w)
+
+    def get(self): return self.w.text().strip() or None
+    def set(self, v): self.w.setText("" if v is None else str(v))
+
+
+class StrListField(StrField):
+    """Comma-separated list."""
+
+    def get(self): return [s.strip() for s in self.w.text().split(",") if s.strip()]
+    def set(self, v): self.w.setText(", ".join(v or []))
+
+
+class ChoiceField(Field):
+    def __init__(self, opts, editable=False):
+        super().__init__()
+        self.w = QComboBox(); self.w.setEditable(editable); self.w.addItems(opts)
+        self.w.currentTextChanged.connect(self.changed)
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.addWidget(self.w); lay.addStretch()
+
+    def get(self):
+        t = self.w.currentText().strip()
+        return int(t) if t.isdigit() else t
+
+    def set(self, v):
+        v = str(v)
+        if self.w.findText(v) < 0:
+            self.w.addItem(v)
+        self.w.setCurrentText(v)
+
+
+class PairField(Field):
+    def __init__(self, opts):
+        super().__init__()
+        self.a, self.b = QSpinBox(), QSpinBox()
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
+        for w in (self.a, self.b):
+            w.setRange(*opts); w.valueChanged.connect(self.changed); lay.addWidget(w)
+        lay.addStretch()
+
+    def get(self): return [int(self.a.value()), int(self.b.value())]
+    def set(self, v): self.a.setValue(int(v[0])); self.b.setValue(int(v[1]))
+
+
+class DirField(Field):
+    def __init__(self, *_):
+        super().__init__()
+        self.w = QLineEdit(); b = QPushButton("Browse...")
+        b.clicked.connect(self._browse); self.w.textChanged.connect(self.changed)
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.addWidget(self.w); lay.addWidget(b)
+
+    def _browse(self):
+        d = QFileDialog.getExistingDirectory(self, "Choose folder", self.w.text())
+        if d:
+            self.w.setText(d)
+
+    def get(self): return self.w.text().strip()
+    def set(self, v): self.w.setText(str(v or ""))
+
+
+class DirListField(Field):
+    def __init__(self, *_):
+        super().__init__()
+        self.list = QListWidget(); self.list.setMaximumHeight(90)
+        self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        add, rem = QPushButton("Add folder..."), QPushButton("Remove")
+        add.clicked.connect(self._add); rem.clicked.connect(self._remove)
+        btns = QVBoxLayout(); btns.addWidget(add); btns.addWidget(rem); btns.addStretch()
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.addWidget(self.list); lay.addLayout(btns)
+
+    def _add(self):
+        d = QFileDialog.getExistingDirectory(self, "Add folder")
+        if d:
+            self.list.addItem(d); self.changed.emit()
+
+    def _remove(self):
+        for it in self.list.selectedItems():
+            self.list.takeItem(self.list.row(it))
+        self.changed.emit()
+
+    def get(self): return [self.list.item(i).text() for i in range(self.list.count())]
+
+    def set(self, v):
+        self.list.clear()
+        self.list.addItems([str(x) for x in (v or [])])
+
+
+class SourceMapField(Field):
+    """Table: bird id | folders (';'-separated)."""
+
+    def __init__(self, *_):
+        super().__init__()
+        self.t = QTableWidget(0, 2); self.t.setHorizontalHeaderLabels(["Bird / box id", "Song folder(s)"])
+        self.t.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.t.verticalHeader().setVisible(False); self.t.setMaximumHeight(130)
+        self.t.itemChanged.connect(self.changed)
+        add, rem = QPushButton("Add bird..."), QPushButton("Remove")
+        add.clicked.connect(self._add); rem.clicked.connect(self._remove)
+        btns = QVBoxLayout(); btns.addWidget(add); btns.addWidget(rem); btns.addStretch()
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.addWidget(self.t); lay.addLayout(btns)
+
+    def _row(self, src, folders):
+        r = self.t.rowCount(); self.t.insertRow(r)
+        self.t.setItem(r, 0, QTableWidgetItem(str(src)))
+        self.t.setItem(r, 1, QTableWidgetItem("; ".join(folders)))
+
+    def _add(self):
+        d = QFileDialog.getExistingDirectory(self, "Folder with this bird's song recordings")
+        if d:
+            self._row("bird id", [d]); self.t.editItem(self.t.item(self.t.rowCount() - 1, 0)); self.changed.emit()
+
+    def _remove(self):
+        for r in sorted({i.row() for i in self.t.selectedIndexes()}, reverse=True):
+            self.t.removeRow(r)
+        self.changed.emit()
+
+    def get(self):
+        out = {}
+        for r in range(self.t.rowCount()):
+            src = (self.t.item(r, 0).text() if self.t.item(r, 0) else "").strip()
+            fol = [f.strip() for f in (self.t.item(r, 1).text() if self.t.item(r, 1) else "").split(";") if f.strip()]
+            if src and fol:
+                out[src] = fol
+        return out
+
+    def set(self, v):
+        self.t.blockSignals(True)
+        self.t.setRowCount(0)
+        for src, folders in (v or {}).items():
+            self._row(src, [folders] if isinstance(folders, str) else folders)
+        self.t.blockSignals(False)
+
+
+KINDS = {"bool": BoolField, "int": IntField, "float": FloatField, "optfloat": OptFloatField, "str": StrField,
+         "strlist": StrListField, "choice": ChoiceField, "editchoice": lambda o: ChoiceField(o, editable=True),
+         "pair": PairField, "dir": DirField, "dirlist": DirListField, "sourcemap": SourceMapField}
+
+
+class _WheelGuard(QObject):
+    """Scrolling the settings page must not change spin boxes/combos under the mouse."""
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Wheel and not obj.hasFocus():
+            ev.ignore()
+            return True
+        return False
+
+
+_guard = _WheelGuard()
+
+
+def make_field(kind, opts) -> Field:
+    w = KINDS[kind](opts)
+    for child in w.findChildren((QSpinBox, QDoubleSpinBox, QComboBox)):
+        child.setFocusPolicy(Qt.StrongFocus)
+        child.installEventFilter(_guard)
+    return w

@@ -20,9 +20,13 @@ dependencies = [
 
 [project.optional-dependencies]
 perch = ["tensorflow>=2.20", "kagglehub"]
+gui = ["PyQt5>=5.15"]
 
 [project.scripts]
 chirpwatcher = "chirpwatcher.cli:main"
+
+[project.gui-scripts]
+chirpwatcher-gui = "chirpwatcher.gui.main:main"
 
 [tool.setuptools.packages.find]
 include = ["chirpwatcher*"]
