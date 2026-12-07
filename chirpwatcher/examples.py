@@ -12,8 +12,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from chirpwatcher.viewer import file_id
-
 MAX_SECONDS = 60.0   # whole file when it is at most this long, else this much around the bout
 PX_PER_S = 90
 HEIGHT = 140
@@ -113,10 +111,12 @@ def _ruler(a: float, b: float) -> str:
     return f'<div class="exr" style="background-position:{-(a % 1) * PX_PER_S:.0f}px 0">{labels}</div>'
 
 
-def gallery(bouts: pd.DataFrame, reports_dir: Path, caption=None, all_bouts: pd.DataFrame | None = None) -> str:
+def gallery(bouts: pd.DataFrame, reports_dir: Path, caption=None, all_bouts: pd.DataFrame | None = None,
+            file_index: dict | None = None) -> str:
     """One row per bout: spectrogram of its whole file with every bout of the file shaded (this one
     framed) and a player whose position is shown as a moving line; click to play from there.
-    `all_bouts` holds the files' other bouts (default: only the given ones)."""
+    `all_bouts` holds the files' other bouts (default: only the given ones). `file_index` (path -> number
+    in the page's recordings list) lets the page play a recording from a folder the user picked."""
     import soundfile as sf
     by_file = {p: g.sort_values("onset") for p, g in (all_bouts if all_bouts is not None else bouts).groupby("path")}
     rows = []
@@ -145,8 +145,8 @@ def gallery(bouts: pd.DataFrame, reports_dir: Path, caption=None, all_bouts: pd.
             if off > a and on < b and abs(on - float(r.onset)) > 1e-6)
         which = f"bout {k} of {len(fb)}" if len(fb) > 1 else "the only bout"
         rows.append(
-            f'<div class="ex" data-a="{a:.3f}" data-on="{float(r.onset):.3f}" data-pps="{PX_PER_S}" '
-            f'data-fid="{file_id(r.path)}">'
+            f'<div class="ex" data-a="{a:.3f}" data-on="{float(r.onset):.3f}" data-pps="{PX_PER_S}"'
+            + (f' data-fi="{file_index[r.path]}"' if file_index and r.path in file_index else "") + '>'
             f'<div class="exh">{head} &middot; {which} in the file ({r.dur:.1f} s at {float(r.onset):.1f} s) &middot; '
             f'score {r.score:.2f} &middot; <a href="{href}">{html.escape(name)}</a> ({dur:.0f} s)</div>'
             f'<div class="exs"><div class="exw" style="width:{w}px">'

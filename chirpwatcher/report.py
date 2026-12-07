@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime as dt
 import html
 import json
+import os
 import re
 from pathlib import Path
 
@@ -22,7 +23,6 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from chirpwatcher.examples import GALLERY_CSS, GALLERY_JS, best_per_day, gallery, pick_examples
-from chirpwatcher.viewer import file_id
 
 SONG_C, CALL_C, SKIP_C, PEND_C, UNSC_C = "#d1495b", "#4f8fc0", "#c0c5c9", "#e8c547", "#9b7fc4"
 STATUS_ORDER = [("song", SONG_C), ("calls only", CALL_C), ("no bird sound", SKIP_C),
@@ -74,7 +74,7 @@ def _page(title: str, body: str, ref: dict | None = None, bird: str | None = Non
     script = f"<script>const CW_REF = {json.dumps(ref)};{DAYS_JS}</script>" if ref is not None else ""
     if 'class="ex"' in body or 'id="cwspec"' in body:
         script += f"<script>{GALLERY_JS}</script>"
-    if 'id="cwspec"' in body or 'data-fid=' in body:
+    if 'id="cwspec"' in body:
         script += f"<script>const CW_BIRD = {json.dumps(bird or '_')};{SPEC_JS}</script>"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -194,14 +194,15 @@ DAYS_JS = r"""
 })();
 """
 
-# ------------------------------------------------ spectrograms on demand --
-# Works when the page is served by `chirpwatcher view` (see viewer.py): the viewer draws
-# spectrograms and streams sound from the original recordings; nothing is stored.
+# ------------------------------------------------ spectrograms in the page --
+# A page opened from disk may not read files by path, so the user picks the recordings folder
+# once (remembered per bird where the browser allows it); the page then reads the WAV files
+# itself, draws spectrograms and plays them. Nothing is stored next to the reports.
 SPEC_CSS = """
 #cwpop { position:fixed; z-index:20; display:none; pointer-events:none; background:var(--card);
          border:1px solid var(--line); border-radius:6px; padding:4px 6px; box-shadow:0 4px 14px rgba(0,0,0,.25); }
 #cwpop .pt { font-size:11px; color:var(--muted); margin-bottom:3px; max-width:720px; }
-#cwpop img { display:block; background:#fff; }
+#cwpop canvas, .ex canvas { display:block; background:#fff; }
 #cwmodal { position:fixed; inset:0; z-index:30; display:none; align-items:center; justify-content:center;
            background:rgba(0,0,0,.45); }
 #cwmodal .box { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px;
@@ -209,59 +210,272 @@ SPEC_CSS = """
 #cwmodal .x { position:absolute; right:8px; top:4px; font-size:20px; background:none; border:0; color:var(--fg);
               cursor:pointer; }
 #cwmodal .ex { margin-top:16px; }
-#cwspec code { font-size:12px; }
+#cwspec .msg { color:#d1495b; }
 """
 
 SPEC_JS = r"""
 (function () {
-  const api = (p, q) => '/api/' + p + '?' + new URLSearchParams(Object.assign({bird: CW_BIRD}, q)).toString();
-  const viewer = location.protocol.startsWith('http')
-    ? fetch('/api/ping').then(r => r.ok ? r.json() : null).then(j => j && j.viewer === 'chirpwatcher' ? j : null)
-        .catch(() => null)
-    : Promise.resolve(null);
-  // Served by the viewer, the examples play through it (it also finds recordings that moved).
-  viewer.then(v => {
-    if (!v) return;
-    document.querySelectorAll('.ex[data-fid]').forEach(ex => {
-      const au = ex.querySelector('audio'), l = ex.querySelector('.exh a');
-      au.src = api('audio', {id: ex.dataset.fid});
-      if (l) l.href = au.src;
-    });
-  });
   const bar = document.getElementById('cwspec');
   if (!bar) return;
-  const cb = bar.querySelector('input'), msg = bar.querySelector('.msg');
+  const cb = bar.querySelector('input'), msg = bar.querySelector('.msg'), dirBox = bar.querySelector('.cwdir'),
+        dirName = bar.querySelector('.cwname'), pickBtn = bar.querySelector('.cwpick');
   const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
   let on = false;
   cb.checked = false;
-  cb.addEventListener('change', () => {
+
+  // ---- the page's recordings list (reports/recordings.js, loaded when first needed)
+  let files = null;
+  const loadList = () => files || (files = new Promise((ok, bad) => {
+    const s = document.createElement('script');
+    s.src = 'recordings.js';
+    s.onload = () => {
+      const d = window.CW_FILES, out = [];
+      let prev = '';
+      for (const line of d.data.split('\n')) {
+        const c = line.indexOf(',');
+        prev = prev.slice(0, +line.slice(0, c)) + line.slice(c + 1);
+        const k = prev.indexOf(':');
+        out.push({root: +prev.slice(0, k), rel: prev.slice(k + 1)});
+      }
+      ok({list: out, roots: d.roots.map(r => r.split('/').filter(x => x && !/:$/.test(x)))});
+    };
+    s.onerror = () => bad(new Error('recordings.js is missing; rebuild the report'));
+    document.head.appendChild(s);
+  }));
+
+  // ---- the recordings folder: a folder handle (Chrome, Edge; remembered) or a picked file list
+  let folder = null;
+  const KEY = 'dir:' + CW_BIRD;
+  const idb = (mode, fn) => new Promise((ok, bad) => {
+    const r = indexedDB.open('chirpwatcher', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('folders');
+    r.onerror = () => bad(r.error);
+    r.onsuccess = () => {
+      const t = r.result.transaction('folders', mode), q = fn(t.objectStore('folders'));
+      t.oncomplete = () => ok(q && q.result); t.onerror = () => bad(t.error);
+    };
+  });
+  const showFolder = () => {
+    dirBox.hidden = false;
+    dirName.textContent = folder ? folder.name : 'not chosen';
+    pickBtn.textContent = folder ? 'change\u2026' : 'choose folder\u2026';
+  };
+  async function restore() {
+    if (folder || !window.showDirectoryPicker) return;
+    let h = null;
+    try { h = await idb('readonly', st => st.get(KEY)); } catch (e) { return; }
+    if (!h) return;
+    let p = await h.queryPermission({mode: 'read'});
+    if (p === 'prompt') { try { p = await h.requestPermission({mode: 'read'}); } catch (e) { /* needs a click */ } }
+    if (p === 'granted') folder = {name: h.name, h};
+  }
+  async function pick() {
+    const list = await loadList().catch(() => null);
+    const hint = list && list.roots[0] ? list.roots[0].join('/') : '';
+    let h = null;
+    if (window.showDirectoryPicker) {
+      try { h = await showDirectoryPicker({id: 'chirpwatcher', mode: 'read'}); }
+      catch (e) { if (e.name === 'AbortError') throw e; }  // refused here: use the file input below
+    }
+    if (h) {
+      folder = {name: h.name, h};
+      try { await idb('readwrite', st => st.put(h, KEY)); } catch (e) { /* not remembered */ }
+    } else {  // Firefox, Safari: pick the folder for this visit (all its files are listed once)
+      const inp = document.createElement('input');
+      inp.type = 'file'; inp.webkitdirectory = true;
+      await new Promise(ok => { inp.onchange = ok; inp.click(); });
+      const map = new Map();
+      let name = '';
+      for (const f of inp.files) {
+        const parts = f.webkitRelativePath.split('/');
+        name = parts[0];
+        map.set(parts.slice(1).join('/').toLowerCase(), f);
+      }
+      folder = {name, map};
+    }
+    showFolder();
+    msg.textContent = '';
+    if (hint) console.log('[chirpwatcher] recordings were analysed in', hint);
+  }
+  window.cwUseFolder = f => { folder = f.map ? f : {name: f.name, h: f}; showFolder(); msg.textContent = ''; };  // tests
+  pickBtn.addEventListener('click', () => pick().catch(e => { if (e.name !== 'AbortError') msg.textContent = e.message; }));
+
+  // Where a recording is now: its path below the folder it was analysed in, under the picked
+  // folder; the picked folder may be that folder itself, one above it, or one below it.
+  let learned = null;
+  async function openFile(i) {
+    const L = await loadList(), e = L.list[i];
+    if (!e) throw new Error('not in this page\'s list (rebuild the report)');
+    if (!folder) throw new Error('choose the recordings folder first');
+    const rel = e.rel.split('/'), root = L.roots[e.root] || [];
+    const tries = [rel];
+    for (let k = root.length - 1; k >= 0; k--) tries.push(root.slice(k).concat(rel));
+    for (let k = 1; k < rel.length; k++) tries.push(rel.slice(k));
+    if (learned) tries.unshift(learned(rel, root));
+    for (const t of tries) {
+      const f = await lookup(t);
+      if (f) {
+        const n = t.length - rel.length;  // >0: folders above, <0: folders dropped
+        learned = (r, ro) => n >= 0 ? ro.slice(ro.length - n).concat(r) : r.slice(-n);
+        return f;
+      }
+    }
+    throw new Error('not found in "' + folder.name + '": ' + (root.length ? root[root.length - 1] + '/' : '') + e.rel +
+                    '. Choose the folder holding ' + (root.length ? '"' + root[root.length - 1] + '"' : 'the recordings') + '.');
+  }
+  async function lookup(parts) {
+    if (!parts.length) return null;
+    if (folder.map) return folder.map.get(parts.join('/').toLowerCase()) || null;
+    try {
+      let d = folder.h;
+      for (const p of parts.slice(0, -1)) d = await d.getDirectoryHandle(p);
+      return await (await d.getFileHandle(parts[parts.length - 1])).getFile();
+    } catch (err) { return null; }
+  }
+
+  // ---- audio: WAV read directly (no resampling), anything else through the browser's decoder
+  const decoded = new Map();  // file number -> promise {x, sr, dur, file}; the last few only
+  function audio(i) {
+    if (decoded.has(i)) { const v = decoded.get(i); decoded.delete(i); decoded.set(i, v); return v; }
+    const v = openFile(i).then(async f => {
+      const buf = await f.arrayBuffer();
+      let r = readWav(buf);
+      if (!r) {
+        const ac = new (window.AudioContext || window.webkitAudioContext)();
+        const ab = await ac.decodeAudioData(buf.slice(0));
+        const x = new Float32Array(ab.length);
+        for (let c = 0; c < ab.numberOfChannels; c++) ab.getChannelData(c).forEach((v, k) => { x[k] += v / ab.numberOfChannels; });
+        r = {x, sr: ab.sampleRate}; ac.close();
+      }
+      return {x: r.x, sr: r.sr, dur: r.x.length / r.sr, file: f};
+    });
+    v.catch(() => decoded.delete(i));
+    decoded.set(i, v);
+    while (decoded.size > 6) decoded.delete(decoded.keys().next().value);
+    return v;
+  }
+  function readWav(buf) {
+    const dv = new DataView(buf);
+    if (buf.byteLength < 44 || dv.getUint32(0) !== 0x52494646 || dv.getUint32(8) !== 0x57415645) return null;
+    let p = 12, fmt = null, data = null;
+    while (p + 8 <= buf.byteLength) {
+      const id = dv.getUint32(p), n = dv.getUint32(p + 4, true);
+      if (id === 0x666d7420) fmt = {tag: dv.getUint16(p + 8, true), ch: dv.getUint16(p + 10, true),
+                                    sr: dv.getUint32(p + 12, true), bits: dv.getUint16(p + 22, true),
+                                    sub: n >= 26 ? dv.getUint16(p + 32, true) : 1};
+      if (id === 0x64617461) { data = [p + 8, Math.min(n, buf.byteLength - p - 8)]; break; }
+      p += 8 + n + (n & 1);
+    }
+    if (!fmt || !data) return null;
+    if (fmt.tag === 0xfffe) fmt.tag = fmt.sub;  // extensible: the sub-format says PCM (1) or float (3)
+    if (fmt.tag !== 1 && fmt.tag !== 3) return null;
+    const bps = fmt.bits / 8, nfr = Math.floor(data[1] / (bps * fmt.ch)), x = new Float32Array(nfr);
+    const rd = fmt.tag === 3 && bps === 4 ? o => dv.getFloat32(o, true)
+      : bps === 2 ? o => dv.getInt16(o, true) / 32768
+      : bps === 3 ? o => ((dv.getUint8(o) | dv.getUint8(o + 1) << 8 | dv.getInt8(o + 2) << 16)) / 8388608
+      : bps === 4 ? o => dv.getInt32(o, true) / 2147483648
+      : bps === 1 ? o => (dv.getUint8(o) - 128) / 128 : null;
+    if (!rd) return null;
+    for (let k = 0, o = data[0]; k < nfr; k++) {
+      let s = 0;
+      for (let c = 0; c < fmt.ch; c++, o += bps) s += rd(o);
+      x[k] = s / fmt.ch;
+    }
+    return {x, sr: fmt.sr};
+  }
+
+  // ---- spectrogram, drawn like the report's example images (0-12 kHz, black = loud)
+  function fft(re, im) {
+    const n = re.length;
+    for (let i = 1, j = 0; i < n; i++) {
+      let bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; }
+    }
+    for (let len = 2; len <= n; len <<= 1) {
+      const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang);
+      for (let i = 0; i < n; i += len) {
+        let cr = 1, ci = 0;
+        for (let k = 0; k < len / 2; k++) {
+          const a = i + k, b = a + len / 2, tr = re[b] * cr - im[b] * ci, ti = re[b] * ci + im[b] * cr;
+          re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+          const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t;
+        }
+      }
+    }
+  }
+  function spectrogram(au, a, b, pps, H) {
+    const sr = au.sr, n = sr <= 50000 ? 512 : 1024, hop = Math.max(32, Math.floor(sr / pps / 2));
+    const seg = au.x.subarray(Math.max(0, Math.floor(a * sr)), Math.min(au.x.length, Math.floor(b * sr)));
+    const nb = Math.floor(Math.min(12000, sr / 2) * n / sr) + 1, nf = Math.max(1, Math.floor((seg.length - n) / hop) + 1);
+    const S = new Float32Array(nf * nb), win = new Float32Array(n), re = new Float32Array(n), im = new Float32Array(n);
+    for (let k = 0; k < n; k++) win[k] = 0.5 - 0.5 * Math.cos(2 * Math.PI * k / n);
+    for (let f = 0; f < nf; f++) {
+      let m = 0;
+      for (let k = 0; k < n; k++) m += seg[f * hop + k] || 0;
+      m /= n;
+      for (let k = 0; k < n; k++) { re[k] = ((seg[f * hop + k] || 0) - m) * win[k]; im[k] = 0; }
+      fft(re, im);
+      for (let k = 0; k < nb; k++) S[f * nb + k] = 10 * Math.log10(re[k] * re[k] + im[k] * im[k] + 1e-20);
+    }
+    const smp = [];
+    for (let k = 0; k < S.length; k += Math.max(1, Math.floor(S.length / 200000))) smp.push(S[k]);
+    smp.sort((u, v) => u - v);
+    const q = p => smp[Math.min(smp.length - 1, Math.floor(p * smp.length))];
+    const hi = q(0.997), lo = Math.min(q(0.65) + 3, hi - 20);
+    const c0 = document.createElement('canvas'); c0.width = nf; c0.height = nb;
+    const g = c0.getContext('2d'), img = g.createImageData(nf, nb);
+    for (let f = 0; f < nf; f++) for (let k = 0; k < nb; k++) {
+      const v = Math.pow(Math.min(1, Math.max(0, (S[f * nb + k] - lo) / (hi - lo))), 0.8), o = ((nb - 1 - k) * nf + f) * 4;
+      img.data[o] = img.data[o + 1] = img.data[o + 2] = 255 * (1 - v); img.data[o + 3] = 255;
+    }
+    g.putImageData(img, 0, 0);
+    const c = document.createElement('canvas');
+    c.width = Math.max(40, Math.round((b - a) * pps)); c.height = H;
+    const g2 = c.getContext('2d'); g2.imageSmoothingEnabled = true; g2.drawImage(c0, 0, 0, c.width, c.height);
+    return c;
+  }
+
+  // ---- bouts of each file (from the score plot) and the dots' data
+  let boutsOf = null;
+  const fileBouts = i => {
+    if (!boutsOf) {
+      boutsOf = new Map();
+      document.querySelectorAll('.js-plotly-plot').forEach(gd => (gd._fullData || []).forEach(t => {
+        if (t.name !== 'song bouts' || !t.customdata || !(t.customdata[0] && t.customdata[0].length === 3)) return;
+        for (const r of t.customdata) {
+          const k = Math.round(r[0]), l = boutsOf.get(k) || [];
+          if (!l.some(x => Math.abs(x[0] - r[1]) < 1e-3)) l.push([+r[1], +r[2]]);
+          boutsOf.set(k, l);
+        }
+      }));
+      boutsOf.forEach(l => l.sort((u, v) => u[0] - v[0]));
+    }
+    return boutsOf.get(i) || [];
+  };
+  const norm = cd => typeof cd === 'number' ? [cd, -1, -1] : (cd && cd.length === 3 ? [Math.round(cd[0]), +cd[1], +cd[2]] : null);
+  const span = (cd, bouts, au) => cd[1] >= 0 ? [cd[1], cd[2]] : (bouts.length ? bouts[0] : [0, Math.min(au.dur, 5)]);
+  function head(cd, bouts, au) {
+    const n = bouts.length, [a] = span(cd, bouts, au), k = bouts.findIndex(b => Math.abs(b[0] - a) < 1e-3);
+    const what = cd[1] >= 0 ? (n > 1 ? `bout ${k + 1} of ${n}` : 'the only bout') +
+      ` (${(cd[2] - cd[1]).toFixed(1)} s at ${cd[1].toFixed(1)} s)` : `${n} song bout${n === 1 ? '' : 's'}`;
+    return `${what} &middot; ${esc(au.file.name)} (${au.dur.toFixed(0)} s)`;
+  }
+
+  // ---- the switch
+  const problem = e => { msg.textContent = ' ' + (e && e.message || e); };
+  cb.addEventListener('change', async () => {
     on = false; msg.textContent = ''; hide();
     if (!cb.checked) return;
-    viewer.then(v => {
-      if (v) { on = cb.checked; return; }
-      msg.innerHTML = ' &mdash; needs the ChirpWatcher viewer, which reads the recordings: open the reports ' +
-        'with <code>chirpwatcher view</code> or the GUI\'s "Open ... report" buttons.';
-    });
+    try {
+      await loadList();
+      await restore();
+      showFolder();
+      if (!folder) msg.textContent = ' Choose the folder with this bird\'s recordings (once).';
+      on = cb.checked;
+    } catch (e) { problem(e); }
   });
-  const cache = {};
-  const fileInfo = id => cache[id] || (cache[id] = fetch(api('file', {id})).then(r => r.json()));
-  const missing = f => f.error ? esc(f.error) : 'Recording not found: ' + esc(f.path) +
-    '<br>Moved? Set the bird\'s recordings folder to the new place, or start the viewer with ' +
-    '<code>chirpwatcher view --remap OLD_FOLDER=NEW_FOLDER</code>.';
-  const span = (cd, f) => cd[1] >= 0 ? [cd[1], cd[2]] : f.focus;
-  // Plot dots carry the file id as a number (a bout: [id, onset, offset]).
-  const hex = n => Math.round(n).toString(16).padStart(10, '0');
-  const norm = cd => typeof cd === 'number' ? [hex(cd), -1, -1]
-    : (cd && cd.length === 3 ? [typeof cd[0] === 'number' ? hex(cd[0]) : cd[0], +cd[1], +cd[2]] : null);
-  const head = (cd, f) => {
-    const n = f.bouts.length, [a] = span(cd, f);
-    const k = f.bouts.findIndex(b => Math.abs(b[0] - a) < 1e-3);
-    const what = cd[1] >= 0 ? (n > 1 ? `bout ${k + 1} of ${n}` : 'the only bout') + ` (${(cd[2] - cd[1]).toFixed(1)} s at ${cd[1].toFixed(1)} s)`
-                            : `${n} song bout${n === 1 ? '' : 's'}`;
-    return `${esc((f.rec_time || '').replace('T', ' ').slice(0, 19))} &middot; ${what} &middot; best window ` +
-      `${f.score == null ? '-' : (+f.score).toFixed(2)} &middot; ${esc(f.name)} (${f.duration.toFixed(0)} s)` +
-      (f.moved ? ' &middot; <i>found in a new place</i>' : '');
-  };
 
   // ---- pop-up under the pointer
   const pop = document.createElement('div'); pop.id = 'cwpop'; document.body.appendChild(pop);
@@ -273,59 +487,74 @@ SPEC_JS = r"""
     pop.style.top = Math.min(Math.max(4, my - h / 2), innerHeight - h - 4) + 'px';
   }
   function hide() { tok++; clearTimeout(timer); pop.style.display = 'none'; }
+  function say(html) { pop.innerHTML = '<div class="pt">' + html + '</div>'; pop.style.display = 'block'; place(); }
   function show(cd) {
     const t = ++tok; clearTimeout(timer);
-    timer = setTimeout(() => fileInfo(cd[0]).then(f => {
+    if (!folder) return say('Choose the recordings folder (button above the raster).');
+    timer = setTimeout(() => audio(cd[0]).then(au => {
       if (t !== tok) return;
-      if (f.error || !f.found) { pop.innerHTML = '<div class="pt">' + missing(f) + '</div>'; }
-      else {
-        const [on, off] = span(cd, f);
-        let a = Math.max(0, on - 1), b = Math.min(f.duration, Math.max(off + 1, a + 4));
-        if (b - a > 12) b = a + 12;
-        const w = Math.round((b - a) * 60);
-        pop.innerHTML = '<div class="pt">' + head(cd, f) + '</div><img width="' + w + '" height="110" src="' +
-          api('spec', {id: f.id, a: a.toFixed(2), b: b.toFixed(2), pps: 60, h: 110}) + '" alt="">';
-      }
+      const bouts = fileBouts(cd[0]), [on, off] = span(cd, bouts, au);
+      const a = Math.max(0, on - 1), b = Math.min(au.dur, Math.max(off + 1, a + 4), a + 12);
+      pop.innerHTML = '<div class="pt">' + head(cd, bouts, au) + '</div>';
+      pop.appendChild(spectrogram(au, a, b, 60, 110));
       pop.style.display = 'block'; place();
-    }), 120);
+    }).catch(e => { if (t === tok) say(esc(e.message)); }), 100);
   }
 
-  // ---- player
+  // ---- player (the gallery's: moving line, click to play from a point)
   const modal = document.createElement('div'); modal.id = 'cwmodal';
   modal.innerHTML = '<div class="box"><button class="x" title="Close (Esc)">&times;</button><div class="body"></div></div>';
   document.body.appendChild(modal);
   const body = modal.querySelector('.body');
-  function close() { body.querySelectorAll('audio').forEach(a => a.pause()); body.innerHTML = ''; modal.style.display = 'none'; }
+  let url = null;
+  function close() {
+    body.querySelectorAll('audio').forEach(a => a.pause());
+    body.innerHTML = ''; modal.style.display = 'none';
+    if (url) { URL.revokeObjectURL(url); url = null; }
+  }
   modal.addEventListener('click', e => { if (e.target === modal) close(); });
   modal.querySelector('.x').addEventListener('click', close);
   document.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
-  function open(cd) {
+  async function open(cd) {
     hide();
-    fileInfo(cd[0]).then(f => {
-      modal.style.display = 'flex';
-      if (f.error || !f.found) { body.innerHTML = '<p>' + missing(f) + '</p>'; return; }
-      const [on, off] = span(cd, f), pps = 90, H = 140, M = f.max_seconds, d = f.duration;
-      let a = 0, b = d;
-      if (d > M) { a = Math.floor(Math.min(Math.max(0, (on + off) / 2 - M / 2), d - M)); b = Math.min(d, a + M); }
-      const px = t => ((t - a) * pps).toFixed(0), w = Math.round((b - a) * pps);
-      const marks = f.bouts.filter(x => x[1] > a && x[0] < b && Math.abs(x[0] - on) > 1e-3)
-        .map(x => `<div class="exo" style="left:${px(x[0])}px;width:${Math.max(2, (x[1] - x[0]) * pps).toFixed(0)}px"></div>`).join('');
-      const frame = (cd[1] >= 0 || f.bouts.length)
-        ? `<div class="exb" style="left:${px(on)}px;width:${Math.max(2, (off - on) * pps).toFixed(0)}px"></div>` : '';
-      let ticks = '';
-      for (let t = Math.ceil(a / 5) * 5; t <= b + 1e-9; t += 5) ticks += `<span style="left:${px(t)}px">${t}s</span>`;
-      body.innerHTML = `<div class="ex" data-a="${a}" data-on="${on}" data-pps="${pps}">` +
-        `<div class="exh">${head(cd, f)}</div><div class="exs"><div class="exw" style="width:${w}px">` +
-        `<img src="${api('spec', {id: f.id, a: a.toFixed(2), b: b.toFixed(2), pps, h: H})}" width="${w}" height="${H}" ` +
-        `alt="spectrogram" title="0-12 kHz; click to play from here">${marks}${frame}` +
-        `<div class="exp" style="left:${px(on)}px"></div>` +
-        `<div class="exr" style="background-position:${(-(a % 1) * pps).toFixed(0)}px 0">${ticks}</div></div></div>` +
-        `<audio controls preload="auto" src="${api('audio', {id: f.id})}"></audio></div>`;
-      const ex = body.querySelector('.ex');
-      window.cwInitEx(ex);
-      ex.querySelector('audio').play().catch(() => {});
-    });
+    if (!folder) { problem('Choose the recordings folder first.'); return; }
+    close();
+    modal.style.display = 'flex';
+    body.innerHTML = '<p class="note">reading the recording&hellip;</p>';
+    let au;
+    try { au = await audio(cd[0]); } catch (e) { body.innerHTML = '<p>' + esc(e.message) + '</p>'; return; }
+    const bouts = fileBouts(cd[0]), [on, off] = span(cd, bouts, au), pps = 90, H = 140, M = 60, d = au.dur;
+    let a = 0, b = d;
+    if (d > M) { a = Math.floor(Math.min(Math.max(0, (on + off) / 2 - M / 2), d - M)); b = Math.min(d, a + M); }
+    const px = t => ((t - a) * pps).toFixed(0), w = Math.max(40, Math.round((b - a) * pps));
+    const marks = bouts.filter(x => x[1] > a && x[0] < b && Math.abs(x[0] - on) > 1e-3)
+      .map(x => `<div class="exo" style="left:${px(x[0])}px;width:${Math.max(2, (x[1] - x[0]) * pps).toFixed(0)}px"></div>`).join('');
+    const frame = (cd[1] >= 0 || bouts.length)
+      ? `<div class="exb" style="left:${px(on)}px;width:${Math.max(2, (off - on) * pps).toFixed(0)}px"></div>` : '';
+    let ticks = '';
+    for (let t = Math.ceil(a / 5) * 5; t <= b + 1e-9; t += 5) ticks += `<span style="left:${px(t)}px">${t}s</span>`;
+    url = URL.createObjectURL(au.file);
+    body.innerHTML = `<div class="ex" data-a="${a}" data-on="${on}" data-pps="${pps}">` +
+      `<div class="exh">${head(cd, bouts, au)}</div><div class="exs"><div class="exw" style="width:${w}px">` +
+      `${marks}${frame}<div class="exp" style="left:${px(on)}px"></div>` +
+      `<div class="exr" style="background-position:${(-(a % 1) * pps).toFixed(0)}px 0">${ticks}</div></div></div>` +
+      `<audio controls preload="auto" src="${url}"></audio></div>`;
+    const ex = body.querySelector('.ex'), wr = ex.querySelector('.exw'), c = spectrogram(au, a, b, pps, H);
+    c.title = '0-12 kHz; click to play from here';
+    wr.insertBefore(c, wr.firstChild);
+    window.cwInitEx(ex);
+    ex.querySelector('audio').play().catch(() => {});
   }
+
+  // ---- gallery examples whose relative link does not reach the recording: play from the folder
+  document.querySelectorAll('.gallery .ex[data-fi]').forEach(ex => {
+    const au = ex.querySelector('audio');
+    au.addEventListener('error', () => {
+      if (!folder || au.dataset.cw) return;
+      au.dataset.cw = '1';
+      openFile(+ex.dataset.fi).then(f => { au.src = URL.createObjectURL(f); au.play().catch(() => {}); }).catch(() => {});
+    });
+  });
 
   function hook() {
     document.querySelectorAll('.js-plotly-plot').forEach(gd => {
@@ -341,6 +570,7 @@ SPEC_JS = r"""
   window.addEventListener('load', hook);
 })();
 """
+
 
 
 def _fig_html(fig: go.Figure, top: int = 50) -> str:
@@ -683,7 +913,7 @@ def _day_axis(x0, x1, n_days: int) -> dict:
                 ticktext=[t.strftime("%b %d") for t in noons], title="day")
 
 
-def _raster(song: pd.DataFrame, b: pd.DataFrame, days: list, shift: int) -> str:
+def _raster(song: pd.DataFrame, b: pd.DataFrame, days: list, shift: int, fidx: dict) -> str:
     """One dot per song bout (or per song file), spread sideways by density; time goes up."""
     rng = np.random.default_rng(0)
     x0, x1 = _day_range(days)
@@ -701,7 +931,7 @@ def _raster(song: pd.DataFrame, b: pd.DataFrame, days: list, shift: int) -> str:
         off = _sina(dd, hours, rng)
         x = pd.to_datetime(pd.Series(dd)) + pd.to_timedelta(0.5 + off, unit="D")
         fig.add_scattergl(x=x, y=d["tod_ts"], mode="markers", name=kind, visible=(kind == "song bouts"),
-                          customdata=_ids(d, kind == "song bouts"),
+                          customdata=_ids(d, kind == "song bouts", fidx),
                           marker=dict(size=size, opacity=0.45, color=SONG_C if kind == "song bouts" else "#8c2f3c",
                                       line=dict(width=0)),
                           text=label, hovertemplate="%{text}<extra></extra>", showlegend=False)
@@ -719,13 +949,41 @@ def _raster(song: pd.DataFrame, b: pd.DataFrame, days: list, shift: int) -> str:
     return _fig_html(fig, top=95)
 
 
-def _ids(d: pd.DataFrame, bouts: bool) -> np.ndarray:
-    """Per dot, for the viewer: the file id as a number (bouts: [id, onset, offset]). Numeric arrays
-    are stored in binary in the page, which keeps pages with many dots small."""
-    ids = np.array([int(file_id(p), 16) for p in d["path"]], np.float64)  # 40 bits: exact in a double
+def _ids(d: pd.DataFrame, bouts: bool, fidx: dict) -> np.ndarray:
+    """Per dot: the file's number in the page's recordings list (bouts: [number, onset, offset]).
+    Numeric arrays are stored in binary in the page, which keeps pages with many dots small."""
+    idx = np.array([fidx[p] for p in d["path"]], np.int32)
     if bouts:
-        return np.column_stack([ids, d["onset"].to_numpy(np.float64), d["offset"].to_numpy(np.float64)])
-    return ids
+        return np.column_stack([idx.astype(np.float64), d["onset"].to_numpy(np.float64),
+                                d["offset"].to_numpy(np.float64)])
+    return idx
+
+
+def write_recordings(reports_dir: Path, paths, roots) -> dict:
+    """reports/recordings.js: where each plotted recording is, relative to the bird's recordings
+    folder, so the page can open it from a folder the user picks (wherever the data is now).
+    Front-coded (shared prefix length + rest), because neighbouring names share most characters.
+    Returns path -> number used by the plots."""
+    rp = [Path(r) for r in roots]
+    entries = []
+    for path in paths:
+        q, key = Path(path), None
+        for i, r in enumerate(rp):
+            try:
+                key = f"{i}:{q.relative_to(r).as_posix()}"
+                break
+            except ValueError:
+                pass
+        entries.append((key or "-1:" + "/".join(q.parts[1:]), path))
+    entries.sort()
+    lines, prev = [], ""
+    for key, _ in entries:
+        n = len(os.path.commonprefix([prev, key]))
+        lines.append(f"{n},{key[n:]}")
+        prev = key
+    data = {"roots": [r.as_posix() for r in rp], "data": "\n".join(lines)}
+    (reports_dir / "recordings.js").write_text("window.CW_FILES = " + json.dumps(data) + ";\n", encoding="utf-8")
+    return {path: i for i, (_, path) in enumerate(entries)}
 
 
 def _ms(ts: pd.Series) -> np.ndarray:
@@ -736,24 +994,29 @@ def _ms(ts: pd.Series) -> np.ndarray:
 MAX_FILE_DOTS = 15000
 
 
-def _score_plot(df: pd.DataFrame, b: pd.DataFrame, days: list, thr: float) -> str:
-    """Song score against date and time: one dot per bout, or per analysed file (song and not)."""
+def _score_files(df: pd.DataFrame):
     files = df[df["song_score_max"].notna() & df["rec_time"].notna()]
     song, other = files[files["status"] == "song"], files[files["status"] != "song"]
     cut = len(other) > MAX_FILE_DOTS
     if cut:
         other = other.nlargest(MAX_FILE_DOTS, "song_score_max")
+    return files, song, other, cut
+
+
+def _score_plot(df: pd.DataFrame, b: pd.DataFrame, days: list, thr: float, fidx: dict) -> str:
+    """Song score against date and time: one dot per bout, or per analysed file (song and not)."""
+    files, song, other, cut = _score_files(df)
     x0, x1 = _day_range(days)
     fig = go.Figure()
     fig.add_scattergl(x=_ms(b["time"]), y=b["score"].to_numpy(np.float32), mode="markers", name="song bouts",
-                      customdata=_ids(b, True),
+                      customdata=_ids(b, True, fidx),
                       text=[f"{du:.1f} s bout" for du in b["dur"]],
                       marker=dict(size=5, opacity=0.5, color=SONG_C, line=dict(width=0)),
                       hovertemplate="%{x|%Y-%m-%d %H:%M:%S} · score %{y:.2f} · %{text}<extra></extra>")
     for name, d, c, vis in (("not song", other, "#9aa0a6", False), ("song files", song, "#8c2f3c", False)):
         fig.add_scattergl(x=_ms(d["rec_time"]), y=d["song_score_max"].to_numpy(np.float32), mode="markers",
                           name=name, visible=vis,
-                          customdata=_ids(d, False),
+                          customdata=_ids(d, False, fidx),
                           marker=dict(size=4 if name == "not song" else 5, opacity=0.45, color=c, line=dict(width=0)),
                           hovertemplate="%{x|%Y-%m-%d %H:%M:%S} · best window %{y:.2f} · " + name + "<extra></extra>")
     lo = min(0.0, float(np.nanmin(files["song_score_max"])) if len(files) else 0.0)
@@ -773,8 +1036,10 @@ def _score_plot(df: pd.DataFrame, b: pd.DataFrame, days: list, thr: float) -> st
     return _fig_html(fig, top=95)
 
 
-SPEC_BAR = ('<div class="refbar" id="cwspec"><label><input type="checkbox"> Show spectrograms: pointer on a dot '
-            "of the raster or score plot shows its sound; click the dot to open it and play it</label>"
+SPEC_BAR = ('<div class="refbar" id="cwspec"><label><input type="checkbox"> Show spectrograms</label>'
+            '<span class="note">pointer on a dot of the raster or score plot: its spectrogram; click: open and '
+            'play it</span><span class="cwdir" hidden>&middot; recordings: <b class="cwname"></b> '
+            '<button type="button" class="cwpick">choose folder&hellip;</button></span>'
             '<span class="note msg"></span></div>')
 
 
@@ -826,17 +1091,20 @@ def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, r
         d = df[df["source"].astype(str) == src]
         bs = bouts[bouts["source"].astype(str) == src]
         parts.append(_heatmap(d, bs, days, shift, f"{src}: activity by day and time of day"))
-    parts.append(SPEC_BAR)
-    parts.append(_raster(song, bouts, days, shift))
-    parts.append(_score_plot(df, bouts, days, _threshold(cfg, df)))
-
     ex = best_per_day(bouts, 60)
+    _, sf_song, sf_other, _ = _score_files(df)
+    plotted = set(song["path"]) | set(bouts["path"]) | set(sf_song["path"]) | set(sf_other["path"]) | set(ex["path"])
+    fidx = write_recordings(reports_dir, sorted(plotted), cfg["watch"]["roots"])
+    parts.append(SPEC_BAR)
+    parts.append(_raster(song, bouts, days, shift, fidx))
+    parts.append(_score_plot(df, bouts, days, _threshold(cfg, df), fidx))
+
     if len(ex):
         parts.append("<h2>Song examples, one per day</h2>"
                      '<p class="note">The best-scoring bout of each day, newest first, to follow song '
                      "development. " + EXAMPLES_NOTE + "</p>"
                      + gallery(ex, reports_dir, caption=lambda r: f"{r.day}{_dn(r.day)} {r.time:%H:%M}",
-                               all_bouts=bouts[bouts["path"].isin(set(ex["path"]))]))
+                               all_bouts=bouts[bouts["path"].isin(set(ex["path"]))], file_index=fidx))
 
     parts.append("<h2>Days</h2>" + _summary_table(df, link_days=True))
     parts.append(BOUT_NOTE.format(gap=cfg["song"]["bout_gap_seconds"]))

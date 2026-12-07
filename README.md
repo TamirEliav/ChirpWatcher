@@ -72,7 +72,6 @@ chirpwatcher birds                       # list birds with today's status
 chirpwatcher watch                       # keep watching every enabled bird
 chirpwatcher scan --bird ZF_26251        # process everything once + write reports (default: all birds)
 chirpwatcher report                      # rewrite reports from the databases
-chirpwatcher view                        # open the reports, with spectrograms and sound of any dot
 chirpwatcher rescore --bird ZF_26251     # re-score song from stored embeddings after changing references
 chirpwatcher bouts --bird ZF_26251       # re-cut song bouts (after changing song.bout_* settings)
 chirpwatcher starter-reference --bird NG_152   # clips to review for a bird without reference songs
@@ -290,26 +289,20 @@ that point. Images are cached in `reports/examples/`. The players link to the or
 files (by a path relative to the reports folder), so they play only on a PC that has the
 recordings.
 
-**Spectrogram of any dot (report viewer).** Open the reports through the viewer and tick
-"Show spectrograms" (above the raster; off by default): with the pointer on a dot of the
-raster or the song score plot, a pop-up shows that bout's (or file's) spectrogram; click
-the dot to open the whole file with a player, the bouts shaded and a line following the
-sound (click the spectrogram to play from there; Esc closes).
+**Spectrogram of any dot.** Tick "Show spectrograms" above the raster (off by default):
+with the pointer on a dot of the raster or the song score plot, a pop-up shows that bout's
+(or file's) spectrogram; click the dot to open the whole file with a player, the bouts
+shaded and a line following the sound (click the spectrogram to play from there; Esc
+closes). The page does this by itself, no extra program: the first time, it asks for the
+bird's recordings folder (a page opened from disk may not read files by their path), then
+reads the WAV files it needs and draws them in the browser. Nothing is saved next to the
+reports except `recordings.js`, the list of plotted recordings (paths relative to the
+bird's recordings folder, under 1 MB).
 
-```powershell
-chirpwatcher view                  # station page; --bird NG_152 for one bird's overview
-```
-
-The GUI's "Open ... report" and "Open station dashboard" buttons use the viewer by
-themselves. It is a small web server for this computer only (127.0.0.1): it draws each
-spectrogram when asked, keeps it in memory only, and streams the sound from the recording
-itself, so nothing is added to the output folder. Opened as a plain file the reports still
-work, only without this.
-
-Recordings that moved are found again: first under the bird's current recordings folder
-(after moving the data, point the bird at the new place), then next to the ChirpWatcher
-output (when the data folder and the output were moved together, e.g. to another drive);
-for anything else give `chirpwatcher view --remap D:/old/place=E:/new/place`.
+* Chrome and Edge remember the folder for each bird (they may ask once per visit to allow
+  reading it again). Firefox and Safari ask for the folder on each visit.
+* Pick the bird's recordings folder, or any folder above or below it: when the data moved
+  (another drive, another PC), pick it where it is now.
 
 ## Filenames
 

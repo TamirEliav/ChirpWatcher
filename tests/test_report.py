@@ -67,6 +67,8 @@ def test_reports_with_bouts_and_examples(tmp_path):
     assert len(list((out / "examples").glob("*.png"))) == 1
     idx = (out / "index.html").read_text(encoding="utf-8")
     assert "histogram2d" in idx and "one dot per bout" in idx and "one per day" in idx
+    assert "Song score over time" in idx and 'id="cwspec"' in idx and 'data-fi="0"' in idx
+    assert (out / "recordings.js").exists() and not list(out.rglob("*.wav"))
     store.close()
 
 
@@ -160,3 +162,28 @@ def test_reference_labels_keep_only_sure_windows(tmp_path):
     assert np.allclose(sorted(X[:2, 0]), [0.8, 0.9], atol=1e-3)     # 0.5 is unsure: left out
     assert all(v < 0.3 for v in X[2:, 0])                           # 2 of the 3 sure not-song
     store.close()
+
+
+def test_recordings_list_is_front_coded_and_relative(tmp_path):
+    import json
+    from pathlib import Path
+    from chirpwatcher.report import write_recordings
+    root = tmp_path / "data" / "NG_152"
+    paths = [str(root / "day_5" / f"bird_NG152_17775{i}_20260430.wav") for i in (10, 11, 2)] + ["X:/elsewhere/a.wav"]
+    idx = write_recordings(tmp_path, paths, [str(root)])
+    text = (tmp_path / "recordings.js").read_text(encoding="utf-8")
+    d = json.loads(text[text.index("=") + 1:].strip().rstrip(";"))
+    assert d["roots"] == [root.as_posix()]
+    out, prev = [], ""
+    for line in d["data"].split("\n"):  # the page's decoder, in Python
+        n, rest = line.split(",", 1)
+        prev = prev[:int(n)] + rest
+        out.append(prev)
+    for p, i in idx.items():
+        r, rel = out[i].split(":", 1)
+        if r == "0":
+            assert root / rel == Path(p)
+        else:
+            assert r == "-1" and rel == "elsewhere/a.wav"
+    assert sorted(idx.values()) == list(range(len(paths)))
+    assert len(d["data"]) < sum(len(p) for p in paths) / 2   # shared prefixes stored once
