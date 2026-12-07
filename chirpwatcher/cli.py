@@ -81,6 +81,10 @@ def cmd_scan(args):
             t0 = time.time()
             n = discover(cfg, store, parser)
             print(f"[scan] {_who(cfg)}{n} new/changed files registered in {time.time() - t0:.1f}s")
+            from chirpwatcher.rescore import requeue_missing_embeddings
+            k = requeue_missing_embeddings(cfg, store)
+            if k:
+                print(f"[scan] {_who(cfg)}{k} scored files had no stored embeddings; re-queued for Perch")
             _print_stats(Processor(cfg, store).run(limit=args.limit), _who(cfg))
             _bouts(cfg, store, only_missing=True)
             if not args.no_report:
@@ -227,7 +231,7 @@ def cmd_train(args):
     from chirpwatcher.perch import shared_model
 
     with runtime.hold_bird(cfg.output_dir, "train"):
-        model = shared_model(cfg["perch"]["model"], cfg["resources"]["device"])
+        model = shared_model(cfg["perch"]["model"], cfg["resources"]["device"], cfg["resources"].get("wsl"))
         X, y = [], []
         for label, folders in ((1, args.song), (0, args.not_song)):
             for f in folders:
@@ -278,9 +282,9 @@ def cmd_benchmark(args):
     st, _ = _setup(args, need_birds=False)
     cfg = st.base_config()
     import numpy as np
-    from chirpwatcher.perch import PerchModel
+    from chirpwatcher.perch import shared_model
     t0 = time.time()
-    m = PerchModel(cfg["perch"]["model"], cfg["resources"]["device"])
+    m = shared_model(cfg["perch"]["model"], cfg["resources"]["device"], cfg["resources"].get("wsl"))
     print(f"model {m.name} on {m.device}: load {time.time() - t0:.1f}s, {len(m.labels)} labels")
     bs = int(cfg["perch"]["batch_size"])
     x = (np.random.default_rng(0).standard_normal((bs, m.window)) * 0.01).astype(np.float32)
@@ -290,7 +294,8 @@ def cmd_benchmark(args):
     for _ in range(reps):
         m.infer(x)
     per = (time.time() - t0) / (reps * bs)
-    print(f"{per * 1000:.1f} ms per 5 s window with {cfg['resources']['max_threads']} threads "
+    how = m.device if cfg["resources"]["device"] == "wsl" else f"{cfg['resources']['max_threads']} threads"
+    print(f"{per * 1000:.1f} ms per 5 s window with {how} "
           f"-> {5 / per:.0f}x real time ({3600 / 5 * per:.1f} s per hour of audio)")
 
 

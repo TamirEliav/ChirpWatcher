@@ -47,8 +47,11 @@ SECTIONS = [
         ("resources.max_threads", "CPU threads", "int", (1, CPU),
          f"Threads for Perch/numpy. This PC has {CPU}. Fewer = gentler on the recorder."),
         ("resources.priority", "Process priority", "choice", ["below_normal", "idle", "normal"], ""),
-        ("resources.device", "Device", "choice", ["auto", "cpu", "gpu"],
-         "Native Windows TensorFlow is CPU-only; GPU needs Linux/WSL2."),
+        ("resources.device", "Device", "choice", ["auto", "cpu", "gpu", "wsl"],
+         "Native Windows TensorFlow is CPU-only. wsl: Perch runs on the GPU in WSL2 (a server ChirpWatcher "
+         "starts on demand; needs TensorFlow with CUDA in WSL, see README)."),
+        ("resources.prep_threads", "File-reading threads", "int", (1, CPU),
+         "Files read and analysed in parallel while Perch runs."),
     ]),
     ("Watching", False, [
         ("watch.poll_seconds", "Check for new files every (s)", "int", (2, 3600), ""),

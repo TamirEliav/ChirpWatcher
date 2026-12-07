@@ -25,11 +25,31 @@ def load_embeddings(output_dir: Path) -> dict[str, tuple[np.ndarray, np.ndarray]
     return out
 
 
+def requeue_missing_embeddings(cfg, store) -> int:
+    """Files Perch scored whose embeddings never reached disk (e.g. the process was killed
+    between a database commit and the next embeddings file) go back in the queue."""
+    if not cfg["perch"]["store_embeddings"]:
+        return 0
+    have: set[str] = set()
+    for f in (cfg.output_dir / "embeddings").glob("*.npz"):
+        try:
+            with np.load(f, allow_pickle=False) as z:
+                have.update(map(str, np.unique(z["path"])))
+        except Exception:
+            continue
+    scored = [r[0] for r in store.con.execute(
+        "SELECT path FROM files WHERE t2_done=1 AND COALESCE(t2_skipped, 0)=0 AND n_windows > 0")]
+    missing = [p for p in scored if p not in have]
+    if missing:
+        store.requeue_t2(missing)
+    return len(missing)
+
+
 def rescore(cfg, store) -> dict:
     from chirpwatcher.perch import shared_model
     from chirpwatcher.song import SongScorer
 
-    model = shared_model(cfg["perch"]["model"], cfg["resources"]["device"])
+    model = shared_model(cfg["perch"]["model"], cfg["resources"]["device"], cfg["resources"].get("wsl"))
     scorer = SongScorer(cfg, model)
     if scorer.method == "zero_shot":
         raise SystemExit("zero_shot scores come from Perch logits, which are not stored; "

@@ -157,6 +157,17 @@ class Store:
     def set_error(self, path: str, msg: str):
         self.con.execute("UPDATE files SET error=? WHERE path=?", (msg[:500], path))
 
+    def requeue_t2(self, paths: list[str]):
+        """Send these files back to Perch (their tier-1 results stay)."""
+        for p in paths:
+            self.con.execute("UPDATE files SET t2_done=0, t2_skipped=0, t2_model=NULL, n_windows=NULL, "
+                             "song_score_max=NULL, song_windows=NULL, song_sec=NULL, is_song=NULL, "
+                             "vocal_score_max=NULL, vocal_windows=NULL, song_bouts=NULL, song_bout_sec=NULL "
+                             "WHERE path=?", (p,))
+            self.con.execute("DELETE FROM windows WHERE path=?", (p,))
+            self.con.execute("DELETE FROM bouts WHERE path=?", (p,))
+        self.con.commit()
+
     def reset_t2(self):
         self.con.execute("UPDATE files SET t2_done=0, t2_skipped=0, t2_model=NULL, n_windows=NULL, "
                          "song_score_max=NULL, song_windows=NULL, song_sec=NULL, is_song=NULL, "

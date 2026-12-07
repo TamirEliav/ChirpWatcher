@@ -281,8 +281,28 @@ recordings.
 ## CPU / GPU
 
 The process runs at below-normal priority with a capped thread count, so it can share a PC
-with the recorder. TensorFlow has no native GPU support on Windows (since 2.11): there Perch
-runs on the CPU; on Linux/WSL2 `resources.device: auto|gpu` uses the GPU.
+with the recorder. While Perch runs, `resources.prep_threads` threads (default 4) read and
+analyse the next files.
+
+TensorFlow has no native GPU support on Windows (since 2.11), so there Perch runs on the
+CPU. On an analysis PC with an NVIDIA GPU, run Perch on the GPU through WSL2:
+
+1. In WSL (Ubuntu), make an environment with TensorFlow for CUDA (one time):
+
+   ```bash
+   conda create -n chirpwatcher-gpu python=3.11 numpy
+   ~/miniforge3/envs/chirpwatcher-gpu/bin/pip install "tensorflow[and-cuda]==2.22.*"
+   ```
+
+2. Set `resources: {device: wsl}` in the station's `defaults` (GUI: Station defaults →
+   Performance → Device). Other settings, if yours differ:
+   `resources: {wsl: {distro: Ubuntu-24.04, python: ~/miniforge3/envs/chirpwatcher-gpu/bin/python, port: 8770}}`.
+
+ChirpWatcher then starts a small Perch server in WSL when it first needs Perch
+(`chirpwatcher/perch_server.py`; log in `/tmp/chirpwatcher-perch-8770.log` in WSL). Every
+ChirpWatcher process on the PC shares it, and it exits after 30 idle minutes. Files, the
+database and reports stay on Windows; only the 5 s windows go to the server. On Linux, or
+inside WSL, `resources.device: auto|gpu` uses the GPU directly.
 
 ## Tests
 

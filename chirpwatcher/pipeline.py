@@ -104,7 +104,7 @@ class Processor:
             from chirpwatcher.song import SongScorer
             t0 = time.time()
             fresh = (self.cfg["perch"]["model"], self.cfg["resources"]["device"]) not in _SHARED
-            self.model = shared_model(self.cfg["perch"]["model"], self.cfg["resources"]["device"])
+            self.model = shared_model(self.cfg["perch"]["model"], self.cfg["resources"]["device"], self.cfg["resources"].get("wsl"))
             if fresh:
                 print(f"[perch] loaded {self.model.name} on {self.model.device} "
                       f"({len(self.model.labels)} labels) in {time.time() - t0:.1f}s")
@@ -129,42 +129,73 @@ class Processor:
         n_queued_windows = 0
         bs = int(self.cfg["perch"]["batch_size"])
 
-        for i, (path, t1_done, t2_done, source) in enumerate(todo):
-            if should_stop and should_stop():
-                break
-            if on_file:
-                on_file(i, len(todo), path)
+        gate = float(self.cfg["tier1"]["gate_min_sound_sec"])
+
+        def prep(item):
+            """Read + tier 1 (+ Perch windows): runs in worker threads, ahead of the Perch batches."""
+            path, t1_done, t2_done, source = item
             try:
                 x, sr = audio.load_mono(path, self.cfg["perch"]["channel"])
                 t1 = features.compute(x, sr, self.cfg["tier1"])
-                if not t1_done:
-                    self.store.save_t1(path, t1.as_row())
-                    stats["t1"] += 1
-                if self.perch_enabled and not t2_done:
-                    if t1.sound_sec < float(self.cfg["tier1"]["gate_min_sound_sec"]):
-                        self.store.save_t2(path, {"t2_skipped": 1, "t2_model": None, "n_windows": 0,
-                                                  "song_score_max": 0.0, "song_windows": 0,
-                                                  "song_sec": 0.0, "is_song": 0,
-                                                  "vocal_score_max": 0.0, "vocal_windows": 0}, [], [])
-                        stats["skipped"] += 1
-                    else:
-                        from chirpwatcher.perch import SAMPLE_RATE, frame
-                        x32 = audio.resample(x, sr, SAMPLE_RATE)
-                        wins, starts = frame(x32, self.cfg["perch"]["window_seconds"],
-                                             self.cfg["perch"]["hop_seconds"])
-                        queue.append({"path": path, "source": source, "t1": t1, "wins": wins, "starts": starts})
-                        n_queued_windows += len(wins)
-                        if n_queued_windows >= bs * 4:
-                            stats["t2"] += self._flush(queue, stats)
-                            queue, n_queued_windows = [], 0
+                wins = starts = None
+                if self.perch_enabled and not t2_done and t1.sound_sec >= gate:
+                    from chirpwatcher.perch import SAMPLE_RATE, frame
+                    wins, starts = frame(audio.resample(x, sr, SAMPLE_RATE), self.cfg["perch"]["window_seconds"],
+                                         self.cfg["perch"]["hop_seconds"])
+                return t1, wins, starts, None
             except Exception as err:
-                self.store.set_error(path, f"{type(err).__name__}: {err}")
-                stats["errors"] += 1
-            stats["files"] += 1
-            if progress and (i + 1) % 100 == 0:
-                self.store.commit()
-                rate = (i + 1) / (time.time() - t_start)
-                print(f"  {i + 1}/{len(todo)} files  ({rate:.1f} files/s)", flush=True)
+                return None, None, None, err
+
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+        workers = max(1, int(self.cfg["resources"].get("prep_threads", 4)))
+        pool = ThreadPoolExecutor(workers, thread_name_prefix="prep")
+        ahead: deque = deque()
+        nxt = 0
+        try:
+            for i, (path, t1_done, t2_done, source) in enumerate(todo):
+                while nxt < len(todo) and len(ahead) < workers * 3:
+                    ahead.append(pool.submit(prep, todo[nxt]))
+                    nxt += 1
+                if should_stop and should_stop():
+                    break
+                if on_file:
+                    on_file(i, len(todo), path)
+                t1, wins, starts, err = ahead.popleft().result()
+                try:
+                    if err is not None:
+                        raise err
+                    if not t1_done:
+                        self.store.save_t1(path, t1.as_row())
+                        stats["t1"] += 1
+                    if self.perch_enabled and not t2_done:
+                        if wins is None:
+                            self.store.save_t2(path, {"t2_skipped": 1, "t2_model": None, "n_windows": 0,
+                                                      "song_score_max": 0.0, "song_windows": 0,
+                                                      "song_sec": 0.0, "is_song": 0,
+                                                      "vocal_score_max": 0.0, "vocal_windows": 0}, [], [])
+                            stats["skipped"] += 1
+                        else:
+                            queue.append({"path": path, "source": source, "t1": t1, "wins": wins, "starts": starts})
+                            n_queued_windows += len(wins)
+                            if n_queued_windows >= bs * 4:
+                                stats["t2"] += self._flush(queue, stats)
+                                queue, n_queued_windows = [], 0
+                except Exception as err:
+                    self.store.set_error(path, f"{type(err).__name__}: {err}")
+                    stats["errors"] += 1
+                stats["files"] += 1
+                if (i + 1) % 100 == 0:
+                    # Embeddings first, then the database: a crash never leaves scored files without them.
+                    self._write_embeddings()
+                    self.store.commit()
+                    if progress:
+                        rate = (i + 1) / (time.time() - t_start)
+                        print(f"  {i + 1}/{len(todo)} files  ({rate:.1f} files/s)", flush=True)
+        finally:
+            for f in ahead:
+                f.cancel()
+            pool.shutdown(wait=True, cancel_futures=True)
 
         if queue:
             stats["t2"] += self._flush(queue, stats)

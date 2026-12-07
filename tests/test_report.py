@@ -93,3 +93,34 @@ def test_heatmap_colour_range_starts_at_zero():
     import json, re
     fig = json.loads(re.search(r"Plotly.newPlot\(\s*\"[^\"]+\",\s*(\[.*?\]),\s*\{", h, re.S).group(1))
     assert [(t["zmin"], t["zmax"]) for t in fig] == [(0, 1.0), (0, 1.0), (0, 1.0), (0, 2.0), (0, 1.0)]
+
+
+def test_requeue_files_without_embeddings(tmp_path):
+    from chirpwatcher.rescore import requeue_missing_embeddings
+    p = tmp_path / "config.yaml"
+    p.write_text(yaml.safe_dump({"watch": {"roots": [str(tmp_path)]}, "output_dir": "out"}))
+    cfg = load_config(p)
+    store = Store(cfg.db_path)
+    rows = [{"path": f"/x/{n}.wav", "source": "b", "rec_time": "2026-07-16 13:05:05", "name_fmt": "chirp",
+             "size": 1, "mtime": 0, "duration": 5.0, "samplerate": 32000, "channels": 1, "error": None}
+            for n in ("a", "b")]
+    store.upsert_meta(rows)
+    for r in rows:
+        store.save_t1(r["path"], {"sound_sec": 1.0})
+        store.save_t2(r["path"], {"t2_skipped": 0, "t2_model": "m", "n_windows": 1, "song_score_max": 0.9,
+                                  "song_windows": 1, "song_sec": 1.0, "is_song": 1, "vocal_score_max": 0.9,
+                                  "vocal_windows": 1}, [(0, 0.0, 0.9, 1.0, 0.9)], [(0.0, 1.0, 0.9)])
+    store.commit()
+    (cfg.output_dir / "embeddings").mkdir(parents=True)
+    np.savez_compressed(cfg.output_dir / "embeddings" / "1.npz", path=np.array(["/x/a.wav"]),
+                        start=np.array([0.0]), embedding=np.zeros((1, 4), np.float16), model="m")
+    assert requeue_missing_embeddings(cfg, store) == 1
+    done = dict(store.con.execute("SELECT path, t2_done FROM files"))
+    assert done == {"/x/a.wav": 1, "/x/b.wav": 0}
+    assert store.con.execute("SELECT COUNT(*) FROM bouts WHERE path='/x/b.wav'").fetchone()[0] == 0
+    store.close()
+
+
+def test_wsl_path():
+    from chirpwatcher.perch import to_wsl_path
+    assert to_wsl_path("D:/data/x y/a.wav") == "/mnt/d/data/x y/a.wav"

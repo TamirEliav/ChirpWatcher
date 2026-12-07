@@ -89,7 +89,7 @@ def starter_reference(cfg, store, source: str | None = None, n_clips: int = 40, 
     if like:
         from chirpwatcher.perch import shared_model
         from chirpwatcher.song import reference_centroid
-        model = shared_model(cfg["perch"]["model"], cfg["resources"]["device"])
+        model = shared_model(cfg["perch"]["model"], cfg["resources"]["device"], cfg["resources"].get("wsl"))
         like_centroid, n = reference_centroid(cfg, model, like)
         if n == 0:
             raise SystemExit(f"No audio files found in {like}")

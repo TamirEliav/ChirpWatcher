@@ -46,12 +46,128 @@ def _read_labels(model_dir: Path, n_classes: int) -> list[str]:
 _SHARED: dict[tuple[str, str], "PerchModel"] = {}
 
 
-def shared_model(name: str = "perch_v2", device: str = "auto") -> "PerchModel":
-    """One loaded model per process: every bird of a station uses the same instance."""
+def shared_model(name: str = "perch_v2", device: str = "auto", wsl: dict | None = None):
+    """One loaded model per process: every bird of a station uses the same instance.
+    device "wsl" runs Perch on the GPU through a server in WSL2 (see perch_server)."""
     key = (name, device)
     if key not in _SHARED:
-        _SHARED[key] = PerchModel(name, device)
+        _SHARED[key] = RemotePerch(name, wsl) if device == "wsl" else PerchModel(name, device)
     return _SHARED[key]
+
+
+WSL_DEFAULTS = {
+    "distro": "Ubuntu-24.04",
+    "python": "~/miniforge3/envs/chirpwatcher-gpu/bin/python",  # TensorFlow with CUDA, in WSL
+    "port": 8770,
+    "batch": 64,
+    "idle_minutes": 30,      # the server exits after this long unused (frees the GPU)
+    "start_timeout": 300,    # seconds to wait for it to start (first start copies the model into WSL)
+}
+
+
+def to_wsl_path(p) -> str:
+    """Windows path to its WSL path: D:/x/y -> /mnt/d/x/y."""
+    p = Path(p).resolve()
+    drive = p.drive.rstrip(":").lower()
+    return f"/mnt/{drive}/" + "/".join(p.parts[1:])
+
+
+class RemotePerch:
+    """Same interface as PerchModel; inference runs in a perch_server inside WSL2 (GPU)."""
+
+    def __init__(self, name: str = "perch_v2", opts: dict | None = None):
+        import threading
+        self.o = {**WSL_DEFAULTS, **(opts or {})}
+        self.name = "perch_v2" if name == "perch_v2_cpu" else name  # the GPU export
+        self.model_dir = _resolve_model_dir(self.name)
+        self._lock = threading.Lock()
+        self.sock = None
+        hello = self._connect()
+        self.labels = _read_labels(self.model_dir, int(hello["n_classes"]))
+        self.window = int(hello["window"])
+        self.device = f"WSL {hello['device']}"
+
+    # ----------------------------------------------------------- server --
+    def _try(self):
+        import socket
+        from chirpwatcher.perch_server import recv_msg
+        try:
+            s = socket.create_connection(("127.0.0.1", int(self.o["port"])), timeout=3)
+        except OSError:
+            return None
+        try:
+            s.settimeout(600)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            hello = recv_msg(s)
+        except (OSError, ConnectionError, ValueError):
+            s.close()
+            return None
+        self.sock = s
+        return hello
+
+    def _start_server(self):
+        import shlex
+        import subprocess
+        import sys
+        o = self.o
+        repo = to_wsl_path(Path(__file__).resolve().parent.parent)
+        src = to_wsl_path(self.model_dir)
+        cache = f"~/.cache/chirpwatcher/{self.name}_{self.model_dir.name}"
+        log = f"/tmp/chirpwatcher-perch-{int(o['port'])}.log"
+        cmd = (f"mkdir -p ~/.cache/chirpwatcher && {{ [ -d {cache} ] || cp -r {shlex.quote(src)} {cache}.tmp "
+               f"&& mv {cache}.tmp {cache}; }} && cd {shlex.quote(repo)} && exec {o['python']} -m "
+               f"chirpwatcher.perch_server --model {cache} --port {int(o['port'])} --batch {int(o['batch'])} "
+               f"--idle-minutes {float(o['idle_minutes']):g} > {log} 2>&1")
+        flags = 0
+        if sys.platform == "win32":
+            flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        args = ["wsl.exe", "-d", str(o["distro"]), "--", "bash", "-lc", cmd]
+        kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+        try:  # outlive this process (the server is shared by every ChirpWatcher process)
+            subprocess.Popen(args, creationflags=flags | getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0), **kw)
+        except OSError:
+            subprocess.Popen(args, creationflags=flags, **kw)
+        print(f"[perch] starting the GPU server in WSL ({o['distro']}, port {o['port']}; log {log})", flush=True)
+
+    def _connect(self) -> dict:
+        import time
+        hello = self._try()
+        if hello:
+            return hello
+        self._start_server()
+        t0 = time.time()
+        while time.time() - t0 < float(self.o["start_timeout"]):
+            time.sleep(2)
+            hello = self._try()
+            if hello:
+                print(f"[perch] GPU server ready after {time.time() - t0:.0f}s", flush=True)
+                return hello
+        raise RuntimeError(f"the Perch GPU server in WSL did not start within {self.o['start_timeout']} s; "
+                           f"see /tmp/chirpwatcher-perch-{self.o['port']}.log in {self.o['distro']}")
+
+    # ------------------------------------------------------------ model --
+    def label_indices(self, codes: list[str]) -> list[int]:
+        return PerchModel.label_indices(self, codes)
+
+    def infer(self, batch: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        from chirpwatcher.perch_server import HDR, REPLY, recv_exact
+        x = np.ascontiguousarray(batch, dtype=np.float32)
+        with self._lock:
+            for attempt in (0, 1):
+                try:
+                    if self.sock is None:
+                        self._connect()
+                    self.sock.sendall(HDR.pack(len(x), x.shape[1]) + x.tobytes())
+                    n, d, c = REPLY.unpack(recv_exact(self.sock, REPLY.size))
+                    e = np.frombuffer(recv_exact(self.sock, n * d * 4), np.float32).reshape(n, d)
+                    lg = np.frombuffer(recv_exact(self.sock, n * c * 4), np.float32).reshape(n, c)
+                    return e, lg
+                except (OSError, ConnectionError):
+                    if self.sock is not None:
+                        self.sock.close()
+                    self.sock = None
+                    if attempt:
+                        raise
 
 
 class PerchModel:

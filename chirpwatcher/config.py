@@ -34,7 +34,9 @@ DEFAULTS: dict[str, Any] = {
     "resources": {
         "priority": "below_normal",  # normal | below_normal | idle
         "max_threads": 4,            # CPU threads for numpy/TensorFlow
-        "device": "auto",            # auto | cpu | gpu
+        "device": "auto",            # auto | cpu | gpu | wsl (Perch on the GPU through WSL2, see perch_server)
+        "prep_threads": 4,           # files read + analysed in parallel while Perch runs
+        "wsl": {},                   # for device wsl: distro, python, port, batch, idle_minutes (see perch.py)
     },
     "tier1": {
         "band_hz": [500, 10000],     # band used for loudness/sound detection
