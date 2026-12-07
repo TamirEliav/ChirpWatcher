@@ -263,6 +263,7 @@ class CommandPanel(QGroupBox):
         if not path:
             return
         full = args[:1] + ["-c", str(path)] + (["--bird", bird] if bird else []) + args[1:]
+        self.cmd = args[0]
         self.out.clear()
         self.out.appendPlainText(f"$ chirpwatcher {' '.join(full)}\n")
         p = QProcess(self)
@@ -291,6 +292,8 @@ class CommandPanel(QGroupBox):
         self.label.setText("")
         self.proc = None
         self.btn_kill.setEnabled(False)
+        if getattr(self, "cmd", None) == "setup-gpu" and code == 0 and self.win.path and not self.win.dirty:
+            self.win.load(self.win.path)  # the command saved resources.device: wsl
         self.win.refresh_slow()
 
     def kill(self):
@@ -477,6 +480,17 @@ class DefaultsPage(QWidget):
         self.output_root.setToolTip("Each bird's database, reports and logs go to <this folder>/<bird name>, "
                                     "unless the bird sets its own output folder. Relative = next to the station file.")
         self.form.extra.addWidget(box)
+        gb = QGroupBox("GPU")
+        gl = QHBoxLayout(gb)
+        b = QPushButton("Set up GPU (WSL)...")
+        b.setToolTip("Checks WSL and the NVIDIA GPU, installs TensorFlow for the GPU inside WSL if needed "
+                     "(a few GB, several minutes, no admin rights), compares speed with the CPU and switches "
+                     "Perch to the GPU. Output below.")
+        b.clicked.connect(lambda: win.commands.run(["setup-gpu"]))
+        gl.addWidget(b)
+        gl.addWidget(_muted("Windows TensorFlow cannot use the GPU; with an NVIDIA GPU, Perch can run on it "
+                            "through WSL2, usually 10-30x faster. One click: check, install, test, switch on."), 1)
+        self.form.extra.addWidget(gb)
         self.form.extra.addWidget(_muted(
             "These settings apply to every bird that does not override them on its own Settings tab. "
             "Saved changes reach a running watcher at its next check; settings marked (all birds) "

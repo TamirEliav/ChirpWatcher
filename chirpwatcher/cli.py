@@ -278,6 +278,13 @@ def cmd_sample(args):
           f"  chirpwatcher train -c {_path(args)}{bird} --song {out / 'song'} --not-song {out / 'not_song'}")
 
 
+def cmd_setup_gpu(args):
+    st, _ = _setup(args, need_birds=False)
+    from chirpwatcher import gpu_setup
+    sys.exit(gpu_setup.run(st.path, st.base_config(), distro=args.distro, save=not args.no_save,
+                           rebuild=args.rebuild))
+
+
 def cmd_benchmark(args):
     st, _ = _setup(args, need_birds=False)
     cfg = st.base_config()
@@ -462,6 +469,11 @@ def main(argv=None):
     p = add("sample", cmd_sample, "copy files to label, spread over the song-score range (one bird)")
     p.add_argument("--n", type=int, default=100)
     p.add_argument("--out", default="labels")
+    p = add("setup-gpu", cmd_setup_gpu, "run Perch on the NVIDIA GPU through WSL2: check, install, test, "
+                                         "switch on", birds=False)
+    p.add_argument("--distro", default=None, help="WSL distribution (default: the Ubuntu one)")
+    p.add_argument("--no-save", action="store_true", help="check and test only; do not change the settings")
+    p.add_argument("--rebuild", action="store_true", help="build a fresh environment even if one works")
     p = add("benchmark", cmd_benchmark, "time Perch inference on this machine", birds=False)
     p.add_argument("--windows", type=int, default=128)
     p = add("starter-reference", cmd_starter,

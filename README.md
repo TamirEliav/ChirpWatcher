@@ -75,6 +75,7 @@ chirpwatcher report                      # rewrite reports from the databases
 chirpwatcher rescore --bird ZF_26251     # re-score song from stored embeddings after changing references
 chirpwatcher bouts --bird ZF_26251       # re-cut song bouts (after changing song.bout_* settings)
 chirpwatcher starter-reference --bird NG_152   # clips to review for a bird without reference songs
+chirpwatcher setup-gpu                   # run Perch on the NVIDIA GPU (through WSL2): check, install, test
 chirpwatcher benchmark                   # how fast is Perch on this PC?
 ```
 
@@ -285,24 +286,35 @@ with the recorder. While Perch runs, `resources.prep_threads` threads (default 4
 analyse the next files.
 
 TensorFlow has no native GPU support on Windows (since 2.11), so there Perch runs on the
-CPU. On an analysis PC with an NVIDIA GPU, run Perch on the GPU through WSL2:
+CPU. On a PC with an NVIDIA GPU it can run on the GPU through WSL2 instead (typically
+10-30x faster). You keep using ChirpWatcher on Windows as before (GUI or a Windows
+terminal); nothing is run inside WSL by hand.
 
-1. In WSL (Ubuntu), make an environment with TensorFlow for CUDA (one time):
+**Setting it up**: GUI: Station defaults → **Set up GPU (WSL)...**, or
 
-   ```bash
-   conda create -n chirpwatcher-gpu python=3.11 numpy
-   ~/miniforge3/envs/chirpwatcher-gpu/bin/pip install "tensorflow[and-cuda]==2.22.*"
-   ```
+```powershell
+chirpwatcher setup-gpu
+```
 
-2. Set `resources: {device: wsl}` in the station's `defaults` (GUI: Station defaults →
-   Performance → Device). Other settings, if yours differ:
-   `resources: {wsl: {distro: Ubuntu-24.04, python: ~/miniforge3/envs/chirpwatcher-gpu/bin/python, port: 8770}}`.
+It checks WSL, an Ubuntu distribution and that WSL sees the GPU, and says exactly what to
+do when something is missing. It then finds, or else builds, a Python with TensorFlow for
+CUDA inside WSL (`~/.chirpwatcher/gpu-env`; about 3 GB, several minutes, no admin rights).
+Next it runs a speed test against the CPU and checks that the results are identical.
+Only then does it save `resources.device: wsl` with the distribution and Python it found.
+Run it again any time; `--no-save` only checks, `--rebuild` builds a fresh environment.
 
-ChirpWatcher then starts a small Perch server in WSL when it first needs Perch
-(`chirpwatcher/perch_server.py`; log in `/tmp/chirpwatcher-perch-8770.log` in WSL). Every
-ChirpWatcher process on the PC shares it, and it exits after 30 idle minutes. Files, the
-database and reports stay on Windows; only the 5 s windows go to the server. On Linux, or
-inside WSL, `resources.device: auto|gpu` uses the GPU directly.
+The only things to install by hand, if the PC does not have them yet:
+
+* WSL with Ubuntu: `wsl --install -d Ubuntu-24.04` in PowerShell as administrator, restart,
+  open Ubuntu once and create the user;
+* a recent NVIDIA driver on Windows (WSL uses it; nothing to install inside Ubuntu).
+
+**How it runs**: when a ChirpWatcher process first needs Perch, it starts a small Perch
+server in WSL (`wsl.exe ... python -m chirpwatcher.perch_server`) with the Python saved in
+`resources.wsl.python`. It then sends the 5 s windows to the server over localhost. Files,
+the database and reports stay on Windows. Every ChirpWatcher process on the PC shares the
+one server, which exits after 30 idle minutes. Its log is `/tmp/chirpwatcher-perch-8770.log`
+in WSL. On Linux, or inside WSL, `resources.device: auto|gpu` uses the GPU directly.
 
 ## Tests
 

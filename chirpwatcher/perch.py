@@ -57,7 +57,7 @@ def shared_model(name: str = "perch_v2", device: str = "auto", wsl: dict | None 
 
 WSL_DEFAULTS = {
     "distro": "Ubuntu-24.04",
-    "python": "~/miniforge3/envs/chirpwatcher-gpu/bin/python",  # TensorFlow with CUDA, in WSL
+    "python": "~/.chirpwatcher/gpu-env/bin/python",  # TensorFlow with CUDA, in WSL (`chirpwatcher setup-gpu`)
     "port": 8770,
     "batch": 64,
     "idle_minutes": 30,      # the server exits after this long unused (frees the GPU)
@@ -114,8 +114,10 @@ class RemotePerch:
         src = to_wsl_path(self.model_dir)
         cache = f"~/.cache/chirpwatcher/{self.name}_{self.model_dir.name}"
         log = f"/tmp/chirpwatcher-perch-{int(o['port'])}.log"
-        cmd = (f"mkdir -p ~/.cache/chirpwatcher && {{ [ -d {cache} ] || cp -r {shlex.quote(src)} {cache}.tmp "
-               f"&& mv {cache}.tmp {cache}; }} && cd {shlex.quote(repo)} && exec {o['python']} -m "
+        # Copy the model into WSL once (reading it from /mnt/c on every start is slow).
+        cmd = (f"mkdir -p ~/.cache/chirpwatcher && {{ [ -d {cache} ] || {{ rm -rf {cache}.tmp && "
+               f"cp -r {shlex.quote(src)} {cache}.tmp && mv {cache}.tmp {cache}; }}; }} && "
+               f"cd {shlex.quote(repo)} && exec {o['python']} -m "
                f"chirpwatcher.perch_server --model {cache} --port {int(o['port'])} --batch {int(o['batch'])} "
                f"--idle-minutes {float(o['idle_minutes']):g} > {log} 2>&1")
         flags = 0
@@ -143,7 +145,8 @@ class RemotePerch:
                 print(f"[perch] GPU server ready after {time.time() - t0:.0f}s", flush=True)
                 return hello
         raise RuntimeError(f"the Perch GPU server in WSL did not start within {self.o['start_timeout']} s; "
-                           f"see /tmp/chirpwatcher-perch-{self.o['port']}.log in {self.o['distro']}")
+                           f"see /tmp/chirpwatcher-perch-{self.o['port']}.log in {self.o['distro']}, "
+                           f"or run `chirpwatcher setup-gpu`")
 
     # ------------------------------------------------------------ model --
     def label_indices(self, codes: list[str]) -> list[int]:

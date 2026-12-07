@@ -47,12 +47,16 @@ def bird_summary(cfg, n_days: int = 7) -> dict:
                         "SUM(CASE WHEN error IS NULL AND (t1_done=0 OR t2_done=0) THEN 1 ELSE 0 END) "
                         "FROM files").fetchone()
         out["total_files"], out["newest_mtime"], out["newest_rec"], out["pending"] = r[0], r[1], r[2], r[3] or 0
-        rows = con.execute(
-            """SELECT date(rec_time, ?) AS d, COUNT(*), SUM(COALESCE(song_sec, 0)),
+        q = """SELECT date(rec_time, ?) AS d, COUNT(*), SUM({song}),
                       MIN(CASE WHEN is_song=1 THEN rec_time END), MAX(CASE WHEN is_song=1 THEN rec_time END),
                       SUM(error IS NOT NULL)
-               FROM files WHERE rec_time >= ? GROUP BY d""",
-            (f"-{shift} hours", start.isoformat(sep=" "))).fetchall()
+               FROM files WHERE rec_time >= ? GROUP BY d"""
+        args = (f"-{shift} hours", start.isoformat(sep=" "))
+        try:  # song time = summed song bouts, as in the reports
+            rows = con.execute(q.format(song="CASE WHEN is_song=1 THEN COALESCE(song_bout_sec, song_sec, 0) "
+                                             "ELSE 0 END"), args).fetchall()
+        except sqlite3.OperationalError:  # database from before bouts (not opened by this version yet)
+            rows = con.execute(q.format(song="COALESCE(song_sec, 0)"), args).fetchall()
         con.close()
     except sqlite3.Error:
         return out
@@ -147,7 +151,7 @@ def write_station_index(station: Station) -> Path:
 <th>Files today</th><th>Newest file</th><th>Waiting</th><th>Errors today</th><th>Song, last 7 days</th><th></th></tr>
 {''.join(rows)}
 </table></div>
-<p class="note">Song today = vocal time inside song windows since the day start. Dot: green = a new file within
+<p class="note">Song today = summed song bouts since the day start (as in the reports). Dot: green = a new file within
 each bird's stale time (watch.stale_minutes), amber = within 3x, red = longer or an error, grey = disabled.
 Click a bird for its reports.</p>"""
     page = f"""<!doctype html>
