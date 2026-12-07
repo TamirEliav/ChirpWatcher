@@ -145,7 +145,7 @@ class Processor:
                         self.store.save_t2(path, {"t2_skipped": 1, "t2_model": None, "n_windows": 0,
                                                   "song_score_max": 0.0, "song_windows": 0,
                                                   "song_sec": 0.0, "is_song": 0,
-                                                  "vocal_score_max": 0.0, "vocal_windows": 0}, [])
+                                                  "vocal_score_max": 0.0, "vocal_windows": 0}, [], [])
                         stats["skipped"] += 1
                     else:
                         from chirpwatcher.perch import SAMPLE_RATE, frame
@@ -200,15 +200,12 @@ class Processor:
                 snd = features.sound_seconds_in(q["t1"], float(start), float(start) + win_s)
                 rows.append((j, float(start), _f(s), snd, _f(v)))
             scored = not np.all(np.isnan(sc))
-            # Song time = sound inside song windows (overlapping windows counted once).
-            song_sec = 0.0
-            ft = q["t1"].frame_times
-            if scored and ft.size > 1:
-                song_mask = np.zeros_like(q["t1"].sound_mask)
-                for (_, start, s, _, _) in rows:
-                    if s is not None and s >= thr:
-                        song_mask |= (ft >= start) & (ft < start + win_s) & q["t1"].sound_mask
-                song_sec = float(song_mask.sum() * np.median(np.diff(ft)))
+            # Song time = sound inside song windows (overlapping windows counted once), and bouts.
+            song_sec, bouts = 0.0, None
+            if scored:
+                song_sec, bouts = features.song_bouts(
+                    q["t1"], [r[1] for r in rows], [r[2] for r in rows], thr, win_s,
+                    float(self.cfg["song"]["bout_gap_seconds"]), float(self.cfg["song"]["bout_min_seconds"]))
             n_song = int(np.nansum(sc >= thr)) if scored else None
             self.store.save_t2(q["path"], {
                 "t2_skipped": 0, "t2_model": self.scorer.tag, "n_windows": n,
@@ -218,7 +215,7 @@ class Processor:
                 "is_song": int(n_song > 0) if scored else None,
                 "vocal_score_max": _f(np.nanmax(vc)) if not np.all(np.isnan(vc)) else None,
                 "vocal_windows": int(np.nansum(vc >= vthr)),
-            }, rows)
+            }, rows, bouts)
             if self.cfg["perch"]["store_embeddings"]:
                 self._emb_buf.append((q["path"], q["starts"], emb[k:k + n].astype(np.float16)))
             k += n

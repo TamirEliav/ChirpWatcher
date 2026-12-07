@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from chirpwatcher import resources, runtime
-from chirpwatcher.station import (SPECIES, Station, bird_from_config, is_station_file, load_station,
+from chirpwatcher.station import (SPECIES, Station, check_bird, bird_from_config, is_station_file, load_station,
                                   species_labels)
 
 
@@ -82,6 +82,7 @@ def cmd_scan(args):
             n = discover(cfg, store, parser)
             print(f"[scan] {_who(cfg)}{n} new/changed files registered in {time.time() - t0:.1f}s")
             _print_stats(Processor(cfg, store).run(limit=args.limit), _who(cfg))
+            _bouts(cfg, store, only_missing=True)
             if not args.no_report:
                 print(f"[report] {write_reports(cfg, store) / 'index.html'}")
             store.close()
@@ -126,6 +127,7 @@ def cmd_rescore(args):
             print(f"[rescore] {_who(cfg)}{r['files']} files re-scored with {r['method']} (threshold "
                   f"{r['threshold']}) in {time.time() - t0:.0f}s; {r['unscored']} without a reference; "
                   f"{r['no_embeddings']} without stored embeddings (need scan --redo-perch)")
+            _bouts(cfg, store, threshold=r["threshold"])
             print(f"[report] {write_reports(cfg, store) / 'index.html'}")
             store.close()
     _station_page(st)
@@ -140,6 +142,7 @@ def cmd_rethreshold(args):
             thr = args.threshold if args.threshold is not None else _threshold(cfg, store.files_df())
             n = store.rethreshold(thr)
             print(f"[rethreshold] {_who(cfg)}{n} files re-flagged at song threshold {thr}")
+            _bouts(cfg, store, threshold=thr)
             print(f"[report] {write_reports(cfg, store) / 'index.html'}")
             store.close()
         if args.threshold is not None and args.save and st.legacy is None:
@@ -169,6 +172,27 @@ def cmd_starter(args):
                       f"from {r['windows']} windows -> {r['folder']}")
             store.close()
     print("Listen to the clips, delete the ones that are not song, then follow README.txt in each folder.")
+
+
+def _bouts(cfg, store, only_missing: bool = False, threshold=None):
+    from chirpwatcher.segment import missing_bouts, resegment
+    if only_missing and not missing_bouts(store):
+        return
+    r = resegment(cfg, store, only_missing=only_missing, threshold=threshold)
+    print(f"[bouts] {_who(cfg)}{r['bouts']:,} song bouts in {r['song_files']:,} song files "
+          f"(threshold {r['threshold']}) in {r['seconds']:.0f}s" + (f"; {r['errors']} unreadable" if r["errors"] else ""))
+
+
+def cmd_bouts(args):
+    st, birds = _setup(args)
+    from chirpwatcher.report import write_reports
+    for b, cfg in birds:
+        with runtime.hold_bird(cfg.output_dir, "bouts"):
+            store, _ = _open(cfg)
+            _bouts(cfg, store, only_missing=args.missing)
+            print(f"[report] {write_reports(cfg, store) / 'index.html'}")
+            store.close()
+    _station_page(st)
 
 
 def _clip_embeddings(cfg, model, folder: Path):
@@ -335,6 +359,10 @@ def _bird_args(b: dict, args):
         b["threshold"] = None if args.threshold < 0 else args.threshold
     if getattr(args, "output", None):
         b["output"] = args.output
+    if getattr(args, "ref_date", None) is not None:
+        b["ref_date"] = None if args.ref_date.lower() in ("", "auto", "none") else args.ref_date
+    if getattr(args, "day_label", None) is not None:
+        b["day_label"] = args.day_label or None
     if getattr(args, "enable", False):
         b["enabled"] = True
     if getattr(args, "disable", False):
@@ -377,6 +405,10 @@ def cmd_edit_bird(args):
     except KeyError:
         sys.exit(f"No bird {args.name!r}; this station has {st.names()}")
     _bird_args(b, args)
+    try:
+        check_bird(b)
+    except ValueError as e:
+        sys.exit(str(e))
     st.save()
     print(f"[station] {args.name} updated in {st.path}")
     if getattr(args, "reference", None) is not None or args.threshold is not None:
@@ -433,6 +465,8 @@ def main(argv=None):
     p.add_argument("--clips", type=int, default=40)
     p.add_argument("--like", nargs="+", default=None, help="song example file(s)/folder(s) to seed from")
     p.add_argument("--replace", action="store_true", help="overwrite an existing clips folder")
+    p = add("bouts", cmd_bouts, "recompute song time and song bouts from stored scores (no Perch run)")
+    p.add_argument("--missing", action="store_true", help="only files that have no bouts yet")
     add("gui", cmd_gui, "open the control panel (birds, settings, watcher, tools)", birds=False)
 
     add("birds", cmd_birds, "list the station's birds with today's status", birds=False)
@@ -444,6 +478,10 @@ def main(argv=None):
         p.add_argument("--reference", nargs="*", default=None, help="folder(s)/file(s) of this bird's song")
         p.add_argument("--threshold", type=float, default=None, help="song threshold (negative: method default)")
         p.add_argument("--output", default=None, help="output folder (default: <output_root>/<name>)")
+        p.add_argument("--ref-date", default=None, metavar="YYYY-MM-DD",
+                       help="day 0 for 'days since' in the reports (hatch date, or first day in the box); "
+                            "'auto' = from Chirp's day folders")
+        p.add_argument("--day-label", default=None, help="label for days since ref-date, e.g. dph")
         if new:
             p.add_argument("--disable", action="store_true", help="add it switched off")
         else:

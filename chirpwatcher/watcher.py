@@ -61,6 +61,7 @@ class BirdRun:
         self.proc = Processor(self.cfg, self.store)
         self.pending = 0
         self.paused_for: str | None = None   # a tool holds this bird
+        self.bouts_checked = False
         self.error: str | None = None
         self.since = _db_now(self.store)
         self.last_day = self.last_overview = time.time()
@@ -149,6 +150,13 @@ class Watcher:
         if not self._hold(r):
             return
         try:
+            if not r.bouts_checked:  # databases from before song bouts existed
+                from chirpwatcher.segment import missing_bouts, resegment
+                if missing_bouts(r.store):
+                    print(f"[watch] {r.name}: computing song bouts for files analysed earlier...")
+                    res = resegment(r.cfg, r.store, only_missing=True, progress=False)
+                    print(f"[watch] {r.name}: {res['bouts']:,} bouts in {res['song_files']:,} song files")
+                r.bouts_checked = True
             n = discover(r.cfg, r.store, r.parser)
             r.pending = len(r.store.pending(r.proc.perch_enabled))
             r.info.update(last_scan=runtime._now(), new_files_last_scan=n, pending=r.pending)

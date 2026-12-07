@@ -1,5 +1,10 @@
 """Static HTML reports: one page per day plus an overview across days.
 
+Song is reported three ways: song files (files with any song window), song
+bouts (renditions: runs of song sound, see features.song_bouts) and song time
+(summed bout durations). Bout-based numbers do not depend on how long the
+recorder's files are.
+
 Pages share one ``plotly.min.js`` in the reports folder, so they work offline
 and stay small. Open ``<output_dir>/reports/index.html`` in any browser.
 """
@@ -7,12 +12,16 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import json
+import re
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+
+from chirpwatcher.examples import GALLERY_CSS, GALLERY_JS, best_per_day, gallery, pick_examples
 
 SONG_C, CALL_C, SKIP_C, PEND_C, UNSC_C = "#d1495b", "#4f8fc0", "#c0c5c9", "#e8c547", "#9b7fc4"
 STATUS_ORDER = [("song", SONG_C), ("calls only", CALL_C), ("no bird sound", SKIP_C),
@@ -51,23 +60,143 @@ th:first-child, td:first-child, td.l, th.l { text-align:left; }
 th { color:var(--muted); font-weight:600; }
 a { color:var(--accent); }
 .note { color:var(--muted); font-size:12px; }
+.refbar { display:flex; flex-wrap:wrap; gap:6px 14px; align-items:center; background:var(--card);
+          border:1px solid var(--line); border-radius:8px; padding:6px 10px; margin:8px 0 4px; font-size:13px; }
+.refbar input[type=date], .refbar input[type=text] { font:inherit; background:var(--bg); color:var(--fg);
+          border:1px solid var(--line); border-radius:4px; padding:1px 4px; }
+.refbar button { font:inherit; font-size:12px; }
+.dn { color:var(--muted); font-weight:normal; }
 """
 
 
-def _page(title: str, body: str) -> str:
+def _page(title: str, body: str, ref: dict | None = None) -> str:
+    script = f"<script>const CW_REF = {json.dumps(ref)};{DAYS_JS}</script>" if ref is not None else ""
+    if 'class="ex"' in body:
+        script += f"<script>{GALLERY_JS}</script>"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)}</title>
 <script src="plotly.min.js"></script>
-<style>{CSS}</style></head>
-<body><main>{body}</main></body></html>"""
+<style>{CSS}{GALLERY_CSS}</style></head>
+<body><main>{body}</main>{script}</body></html>"""
 
 
-def _fig_html(fig: go.Figure) -> str:
+# ------------------------------------------------- days since a reference --
+# Chirp (with a reference date set) saves into <prefix>_<days since ref_date> folders: day_0, dph46, rec_day_12.
+DAY_DIR_RE = re.compile(r"^(?P<prefix>[A-Za-z][A-Za-z_\-]*?)[_\-]?(?P<n>\d{1,4})$")
+
+
+def infer_ref_date(paths, times) -> tuple[dt.date, str] | None:
+    """Day 0 and its label from Chirp's day folders: date of each file minus the folder's day number,
+    taken when most files agree. None when the recordings are not in such folders."""
+    days, prefixes = [], []
+    for p, t in zip(paths, times):
+        if pd.isna(t):
+            continue
+        m = DAY_DIR_RE.match(Path(p).parent.name)
+        if m:
+            days.append(t.date() - dt.timedelta(days=int(m["n"])))
+            prefixes.append(m["prefix"].lower())
+    if len(days) < max(1, 0.5 * len(paths)):
+        return None
+    ref, n = pd.Series(days).value_counts().index[0], pd.Series(days).value_counts().iloc[0]
+    if n < 0.6 * len(days):
+        return None  # folder numbers are not days since one date
+    prefix = pd.Series(prefixes).value_counts().index[0]
+    return ref, ("dph" if "dph" in prefix else "day")
+
+
+def day_ref(cfg, df: pd.DataFrame) -> dict:
+    """What the pages use for 'days since': the bird's ref_date setting, else Chirp's day folders."""
+    rep = cfg["report"]
+    label = rep.get("day_label")
+    if rep.get("ref_date"):
+        from chirpwatcher.station import parse_ref_date
+        return {"date": str(parse_ref_date(rep["ref_date"], getattr(cfg, "bird", "") or "")),
+                "label": label or "day", "source": "settings", "key": _ref_key(cfg)}
+    found = infer_ref_date(df["path"], df["rec_time"])
+    if found:
+        return {"date": str(found[0]), "label": label or found[1], "source": "folders", "key": _ref_key(cfg)}
+    return {"date": None, "label": label or "day", "source": None, "key": _ref_key(cfg)}
+
+
+def _ref_key(cfg) -> str:
+    return str(getattr(cfg, "bird", None) or cfg.output_dir.name)
+
+
+def _dn(day) -> str:
+    """Placeholder the page script fills with 'dph 46' (days since the reference)."""
+    return f'<span class="dn" data-d="{day}"></span>'
+
+
+REF_BAR = """<div class="refbar"><b>Days</b>
+<label><input type="radio" name="cwmode" value="date"> dates</label>
+<label><input type="radio" name="cwmode" value="days"> days since day 0</label>
+<label><input type="radio" name="cwmode" value="both"> both</label>
+<span>&middot; day 0 <input type="date" id="cwref"> label <input type="text" id="cwlabel" size="5"></span>
+<button id="cwreset" type="button">reset</button><span class="note" id="cwsrc"></span></div>"""
+
+# Fills .dn spans and relabels date axes (layout.meta.dayaxes) by days since day 0. Day 0 and the
+# mode can be changed in the page; they are kept in this browser (localStorage), per bird.
+DAYS_JS = r"""
+(function () {
+  const K = 'chirpwatcher.ref.' + CW_REF.key, MK = 'chirpwatcher.daymode';
+  let st = {}; try { st = JSON.parse(localStorage.getItem(K) || '{}'); } catch (e) {}
+  const get = () => ({date: st.date || CW_REF.date, label: st.label || CW_REF.label,
+                      mode: localStorage.getItem(MK) || (CW_REF.date ? 'both' : 'date')});
+  const ms = s => Date.UTC(+s.slice(0, 4), +s.slice(5, 7) - 1, +s.slice(8, 10));
+  const dnum = (d, ref) => Math.round((ms(d) - ms(ref)) / 864e5);
+  const mon = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const dateTxt = d => mon[+d.slice(5, 7) - 1] + ' ' + d.slice(8, 10);
+  function apply() {
+    const r = get(), useDays = r.date && r.mode !== 'date';
+    document.querySelectorAll('.dn').forEach(e => {
+      e.textContent = r.date ? ' (' + r.label + ' ' + dnum(e.dataset.d, r.date) + ')' : '';
+    });
+    document.querySelectorAll('.js-plotly-plot').forEach(gd => {
+      const axes = gd.layout && gd.layout.meta && gd.layout.meta.dayaxes;
+      if (!axes) return;
+      const upd = {};
+      axes.forEach(ax => {
+        const vals = (gd.layout[ax] || {}).tickvals;
+        if (!vals) return;
+        upd[ax + '.ticktext'] = vals.map(v => {
+          const d = String(v).slice(0, 10), n = r.label + ' ' + (r.date ? dnum(d, r.date) : '');
+          return !useDays ? dateTxt(d) : (r.mode === 'days' ? n : dateTxt(d) + '<br>' + n);
+        });
+      });
+      Plotly.relayout(gd, upd);
+    });
+    document.querySelectorAll('input[name=cwmode]').forEach(i => { i.checked = i.value === r.mode; });
+    const ri = document.getElementById('cwref'), li = document.getElementById('cwlabel');
+    if (ri) {
+      ri.value = r.date || ''; li.value = r.label;
+      document.getElementById('cwsrc').textContent = st.date
+        ? "set in this browser; to keep it, set the bird's reference date in ChirpWatcher"
+        : (CW_REF.source === 'settings' ? "from the bird's settings"
+           : CW_REF.source === 'folders' ? "from Chirp's day folders" : 'not set: pick a date');
+    }
+  }
+  const save = () => { localStorage.setItem(K, JSON.stringify(st)); apply(); };
+  document.querySelectorAll('input[name=cwmode]').forEach(i => i.addEventListener('change', () => {
+    localStorage.setItem(MK, i.value); apply(); }));
+  const ri = document.getElementById('cwref');
+  if (ri) {
+    ri.addEventListener('change', () => { st.date = ri.value || undefined; save(); });
+    document.getElementById('cwlabel').addEventListener('change', e => { st.label = e.target.value.trim() || undefined; save(); });
+    document.getElementById('cwreset').addEventListener('click', () => { st = {}; localStorage.removeItem(MK); save(); });
+  }
+  if (document.readyState === 'complete') apply(); else window.addEventListener('load', apply);
+})();
+"""
+
+
+def _fig_html(fig: go.Figure, top: int = 50) -> str:
     # Transparent backgrounds + mid-grey text/grid read well in both light and dark mode.
     grid = "rgba(128,128,128,0.25)"
-    fig.update_layout(template="plotly_white", margin=dict(l=50, r=20, t=50, b=40),
+    days_axis = isinstance(fig.layout.meta, dict) and "dayaxes" in fig.layout.meta  # 2-line labels
+    fig.update_layout(template="plotly_white", margin=dict(l=50, r=20, t=top, b=70 if days_axis else 40),
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
                       font=dict(size=12, color="#8a9097"))
     fig.update_xaxes(gridcolor=grid, zerolinecolor=grid, linecolor=grid)
@@ -88,12 +217,29 @@ def _fmt_min(sec: float) -> str:
     return f"{sec / 60:.1f} min" if sec < 3600 else f"{sec / 3600:.1f} h"
 
 
+# --------------------------------------------------------------- helpers --
+TOD0 = pd.Timestamp("2000-01-01")      # time-of-day axes use this dummy date
+BIN_MINUTES = [5, 10, 15, 30, 60]       # bin-size menu; base aggregation is 5 min
+DEFAULT_BIN = 10
+
+
+def _tod(ts: pd.Series, shift: int) -> pd.Series:
+    """Time of day on a dummy date (so plotly shows HH:MM); a day runs from `shift` h to `shift` h."""
+    sec = (ts - ts.dt.normalize()).dt.total_seconds().to_numpy()
+    sec = np.where(sec < shift * 3600, sec + 86400, sec)
+    return pd.Series(TOD0 + pd.to_timedelta(sec, unit="s"), index=ts.index)
+
+
+def _tod_range(shift: int) -> list:
+    return [TOD0 + pd.Timedelta(hours=shift), TOD0 + pd.Timedelta(hours=shift + 24)]
+
+
 def _prepare(df: pd.DataFrame, day_start_hour: int) -> pd.DataFrame:
     df = df[df["rec_time"].notna()].copy()
     shifted = df["rec_time"] - pd.Timedelta(hours=day_start_hour)
     df["day"] = shifted.dt.date
     df["hour"] = df["rec_time"].dt.hour
-    df["tod"] = df["rec_time"].dt.hour + df["rec_time"].dt.minute / 60 + df["rec_time"].dt.second / 3600
+    df["tod_ts"] = _tod(df["rec_time"], day_start_hour)
     done = df["t2_done"] == 1
     df["status"] = np.select(
         [df["is_song"] == 1,
@@ -102,11 +248,60 @@ def _prepare(df: pd.DataFrame, day_start_hour: int) -> pd.DataFrame:
          done & (df["vocal_windows"].fillna(0) > 0),
          done],
         ["song", "no bird sound", "unscored", "calls only", "no bird sound"], default="pending")
+    song = df["status"] == "song"
+    for col in ("song_bouts", "song_bout_sec"):
+        if col not in df:
+            df[col] = np.nan
     df["song_sec"] = df["song_sec"].fillna(0.0)
     df["duration"] = df["duration"].fillna(0.0)
+    # Song time = summed bout durations (falls back to vocal seconds while bouts are not computed).
+    df["song_time"] = np.where(song, df["song_bout_sec"].fillna(df["song_sec"]), 0.0)
+    df["bouts"] = np.where(song, df["song_bouts"].fillna(0), 0).astype(int)
     return df
 
 
+def _prepare_bouts(b: pd.DataFrame, song_paths: set, day_start_hour: int) -> pd.DataFrame:
+    b = b[b["path"].isin(song_paths) & b["time"].notna()].copy()
+    b["day"] = (b["time"] - pd.Timedelta(hours=day_start_hour)).dt.date
+    b["tod_ts"] = _tod(b["time"], day_start_hour)
+    b["score"] = b["score"].astype(float)
+    return b
+
+
+def _bin_menu(prop: str, x: float, y: float = 1.02, extra=None) -> dict:
+    """Buttons that change the bin size of every histogram trace in the figure.
+    `extra(minutes)` adds more properties to restyle with each size (e.g. colour ranges)."""
+    return dict(type="buttons", direction="right", x=x, y=y, xanchor="left", yanchor="bottom",
+                showactive=True, active=BIN_MINUTES.index(DEFAULT_BIN), pad=dict(r=2, t=2),
+                buttons=[dict(label=f"{m} min", method="restyle",
+                              args=[{prop: m * 60000} | (extra(m) if extra else {})])
+                         for m in BIN_MINUTES], font=dict(size=11))
+
+
+def _scale(c0: str, c1: str) -> list:
+    """Colour scale whose zero is transparent (empty bins disappear in light and dark mode)."""
+    return [[0, "rgba(0,0,0,0)"], [1e-6, c0], [1, c1]]
+
+
+def _sina(days: np.ndarray, hours: np.ndarray, rng, width: float = 0.42, bw_h: float = 0.35) -> np.ndarray:
+    """Horizontal offsets (in days) that spread each day's dots by their local density
+    (a sina plot): dense times of day get wide spreads, lone dots stay near the centre."""
+    off = np.zeros(len(hours))
+    grid = np.arange(-1, 49) * 0.5  # half-hour grid over two days of hours (day shift can push past 24)
+    kern = np.exp(-0.5 * (np.arange(-6, 7) * 0.5 / bw_h) ** 2)
+    for d in np.unique(days):
+        idx = np.flatnonzero(days == d)
+        if len(idx) < 2:
+            continue
+        h = hours[idx]
+        counts, _ = np.histogram(h, bins=np.append(grid, grid[-1] + 0.5) - 0.25)
+        dens = np.convolve(counts, kern, mode="same")
+        dens = np.interp(h, grid, dens / max(dens.max(), 1e-9))
+        off[idx] = rng.uniform(-1, 1, len(idx)) * width * dens
+    return off
+
+
+# --------------------------------------------------------------- tables --
 def _summary_table(df: pd.DataFrame, link_days: bool = False) -> str:
     g = df.groupby(["day", "source"] if link_days else ["source"])
     rows = []
@@ -119,24 +314,23 @@ def _summary_table(df: pd.DataFrame, link_days: bool = False) -> str:
             "day": day, "source": src, "files": len(d), "recorded": _fmt_min(d["duration"].sum()),
             "analysed": int((d["t2_done"] == 1).sum()), "song files": len(song),
             "% song": f"{100 * len(song) / max(1, (d['t2_done'] == 1).sum()):.0f}%",
-            "song time": _fmt_min(song["song_sec"].sum()),
+            "song bouts": f"{int(d['bouts'].sum()):,}",
+            "song time": _fmt_min(d["song_time"].sum()),
             "first song": first.strftime("%H:%M") if pd.notna(first) else "-",
             "last song": last.strftime("%H:%M") if pd.notna(last) else "-",
             "clipped": int(d["clipped"].fillna(0).sum()),
             "errors": int(d["error"].notna().sum()),
         })
-    cols = (["day"] if link_days else []) + ["source", "files", "recorded", "analysed", "song files",
-                                             "% song", "song time", "first song", "last song", "clipped", "errors"]
+    cols = (["day"] if link_days else []) + ["source", "files", "recorded", "analysed", "song files", "% song",
+                                             "song bouts", "song time", "first song", "last song", "clipped",
+                                             "errors"]
     head = "".join(f'<th class="{"l" if c in ("day", "source") else ""}">{c}</th>' for c in cols)
     body = ""
     for r in sorted(rows, key=lambda r: (str(r["day"]), str(r["source"])), reverse=link_days):
         cells = []
         for c in cols:
             v = r[c]
-            if c == "day":
-                v = f'<a href="{v}.html">{v}</a>'
-            else:
-                v = html.escape(str(v))
+            v = f'<a href="{v}.html">{v}</a>{_dn(v)}' if c == "day" else html.escape(str(v))
             cells.append(f'<td class="{"l" if c in ("day", "source") else ""}">{v}</td>')
         body += "<tr>" + "".join(cells) + "</tr>"
     return f'<div class="tbl"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
@@ -166,19 +360,31 @@ def _zero_shot_note(model_tags: str) -> str:
         return ""
     return ('<div class="warn"><b>"Song" here is Perch&#39;s zero-shot species score:</b> it counts any '
             "vocalisation of the species, calls included (for finches it scores calls higher than song). "
-            "For real song detection make starter reference clips for each bird (GUI: Tools &gt; "
-            '"Make starter reference clips", or <code>chirpwatcher starter-reference</code>).</div>')
+            "For real song detection make starter reference clips for each bird (GUI: the bird&#39;s Song "
+            'reference tab, or <code>chirpwatcher starter-reference</code>).</div>')
 
 
-def daily_page(df_day: pd.DataFrame, day: dt.date, days: list, cfg, model_tags: str) -> str:
+EXAMPLES_NOTE = ("Each row is the whole file (0&ndash;12 kHz; scroll sideways). Every song bout found in it is "
+                 "shaded red (bar on top); the example bout is also framed. "
+                 "Play starts at the bout and a blue line follows the sound; click the spectrogram to play "
+                 "from that point. Sound and file links need the recordings on this computer.")
+
+BOUT_NOTE = ('<p class="note">Song bout = a run of song sound with no silence longer than {gap} s inside it '
+             "(roughly one rendition, motifs and their short gaps included); song time = summed bout "
+             "durations. A song file is a file with at least one song window, whatever its length.</p>")
+
+
+def daily_page(df_day: pd.DataFrame, bouts_day: pd.DataFrame, day: dt.date, days: list, cfg,
+               model_tags: str, reports_dir: Path, ref: dict | None = None) -> str:
     sources = sorted(df_day["source"].astype(str).unique())
     song = df_day[df_day["status"] == "song"]
+    shift = int(cfg["report"]["day_start_hour"])
 
     i = days.index(day)
     prev_l = f'<a href="{days[i - 1]}.html">&larr; {days[i - 1]}</a>' if i > 0 else ""
     next_l = f'<a href="{days[i + 1]}.html">{days[i + 1]} &rarr;</a>' if i + 1 < len(days) else ""
     parts = [f'<nav>{_station_link(cfg)}<a href="index.html">Overview</a>{prev_l}{next_l}</nav>',
-             f"<h1>{_title_name(cfg)}{day} &middot; {html.escape(', '.join(sources))}</h1>",
+             f"<h1>{_title_name(cfg)}{day}{_dn(day)} &middot; {html.escape(', '.join(sources))}</h1>",
              f'<div class="sub">Generated {dt.datetime.now():%Y-%m-%d %H:%M} &middot; model: {html.escape(model_tags)}</div>',
              _zero_shot_note(model_tags)]
 
@@ -186,43 +392,39 @@ def daily_page(df_day: pd.DataFrame, day: dt.date, days: list, cfg, model_tags: 
     calls = int((df_day["status"] == "calls only").sum())
     pending = int((df_day["status"] == "pending").sum())
     latest = df_day.loc[df_day["t2_done"] == 1, "rec_time"].max()
+    first_b, last_b = (bouts_day["time"].min(), bouts_day["time"].max()) if len(bouts_day) else (None, None)
     parts.append(_cards([
+        ("song bouts", f"{int(df_day['bouts'].sum()):,}"),
+        ("song time", _fmt_min(df_day["song_time"].sum())),
         ("song files", f"{len(song):,} ({100 * len(song) / max(1, analysed):.0f}%)"),
-        ("song time (vocal)", _fmt_min(song["song_sec"].sum())),
-        ("first / last song", (f"{song['rec_time'].min():%H:%M} / {song['rec_time'].max():%H:%M}"
-                               if len(song) else "-")),
+        ("first / last song", f"{first_b:%H:%M} / {last_b:%H:%M}" if first_b is not None else "-"),
         ("calls-only files", f"{calls:,} ({100 * calls / max(1, analysed):.0f}%)"),
         ("files / recorded", f"{len(df_day):,} / {_fmt_min(df_day['duration'].sum())}"),
         ("analysed up to / pending", f"{latest:%H:%M} / {pending:,}" if pd.notna(latest) else f"- / {pending:,}"),
     ]))
     parts.append("<h2>Per source</h2>" + _summary_table(df_day))
 
-    # Files per hour, stacked by status; one row per source.
-    n = len(sources)
-    fig = make_subplots(rows=n, cols=1, shared_xaxes=True, subplot_titles=sources, vertical_spacing=0.08)
-    order = STATUS_ORDER
-    for r, src in enumerate(sources, 1):
-        d = df_day[df_day["source"].astype(str) == src]
-        counts = d.groupby(["hour", "status"]).size().unstack(fill_value=0).reindex(range(24), fill_value=0)
-        for st, c in order:
-            if st in counts:
-                fig.add_bar(x=list(range(24)), y=counts[st], name=st, marker_color=c,
-                            legendgroup=st, showlegend=(r == 1), row=r, col=1)
-    fig.update_layout(barmode="stack", height=220 * n + 60, title="Files per hour",
-                      legend=dict(orientation="h", y=1.08 + 0.02 * n))
-    fig.update_xaxes(title_text="hour of day", dtick=2, row=n, col=1)
-    parts.append(_fig_html(fig))
-
-    # Song minutes per hour.
-    fig = go.Figure()
-    for src in sources:
-        d = song[song["source"].astype(str) == src]
-        m = d.groupby("hour")["song_sec"].sum().reindex(range(24), fill_value=0) / 60
-        fig.add_bar(x=list(range(24)), y=m, name=src)
-    fig.update_layout(title="Song time per hour (minutes of vocal sound inside song windows)",
-                      barmode="group", height=320, xaxis=dict(title="hour of day", dtick=2),
-                      yaxis_title="minutes")
-    parts.append(_fig_html(fig))
+    # Activity through the day: files by status, song time and bouts; bin size from the buttons.
+    t0 = pd.Timestamp(day) + pd.Timedelta(hours=shift)
+    xb = dict(start=t0, end=t0 + pd.Timedelta(days=1), size=DEFAULT_BIN * 60000)
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.06, row_heights=[0.45, 0.3, 0.25],
+                        subplot_titles=("Files (by result)", "Song time (minutes)", "Song bouts"))
+    for st, c in STATUS_ORDER:
+        d = df_day[df_day["status"] == st]
+        if len(d):
+            fig.add_histogram(x=d["rec_time"], xbins=xb, name=st, marker_color=c, legendgroup=st,
+                              hovertemplate=f"%{{x}}<br>%{{y}} {st} files<extra></extra>", row=1, col=1)
+    fig.add_histogram(x=bouts_day["time"], y=bouts_day["dur"] / 60, histfunc="sum", xbins=xb, name="song time",
+                      marker_color=SONG_C, showlegend=False,
+                      hovertemplate="%{x}<br>%{y:.2f} min song<extra></extra>", row=2, col=1)
+    fig.add_histogram(x=bouts_day["time"], xbins=xb, name="song bouts", marker_color="#8c2f3c", showlegend=False,
+                      hovertemplate="%{x}<br>%{y} bouts<extra></extra>", row=3, col=1)
+    fig.update_layout(barmode="stack", height=640, bargap=0.05,
+                      title="Activity through the day", legend=dict(orientation="h", y=-0.08),
+                      updatemenus=[_bin_menu("xbins.size", x=1.0, y=1.02) | {"xanchor": "right"}])
+    fig.update_xaxes(range=[t0, t0 + pd.Timedelta(days=1)], tickformat="%H:%M", dtick=7200000)
+    fig.update_yaxes(rangemode="tozero")
+    parts.append(_fig_html(fig, top=95))
 
     # Every analysed file: time of day vs. max song score.
     a = df_day[df_day["t2_done"] == 1]
@@ -235,97 +437,197 @@ def daily_page(df_day: pd.DataFrame, day: dt.date, days: list, cfg, model_tags: 
                           hovertemplate="%{text}<br>%{x|%H:%M:%S}<br>score %{y:.2f}<extra></extra>")
     thr = _threshold(cfg, df_day)
     fig.add_hline(y=thr, line_dash="dot", annotation_text=f"threshold {thr}")
-    fig.update_layout(title="Max song score per file", height=340, yaxis=dict(range=[-0.02, 1.02], title="score"))
+    fig.update_layout(title="Max song score per file", height=320, yaxis=dict(range=[-0.02, 1.02], title="score"),
+                      xaxis=dict(range=[t0, t0 + pd.Timedelta(days=1)], tickformat="%H:%M", dtick=7200000))
     parts.append(_fig_html(fig))
 
+    # Song examples spread over the day.
+    ex = pick_examples(bouts_day, 8)
+    if len(ex):
+        parts.append("<h2>Song examples</h2>"
+                     '<p class="note">The best-scoring bout from each part of the day. ' + EXAMPLES_NOTE
+                     + "</p>" + gallery(ex, reports_dir, all_bouts=bouts_day))
+
     # Top song files.
-    top = song.sort_values(["song_sec", "song_score_max"], ascending=False).head(int(cfg["report"]["top_n_files"]))
+    top = song.sort_values(["song_time", "song_score_max"], ascending=False).head(int(cfg["report"]["top_n_files"]))
     if len(top):
         rows = "".join(
             f'<tr><td class="l"><a href="{Path(p).as_uri()}">{html.escape(Path(p).name)}</a></td>'
             f'<td class="l">{html.escape(str(s))}</td><td>{t:%H:%M:%S}</td><td>{dur:.1f}</td>'
-            f"<td>{ss:.1f}</td><td>{sc:.2f}</td><td>{nw}/{nt}</td></tr>"
-            for p, s, t, dur, ss, sc, nw, nt in zip(top["path"], top["source"], top["rec_time"], top["duration"],
-                                                    top["song_sec"], top["song_score_max"],
-                                                    top["song_windows"].fillna(0).astype(int),
-                                                    top["n_windows"].fillna(0).astype(int)))
+            f"<td>{st:.1f}</td><td>{nb}</td><td>{sc:.2f}</td><td>{nw}/{nt}</td></tr>"
+            for p, s, t, dur, st, nb, sc, nw, nt in zip(
+                top["path"], top["source"], top["rec_time"], top["duration"], top["song_time"], top["bouts"],
+                top["song_score_max"], top["song_windows"].fillna(0).astype(int),
+                top["n_windows"].fillna(0).astype(int)))
         parts.append(
-            f"<h2>Top {len(top)} song files</h2>"
+            f"<h2>Top {len(top)} song files (most song time)</h2>"
             '<div class="tbl"><table><thead><tr><th class="l">file</th><th class="l">source</th><th>time</th>'
-            "<th>dur (s)</th><th>song (s)</th><th>max score</th><th>song windows</th></tr></thead>"
-            f"<tbody>{rows}</tbody></table></div>"
-            '<p class="note">File links open the WAV with your default player (works when the page is opened on '
-            "a machine that can see the same path).</p>")
-    return _page(f"ChirpWatcher {day}", "".join(parts))
+            "<th>file (s)</th><th>song (s)</th><th>bouts</th><th>max score</th><th>song windows</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table></div>")
+    parts.append(BOUT_NOTE.format(gap=cfg["song"]["bout_gap_seconds"]))
+    return _page(f"ChirpWatcher {day}", "".join(parts), ref=ref)
 
 
 # --------------------------------------------------------------- overview --
-def overview_page(df: pd.DataFrame, cfg, model_tags: str) -> str:
+def _heatmap(d: pd.DataFrame, b: pd.DataFrame, days: list, shift: int, title: str) -> str:
+    """Day (x) by time of day (y, upwards), metric and bin size switchable in the page."""
+    x0, x1 = _day_range(days)
+    y0, y1 = _tod_range(shift)
+    half = pd.Timedelta(minutes=2.5)
+
+    def agg(day, tod, w):
+        g = pd.DataFrame({"x": (pd.to_datetime(pd.Series(day).astype(str)) + pd.Timedelta(hours=12)).to_numpy(),
+                          "y": (pd.Series(tod).dt.floor("5min") + half).to_numpy(), "z": np.asarray(w, float)})
+        return g.groupby(["x", "y"], as_index=False)["z"].sum()
+
+    song = d[d["status"] == "song"]
+    metrics = [
+        ("song time", agg(b["day"], b["tod_ts"], b["dur"] / 60), ("#f6c1c8", "#8c1d2c"), "min song"),
+        ("song bouts", agg(b["day"], b["tod_ts"], np.ones(len(b))), ("#f6c1c8", "#8c1d2c"), "bouts"),
+        ("song files", agg(song["day"], song["tod_ts"], np.ones(len(song))), ("#f6c1c8", "#8c1d2c"), "song files"),
+        ("files", agg(d["day"], d["tod_ts"], np.ones(len(d))), ("#c6dbef", "#08306b"), "files"),
+        ("recorded", agg(d["day"], d["tod_ts"], d["duration"] / 60), ("#c7e9c0", "#00441b"), "min recorded"),
+    ]
+    def zmax(g, minutes):
+        """Largest bin at this bin size; the colour range is always [0, that] (1 when empty),
+        so an empty map stays empty instead of being coloured around zero."""
+        if g.empty:
+            return 1.0
+        k = ((g["y"] - y0).dt.total_seconds() // (minutes * 60)).astype(int)
+        top = float(g.groupby([g["x"], k])["z"].sum().max())
+        return top if top > 0 else 1.0
+
+    fig = go.Figure()
+    for i, (name, g, (c0, c1), unit) in enumerate(metrics):
+        fig.add_histogram2d(
+            x=g["x"], y=g["y"], z=g["z"], histfunc="sum", visible=(i == 0), name=name,
+            xbins=dict(start=x0, end=x1, size=86400000),
+            ybins=dict(start=y0, end=y1, size=DEFAULT_BIN * 60000),
+            colorscale=_scale(c0, c1), zauto=False, zmin=0, zmax=zmax(g, DEFAULT_BIN), colorbar=dict(thickness=12, title=dict(text=unit, side="right")),
+            hovertemplate=f"%{{x|%Y-%m-%d}} %{{y|%H:%M}}<br>%{{z:.3~g}} {unit}<extra></extra>")
+    menus = [dict(type="buttons", direction="right", x=0, y=1.02, xanchor="left", yanchor="bottom",
+                  showactive=True, active=0, pad=dict(r=2, t=2), font=dict(size=11),
+                  buttons=[dict(label=m[0], method="update",
+                                args=[{"visible": [j == i for j in range(len(metrics))]}])
+                           for i, m in enumerate(metrics)]),
+             _bin_menu("ybins.size", x=1.0, y=1.02,
+                       extra=lambda m: {"zmax": [zmax(g, m) for _, g, _, _ in metrics]}) | {"xanchor": "right"}]
+    fig.update_layout(title=dict(text=title, y=0.985), height=540, updatemenus=menus,
+                      xaxis=_day_axis(x0, x1, len(days)), meta=dict(dayaxes=["xaxis"]),
+                      yaxis=dict(type="date", range=[y0, y1], tickformat="%H:%M", dtick=7200000,
+                                 title="time of day"))
+    return _fig_html(fig, top=95)
+
+
+def _day_range(days: list) -> list:
+    return [pd.Timestamp(days[0]), pd.Timestamp(days[-1]) + pd.Timedelta(days=1)]
+
+
+def _day_axis(x0, x1, n_days: int) -> dict:
+    """Date axis with a label at the middle of every (2nd, 7th) day. The labels are an explicit
+    list, so the page script can turn them into days since day 0 (see DAYS_JS)."""
+    step = 1 if n_days <= 21 else (2 if n_days <= 45 else 7)
+    noons = pd.date_range(pd.Timestamp(x0) + pd.Timedelta(hours=12), pd.Timestamp(x1), freq=f"{step}D")
+    return dict(type="date", range=[x0, x1], tickmode="array", tickvals=[t.strftime("%Y-%m-%d 12:00") for t in noons],
+                ticktext=[t.strftime("%b %d") for t in noons], title="day")
+
+
+def _raster(song: pd.DataFrame, b: pd.DataFrame, days: list, shift: int) -> str:
+    """One dot per song bout (or per song file), spread sideways by density; time goes up."""
+    rng = np.random.default_rng(0)
+    x0, x1 = _day_range(days)
+    y0, y1 = _tod_range(shift)
+    fig = go.Figure()
+    kinds = []
+    for kind, d, size, label in (
+            ("song bouts", b, (4 + np.sqrt(b["dur"].clip(0, 30)) * 1.6) if len(b) else [],
+             [f"{t:%H:%M:%S} · {du:.1f} s · score {sc:.2f}" for t, du, sc in zip(b["time"], b["dur"], b["score"])]),
+            ("song files", song, 5,
+             [f"{t:%H:%M:%S} · {Path(p).name} · {n} bouts · {st:.0f} s song"
+              for t, p, n, st in zip(song["rec_time"], song["path"], song["bouts"], song["song_time"])])):
+        dd = np.array([str(x) for x in d["day"]])
+        hours = ((d["tod_ts"] - TOD0).dt.total_seconds() / 3600).to_numpy()
+        off = _sina(dd, hours, rng)
+        x = pd.to_datetime(pd.Series(dd)) + pd.to_timedelta(0.5 + off, unit="D")
+        fig.add_scattergl(x=x, y=d["tod_ts"], mode="markers", name=kind, visible=(kind == "song bouts"),
+                          marker=dict(size=size, opacity=0.45, color=SONG_C if kind == "song bouts" else "#8c2f3c",
+                                      line=dict(width=0)),
+                          text=label, hovertemplate="%{text}<extra></extra>", showlegend=False)
+        kinds.append(kind)
+    menus = [dict(type="buttons", direction="right", x=0, y=1.02, xanchor="left", yanchor="bottom",
+                  showactive=True, active=0, pad=dict(r=2, t=2), font=dict(size=11),
+                  buttons=[dict(label=f"one dot per {k[5:-1]}", method="update",
+                                args=[{"visible": [j == i for j in range(len(kinds))]}])
+                           for i, k in enumerate(kinds)])]
+    fig.update_layout(title=dict(text="Song raster (dots spread sideways where song is dense; "
+                                      "bout dot size = duration)", y=0.985), height=540, updatemenus=menus,
+                      xaxis=_day_axis(x0, x1, len(days)), meta=dict(dayaxes=["xaxis"]),
+                      yaxis=dict(type="date", range=[y0, y1], tickformat="%H:%M", dtick=7200000,
+                                 title="time of day"))
+    return _fig_html(fig, top=95)
+
+
+def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, reports_dir: Path,
+                  ref: dict | None = None) -> str:
     sources = sorted(df["source"].astype(str).unique())
     song = df[df["status"] == "song"]
     days = sorted(df["day"].unique())
+    shift = int(cfg["report"]["day_start_hour"])
     nav = _station_link(cfg)
     parts = [f"<nav>{nav}</nav>" if nav else "", f"<h1>{_title_name(cfg)}ChirpWatcher overview</h1>",
              f'<div class="sub">{days[0]} &ndash; {days[-1]} &middot; {len(days)} days &middot; '
              f"{html.escape(', '.join(sources))} &middot; generated {dt.datetime.now():%Y-%m-%d %H:%M} "
-             f"&middot; model: {html.escape(model_tags)}</div>", _zero_shot_note(model_tags)]
+             f"&middot; model: {html.escape(model_tags)}</div>", REF_BAR, _zero_shot_note(model_tags)]
     parts.append(_cards([
         ("files", f"{len(df):,}"), ("recorded", _fmt_min(df["duration"].sum())),
-        ("song files", f"{len(song):,}"), ("song time (vocal)", _fmt_min(song["song_sec"].sum())),
+        ("song files", f"{len(song):,}"), ("song bouts", f"{int(df['bouts'].sum()):,}"),
+        ("song time", _fmt_min(df["song_time"].sum())),
         ("pending", f"{int((df['status'] == 'pending').sum()):,}"),
         ("errors", f"{int(df['error'].notna().sum()):,}"),
     ]))
 
     # Daily totals.
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.1,
-                        subplot_titles=("Recorded per day (hours of audio)", "Song per day (minutes of vocal sound)"))
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.07,
+                        subplot_titles=("Recorded per day (hours of audio)", "Song time per day (minutes)",
+                                        "Song bouts and song files per day"))
     for src in sources:
         d = df[df["source"].astype(str) == src]
-        rec = d.groupby("day")["duration"].sum() / 3600
-        sng = d[d["status"] == "song"].groupby("day")["song_sec"].sum().reindex(rec.index, fill_value=0) / 60
-        fig.add_scatter(x=rec.index, y=rec.values, mode="lines+markers", name=f"{src} recorded",
-                        legendgroup=src, row=1, col=1)
-        fig.add_scatter(x=sng.index, y=sng.values, mode="lines+markers", name=f"{src} song",
-                        legendgroup=src, row=2, col=1)
-    fig.update_layout(height=520)
+        g = d.groupby("day").agg(rec=("duration", "sum"), st=("song_time", "sum"), nb=("bouts", "sum"),
+                                 nf=("status", lambda s: int((s == "song").sum())))
+        x = pd.to_datetime(pd.Series(g.index.astype(str))) + pd.Timedelta(hours=12)
+        fig.add_scatter(x=x, y=g["rec"] / 3600, mode="lines+markers", name=f"{src} recorded", legendgroup=src,
+                        row=1, col=1)
+        fig.add_scatter(x=x, y=g["st"] / 60, mode="lines+markers", name=f"{src} song time", legendgroup=src,
+                        line_color=SONG_C, row=2, col=1)
+        fig.add_scatter(x=x, y=g["nb"], mode="lines+markers", name=f"{src} bouts", legendgroup=src,
+                        line_color="#8c2f3c", row=3, col=1)
+        fig.add_scatter(x=x, y=g["nf"], mode="lines+markers", name=f"{src} song files", legendgroup=src,
+                        line=dict(color="#8c2f3c", dash="dot"), marker_symbol="circle-open", row=3, col=1)
+    ax = _day_axis(*_day_range(days), len(days))
+    fig.update_xaxes(**{k: v for k, v in ax.items() if k != "title"})
+    fig.update_xaxes(title="day", row=3, col=1)
+    fig.update_traces(xhoverformat="%Y-%m-%d")
+    fig.update_layout(height=660, meta=dict(dayaxes=["xaxis", "xaxis2", "xaxis3"]))
+    fig.update_yaxes(rangemode="tozero")
     parts.append(_fig_html(fig))
 
-    # Heatmaps day x hour, per source.
     for src in sources:
         d = df[df["source"].astype(str) == src]
-        cnt = d.groupby(["day", "hour"]).size().unstack(fill_value=0).reindex(columns=range(24), fill_value=0)
-        sm = (d[d["status"] == "song"].groupby(["day", "hour"])["song_sec"].sum().unstack(fill_value=0)
-              .reindex(index=cnt.index, columns=range(24), fill_value=0) / 60)
-        fig = make_subplots(rows=1, cols=2, shared_yaxes=True, horizontal_spacing=0.14,
-                            subplot_titles=(f"{src}: files per hour", f"{src}: song minutes per hour"))
-        ylab = [str(x) for x in cnt.index]
-        fig.add_heatmap(z=cnt.values, x=list(range(24)), y=ylab, colorscale="Blues", row=1, col=1,
-                        colorbar=dict(x=0.44, len=0.9, thickness=12), hovertemplate="%{y} %{x}:00<br>%{z} files<extra></extra>")
-        fig.add_heatmap(z=sm.values, x=list(range(24)), y=ylab, colorscale="Reds", row=1, col=2,
-                        colorbar=dict(thickness=12),
-                        hovertemplate="%{y} %{x}:00<br>%{z:.1f} min song<extra></extra>")
-        fig.update_xaxes(title_text="hour of day", dtick=2)
-        fig.update_yaxes(autorange="reversed", type="category", row=1, col=1)
-        fig.update_layout(height=max(300, 16 * len(ylab) + 120))
-        parts.append(_fig_html(fig))
+        bs = bouts[bouts["source"].astype(str) == src]
+        parts.append(_heatmap(d, bs, days, shift, f"{src}: activity by day and time of day"))
+    parts.append(_raster(song, bouts, days, shift))
 
-    # Raster: each song file as a dot (date vs time of day).
-    fig = go.Figure()
-    for src in sources:
-        d = song[song["source"].astype(str) == src]
-        fig.add_scattergl(x=pd.to_datetime(d["day"]), y=d["tod"], mode="markers", name=src,
-                          marker=dict(size=4, opacity=0.5),
-                          text=[Path(p).name for p in d["path"]],
-                          hovertemplate="%{text}<extra></extra>")
-    fig.update_layout(title="Song raster (one dot per song file)", height=420,
-                      yaxis=dict(title="time of day (h)", range=[24, 0], dtick=2),
-                      xaxis=dict(title="day", type="date", tickformat="%Y-%m-%d", dtick=86400000,
-                                 range=[pd.Timestamp(days[0]) - pd.Timedelta(days=1),
-                                        pd.Timestamp(days[-1]) + pd.Timedelta(days=1)]))
-    parts.append(_fig_html(fig))
+    ex = best_per_day(bouts, 60)
+    if len(ex):
+        parts.append("<h2>Song examples, one per day</h2>"
+                     '<p class="note">The best-scoring bout of each day, newest first, to follow song '
+                     "development. " + EXAMPLES_NOTE + "</p>"
+                     + gallery(ex, reports_dir, caption=lambda r: f"{r.day}{_dn(r.day)} {r.time:%H:%M}",
+                               all_bouts=bouts[bouts["path"].isin(set(ex["path"]))]))
 
     parts.append("<h2>Days</h2>" + _summary_table(df, link_days=True))
-    return _page("ChirpWatcher overview", "".join(parts))
+    parts.append(BOUT_NOTE.format(gap=cfg["song"]["bout_gap_seconds"]))
+    return _page("ChirpWatcher overview", "".join(parts), ref=ref)
 
 
 # ------------------------------------------------------------------ write --
@@ -336,18 +638,25 @@ def write_reports(cfg, store, only_days: set | None = None, overview: bool = Tru
     if not js.exists():
         from plotly.offline import get_plotlyjs
         js.write_text(get_plotlyjs(), encoding="utf-8")
+    for old in (out / "examples").glob("*.png"):  # bout-only images from before whole-file examples
+        if "_file" not in old.stem:
+            old.unlink(missing_ok=True)
 
     df = store.files_df()
     if df.empty:
         print("[report] no files in the database yet")
         return out
-    df = _prepare(df, int(cfg["report"]["day_start_hour"]))
+    shift = int(cfg["report"]["day_start_hour"])
+    df = _prepare(df, shift)
+    bouts = _prepare_bouts(store.bouts_df(), set(df.loc[df["status"] == "song", "path"]), shift)
     tags = ", ".join(sorted(t for t in df["t2_model"].dropna().unique())) or "none"
     days = sorted(df["day"].unique())
+    ref = day_ref(cfg, df)
     for day in days:
         if only_days is not None and day not in only_days:
             continue
-        (out / f"{day}.html").write_text(daily_page(df[df["day"] == day], day, days, cfg, tags), encoding="utf-8")
+        page = daily_page(df[df["day"] == day], bouts[bouts["day"] == day], day, days, cfg, tags, out, ref)
+        (out / f"{day}.html").write_text(page, encoding="utf-8")
     if overview or not (out / "index.html").exists():
-        (out / "index.html").write_text(overview_page(df, cfg, tags), encoding="utf-8")
+        (out / "index.html").write_text(overview_page(df, bouts, cfg, tags, out, ref), encoding="utf-8")
     return out

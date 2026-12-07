@@ -67,10 +67,15 @@ DEFAULTS: dict[str, Any] = {
         "threshold": None,           # window is "song" when score >= threshold (None = per-method default)
         "vocal_threshold": 0.5,      # species score above this = "vocal activity" (calls or song)
         "zero_shot_logit_offset": 0.0,  # added to the target logit before the sigmoid
+        "bout_gap_seconds": 0.5,     # song sound closer than this = one bout (rendition)
+        "bout_min_seconds": 0.3,     # shorter bouts are dropped
     },
     "report": {
         "day_start_hour": 0,         # a "day" starts at this local hour
         "top_n_files": 30,
+        "ref_date": None,            # day 0 for "days since" (hatch or first day in the box); None = from
+                                     # Chirp's day folders (dph46, day_3, ...) when there are any
+        "day_label": None,           # e.g. "dph"; None = from the folder names, else "day"
     },
 }
 

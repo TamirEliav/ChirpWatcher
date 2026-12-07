@@ -70,8 +70,13 @@ song:
   head_path: null              # default: <output_dir>/models/song_head.joblib
   threshold: null              # null = method default (0.5); tune with `chirpwatcher rethreshold --threshold X`
   vocal_threshold: 0.5         # species score above this counts as "bird sound" (calls or song)
+  bout_gap_seconds: 0.5        # song sound closer than this is one bout
+  bout_min_seconds: 0.3        # shorter bouts are dropped (`chirpwatcher bouts` re-cuts after a change)
   zero_shot_logit_offset: 0.0
 
 report:
   day_start_hour: 0            # e.g. 6 to count 00:00-05:59 as the previous day
   top_n_files: 30
+  ref_date: null               # day 0 for "days since" (hatch date, first day in the box), YYYY-MM-DD;
+                               # null = from Chirp's day folders (dph46, day_3, ...) if the files are in them
+  day_label: null              # e.g. dph; null = from the folder names, else "day"

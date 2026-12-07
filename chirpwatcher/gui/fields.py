@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import os
 
-from PyQt5.QtCore import QEvent, QObject, Qt, pyqtSignal
-from PyQt5.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
+from PyQt5.QtCore import QDate, QEvent, QObject, Qt, pyqtSignal
+from PyQt5.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDateEdit, QDoubleSpinBox, QFileDialog,
                              QHBoxLayout, QHeaderView, QLineEdit, QListWidget, QPushButton, QSpinBox,
                              QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
@@ -38,6 +38,10 @@ SECTIONS = [
         ("perch.target_labels", "Species (Perch class names)", "strlist", None,
          "Used for the 'bird sound' score, e.g. Taeniopygia guttata, Lonchura striata, Serinus canaria."),
         ("song.vocal_threshold", "Bird-sound threshold", "float", (0.0, 1.0, 0.01), ""),
+        ("song.bout_gap_seconds", "Join song bouts closer than (s)", "float", (0.0, 5.0, 0.1),
+         "Song sound separated by less than this counts as one bout. Re-cut with `chirpwatcher bouts`."),
+        ("song.bout_min_seconds", "Shortest song bout (s)", "float", (0.0, 5.0, 0.1),
+         "Shorter bouts are dropped."),
     ]),
     ("Performance", False, [
         ("resources.max_threads", "CPU threads", "int", (1, CPU),
@@ -163,6 +167,28 @@ class OptFloatField(Field):
         self.cb.setChecked(v is not None)
         self.w.setValue(float(v if v is not None else self.default))
         self.w.setEnabled(v is not None)
+
+
+class OptDateField(Field):
+    """Checkbox + date; unchecked means None. Value is a 'YYYY-MM-DD' string."""
+
+    def __init__(self, opts=None):
+        super().__init__()
+        self.cb = QCheckBox(opts or "set")
+        self.w = QDateEdit(); self.w.setCalendarPopup(True); self.w.setDisplayFormat("yyyy-MM-dd")
+        self.w.setDate(QDate.currentDate())
+        self.cb.stateChanged.connect(lambda: (self.w.setEnabled(self.cb.isChecked()), self.changed.emit()))
+        self.w.dateChanged.connect(self.changed)
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.cb); lay.addWidget(self.w); lay.addStretch()
+
+    def get(self): return self.w.date().toString("yyyy-MM-dd") if self.cb.isChecked() else None
+
+    def set(self, v):
+        self.cb.setChecked(bool(v))
+        if v:
+            self.w.setDate(QDate.fromString(str(v)[:10], "yyyy-MM-dd"))
+        self.w.setEnabled(bool(v))
 
 
 class StrField(Field):
@@ -304,6 +330,7 @@ class SourceMapField(Field):
 
 
 KINDS = {"bool": BoolField, "int": IntField, "float": FloatField, "optfloat": OptFloatField, "str": StrField,
+         "optdate": OptDateField,
          "strlist": StrListField, "choice": ChoiceField, "editchoice": lambda o: ChoiceField(o, editable=True),
          "pair": PairField, "dir": DirField, "dirlist": DirListField, "sourcemap": SourceMapField}
 

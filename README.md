@@ -73,6 +73,7 @@ chirpwatcher watch                       # keep watching every enabled bird
 chirpwatcher scan --bird ZF_26251        # process everything once + write reports (default: all birds)
 chirpwatcher report                      # rewrite reports from the databases
 chirpwatcher rescore --bird ZF_26251     # re-score song from stored embeddings after changing references
+chirpwatcher bouts --bird ZF_26251       # re-cut song bouts (after changing song.bout_* settings)
 chirpwatcher starter-reference --bird NG_152   # clips to review for a bird without reference songs
 chirpwatcher benchmark                   # how fast is Perch on this PC?
 ```
@@ -213,8 +214,57 @@ What to expect, from a test on 2 zebra finches, 2 Bengalese finches and 2 nighti
 Night-time playbacks of song are detected as song (they are song). Exclude them by
 time of day when reading the reports.
 
-"Song time" is the amount of detected sound (tier 1) inside windows scored as song,
-so it approximates vocal time rather than counting whole 5 s windows.
+### Files, bouts and song time
+
+A file is only the unit of recording: one 30 s file can hold a single motif, another
+twenty. So the reports count three things:
+
+* **song files**: files with at least one window scored as song;
+* **song bouts**: stretches of song inside a file. Sound (tier 1) inside windows scored as
+  song is cut into runs; runs closer than `song.bout_gap_seconds` (0.5 s) are joined and
+  runs shorter than `song.bout_min_seconds` (0.3 s) dropped. A bout is a burst of song
+  (one or more motifs), not a motif count;
+* **song time**: the summed length of the bouts, so it measures how much the bird sang,
+  not how many 5 s windows or files contained song.
+
+Bouts are found while a file is analysed and kept in the database (`bouts` table: file,
+onset, offset, score). After `rescore`/`rethreshold` they are re-cut automatically; after
+changing the `bout_*` settings run `chirpwatcher bouts`. Databases made before bouts
+existed get them on the next `scan` or when the watcher starts (`bouts --missing` does
+the same by hand).
+
+### Reports
+
+* **Overview** (`reports/index.html`): daily totals (recorded hours, song time, bouts,
+  song files); a day x time-of-day **heatmap** (buttons switch between song time, bouts,
+  song files, files and recorded time, and the bin size between 5 and 60 minutes); a
+  **raster** with one dot per bout (size = bout length) or per song file, time of day going
+  up and dots spread sideways by density so busy hours are readable; and one spectrogram
+  example per day (the best-scored bout), each with a player.
+* **Per day** (`reports/YYYY-MM-DD.html`): song time, bouts and files through the day
+  (bin size buttons), max song score per file, eight spectrogram examples spread over the
+  day, and the files with the most song.
+
+**Days since day 0.** Dates are shown as dates, and also as days since a reference date
+(e.g. days post hatch, or days since the bird went into the box). The overview has a bar
+to switch the day axes between dates, day numbers and both, and to change day 0 and its
+label; the choice is kept in that browser and used by every page of the bird. Day 0 comes
+from, in order:
+
+1. the bird's `ref_date` (station.yaml: `ref_date: 2026-03-14`, `day_label: dph`; GUI: the
+   bird's Settings tab; CLI: `chirpwatcher edit-bird NAME --ref-date 2026-03-14 --day-label dph`);
+2. Chirp's day folders: when Chirp has a reference date it saves into `<prefix>_<days>`
+   folders (`day_0`, `dph46`, `rec_day_12`), so day 0 = file date minus the folder number
+   (label `dph` when the folders say dph, else `day`).
+
+A date set in the page only lives in that browser; set `ref_date` to make it permanent.
+
+Each song example shows its whole file (scroll sideways): every song bout found in it is
+shaded red and the example bout is also framed.
+Play starts at the bout and a line follows the sound; click the spectrogram to play from
+that point. Images are cached in `reports/examples/`. The players link to the original WAV
+files (by a path relative to the reports folder), so they play only on a PC that has the
+recordings.
 
 ## Filenames
 

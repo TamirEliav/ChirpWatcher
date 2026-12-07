@@ -1,0 +1,215 @@
+"""Song examples for the reports: spectrogram images of chosen song bouts.
+
+Images are cached in <reports>/examples/ (named after file and onset), so a
+page rewrite only renders bouts it has not drawn before.
+"""
+from __future__ import annotations
+
+import hashlib
+import html
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+MAX_SECONDS = 60.0   # whole file when it is at most this long, else this much around the bout
+PX_PER_S = 90
+HEIGHT = 140
+FMAX = 12000
+
+
+def pick_examples(bouts: pd.DataFrame, k: int = 8) -> pd.DataFrame:
+    """Up to k bouts spread over the day: the best-scoring bout of each time slice.
+    Very short bouts are avoided when longer ones exist."""
+    if bouts.empty:
+        return bouts
+    b = bouts.sort_values("time").reset_index(drop=True)
+    long_enough = b["dur"] >= min(1.0, float(b["dur"].median()))
+    picks = []
+    for part in np.array_split(np.arange(len(b)), min(k, len(b))):
+        g = b.iloc[part]
+        g2 = g[long_enough.iloc[part].to_numpy()]
+        g = g2 if len(g2) else g
+        picks.append(g["score"].astype(float).idxmax())
+    return b.loc[picks]
+
+
+def best_per_day(bouts: pd.DataFrame, n_days: int = 40) -> pd.DataFrame:
+    """The best bout of each day (score, preferring bouts of at least 1 s), newest days first."""
+    if bouts.empty:
+        return bouts
+    b = bouts.assign(_ok=bouts["dur"] >= 1.0)
+    b = b.sort_values(["day", "_ok", "score"], ascending=[False, False, False])
+    return b.groupby("day", sort=False).head(1).head(n_days).drop(columns="_ok")
+
+
+def _name(path: str, a: float) -> str:
+    h = hashlib.sha1(path.encode()).hexdigest()[:8]
+    return f"{Path(path).stem[:60]}_{h}_file{a:.0f}.png"
+
+
+def _window(duration: float, onset: float, offset: float) -> tuple[float, float]:
+    """The part of the file drawn: all of it, or MAX_SECONDS centred on the bout."""
+    if duration <= MAX_SECONDS:
+        return 0.0, duration
+    a = min(max(0.0, (onset + offset) / 2 - MAX_SECONDS / 2), duration - MAX_SECONDS)
+    a = float(np.floor(a))
+    return a, min(duration, a + MAX_SECONDS)
+
+
+def render(path: str, a: float, b: float, out_png: Path):
+    """Write a greyscale spectrogram PNG of [a, b] seconds of the file (PX_PER_S wide per second)."""
+    import soundfile as sf
+    from PIL import Image
+    from scipy.signal import spectrogram
+
+    if out_png.exists():
+        return
+    sr = sf.info(path).samplerate
+    x, _ = sf.read(path, start=int(a * sr), stop=int(b * sr), always_2d=True, dtype="float32")
+    x = x.mean(axis=1)
+    hop = max(32, int(sr / PX_PER_S / 2))  # two frames per pixel, resized below
+    nper = 512 if sr <= 50000 else 1024
+    f, t, S = spectrogram(x, fs=sr, nperseg=nper, noverlap=max(0, nper - hop), mode="magnitude")
+    S = 20 * np.log10(S[f <= min(FMAX, sr / 2)] + 1e-10)
+    # Black = loudest, white = the recording's own noise floor (so faint noise stays white).
+    hi = np.percentile(S, 99.7)
+    lo = min(np.percentile(S, 65) + 3, hi - 20)
+    img = np.clip((S - lo) / (hi - lo), 0, 1) ** 0.8
+    grey = (255 * (1 - img[::-1])).astype(np.uint8)  # low frequencies at the bottom
+    w = max(40, int(round((b - a) * PX_PER_S)))
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_png.with_suffix(".tmp.png")
+    Image.fromarray(grey, "L").resize((w, HEIGHT), Image.BILINEAR).save(tmp, optimize=True)
+    tmp.replace(out_png)
+
+
+def _href(path: str, reports_dir: Path) -> str:
+    """Link to the recording relative to the reports folder (works from file:// and from a web server
+    that serves both); absolute file:// URI when they are on different drives."""
+    import os
+    from urllib.parse import quote
+    try:
+        return quote(Path(os.path.relpath(path, reports_dir)).as_posix())
+    except ValueError:
+        return Path(path).as_uri()
+
+
+def _ruler(a: float, b: float) -> str:
+    """Seconds under the spectrogram: a tick every second, a label every 5 s (file time)."""
+    labels = "".join(f'<span style="left:{(t - a) * PX_PER_S:.0f}px">{t:.0f}s</span>'
+                     for t in np.arange(np.ceil(a / 5) * 5, b + 1e-9, 5))
+    return f'<div class="exr" style="background-position:{-(a % 1) * PX_PER_S:.0f}px 0">{labels}</div>'
+
+
+def gallery(bouts: pd.DataFrame, reports_dir: Path, caption=None, all_bouts: pd.DataFrame | None = None) -> str:
+    """One row per bout: spectrogram of its whole file with every bout of the file shaded (this one
+    framed) and a player whose position is shown as a moving line; click to play from there.
+    `all_bouts` holds the files' other bouts (default: only the given ones)."""
+    import soundfile as sf
+    by_file = {p: g.sort_values("onset") for p, g in (all_bouts if all_bouts is not None else bouts).groupby("path")}
+    rows = []
+    for r in bouts.itertuples():
+        name = Path(r.path).name
+        try:
+            dur = sf.info(r.path).duration
+            a, b = _window(dur, float(r.onset), float(r.offset))
+            png = _name(r.path, a)
+            render(r.path, a, b, reports_dir / "examples" / png)
+        except Exception as err:  # moved/unreadable file: skip the example, keep the page
+            rows.append(f'<div class="ex"><div class="note">{html.escape(name)}: '
+                        f"cannot draw ({html.escape(type(err).__name__)})</div></div>")
+            continue
+        href = _href(r.path, reports_dir)
+        head = caption(r) if caption else f"{r.time:%H:%M:%S}"   # caption() returns HTML
+        w = int(round((b - a) * PX_PER_S))
+        x0, x1 = (float(r.onset) - a) * PX_PER_S, (float(r.offset) - a) * PX_PER_S
+        fb = by_file.get(r.path)
+        if fb is None or not len(fb):
+            fb = pd.DataFrame({"onset": [float(r.onset)], "offset": [float(r.offset)]})
+        k = int((fb["onset"] < float(r.onset) - 1e-6).sum()) + 1
+        marks = "".join(
+            f'<div class="exo" style="left:{(on - a) * PX_PER_S:.0f}px;width:{max(2.0, (off - on) * PX_PER_S):.0f}px"></div>'
+            for on, off in zip(fb["onset"].astype(float), fb["offset"].astype(float))
+            if off > a and on < b and abs(on - float(r.onset)) > 1e-6)
+        which = f"bout {k} of {len(fb)}" if len(fb) > 1 else "the only bout"
+        rows.append(
+            f'<div class="ex" data-a="{a:.3f}" data-on="{float(r.onset):.3f}" data-pps="{PX_PER_S}">'
+            f'<div class="exh">{head} &middot; {which} in the file ({r.dur:.1f} s at {float(r.onset):.1f} s) &middot; '
+            f'score {r.score:.2f} &middot; <a href="{href}">{html.escape(name)}</a> ({dur:.0f} s)</div>'
+            f'<div class="exs"><div class="exw" style="width:{w}px">'
+            f'<img src="examples/{png}" width="{w}" height="{HEIGHT}" alt="song spectrogram" loading="lazy" '
+            f'title="0-{FMAX // 1000} kHz; click to play from here">'
+            f'{marks}<div class="exb" style="left:{x0:.0f}px;width:{max(2.0, x1 - x0):.0f}px"></div>'
+            f'<div class="exp" style="left:{x0:.0f}px"></div>{_ruler(a, b)}</div></div>'
+            f'<audio controls preload="none" src="{href}"></audio></div>')
+    return '<div class="gallery">' + "".join(rows) + "</div>"
+
+
+GALLERY_CSS = """
+.gallery { display:flex; flex-direction:column; gap:10px; margin:10px 0; }
+.ex { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:6px 8px; }
+.exh { font-size:12px; color:var(--muted); margin-bottom:4px; }
+.exh a { color:var(--muted); }
+.exs { overflow-x:auto; overflow-y:hidden; border-radius:4px; }
+.exw { position:relative; cursor:pointer; }
+.exw img { display:block; background:#fff; }
+.exb { position:absolute; top:0; height:%dpx; background:rgba(209,73,91,.10); border-top:3px solid rgba(209,73,91,.9);
+       border-left:2px solid rgba(209,73,91,.8); border-right:2px solid rgba(209,73,91,.8); pointer-events:none; }
+.exo { position:absolute; top:0; height:%dpx; background:rgba(209,73,91,.10); pointer-events:none;
+       border-top:3px solid rgba(209,73,91,.55); }
+.exp { position:absolute; top:0; height:%dpx; width:2px; margin-left:-1px; background:#1e88e5;
+       box-shadow:0 0 3px #1e88e5; pointer-events:none; display:none; }
+.ex.on .exp { display:block; }
+.exr { position:relative; height:16px; font-size:10px; color:var(--muted);
+       background-image:linear-gradient(to right, var(--muted) 1px, transparent 1px);
+       background-size:%dpx 4px; background-repeat:repeat-x; }
+.exr span { position:absolute; top:3px; transform:translateX(-50%%); }
+.ex audio { height:30px; width:100%%; max-width:520px; margin-top:4px; }
+""" % (HEIGHT, HEIGHT, HEIGHT, PX_PER_S)
+
+# Playhead: a line that follows the audio; click the spectrogram to play from that point.
+# The first play starts just before the bout. One example plays at a time.
+GALLERY_JS = r"""
+(function () {
+  const exs = Array.from(document.querySelectorAll('.ex[data-a]'));
+  exs.forEach(ex => {
+    const au = ex.querySelector('audio'), sc = ex.querySelector('.exs'), wr = ex.querySelector('.exw'),
+          ph = ex.querySelector('.exp'), a = +ex.dataset.a, on = +ex.dataset.on, pps = +ex.dataset.pps;
+    let started = false, raf = 0;
+    sc.scrollLeft = Math.max(0, (on - a) * pps - 60);
+    // A seek before the audio has loaded (preload="none"), or past what a server without range
+    // requests has sent, is dropped: keep the target and re-apply it as data arrives (for 6 s).
+    let target = null, tt = 0;
+    const retry = () => {
+      if (target !== null && Math.abs(au.currentTime - target) > 0.3 && au.readyState >= 1) au.currentTime = target;
+    };
+    const seek = t => {
+      target = t; clearTimeout(tt); tt = setTimeout(() => { target = null; }, 6000);
+      retry(); draw();
+    };
+    ['loadedmetadata', 'progress', 'canplay'].forEach(n => au.addEventListener(n, retry));
+    const draw = () => {
+      const x = (au.currentTime - a) * pps;
+      ph.style.left = x + 'px';
+      if (x < sc.scrollLeft + 20 || x > sc.scrollLeft + sc.clientWidth - 40) sc.scrollLeft = Math.max(0, x - 60);
+      if (!au.paused) raf = requestAnimationFrame(draw);
+    };
+    au.addEventListener('play', () => {
+      if (!started) { started = true; seek(Math.max(a, on - 0.3)); }
+      exs.forEach(o => { if (o !== ex) o.querySelector('audio').pause(); });
+      ex.classList.add('on'); cancelAnimationFrame(raf); raf = requestAnimationFrame(draw);
+    });
+    au.addEventListener('seeked', () => {
+      if (target !== null && Math.abs(au.currentTime - target) <= 0.3) target = null;
+      draw();
+    });
+    au.addEventListener('pause', () => cancelAnimationFrame(raf));
+    wr.addEventListener('click', e => {
+      const r = wr.getBoundingClientRect();
+      started = true; ex.classList.add('on');
+      au.play(); seek(a + (e.clientX - r.left) / pps);  // after play(): play() on an ended clip rewinds
+    });
+  });
+})();
+"""

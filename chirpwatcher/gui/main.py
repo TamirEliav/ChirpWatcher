@@ -669,6 +669,12 @@ class BirdPage(QWidget):
         self.f_species = make_field("editchoice", list(SPECIES))
         self.f_enabled = make_field("bool", None)
         self.f_output = make_field("dir", None)
+        self.f_ref_date = make_field("optdate", "set")
+        self.f_day_label = make_field("str", None)
+        self.f_ref_date.setToolTip("Day 0 for 'days since' in the reports: the hatch date, or the first day in the "
+                                   "sound box. Not set: taken from Chirp's day folders (dph46, day_3, ...), "
+                                   "if the recordings are in such folders.")
+        self.f_day_label.w.setPlaceholderText("auto: from the folder names (dph, day), else 'day'")
         self.f_species.setToolTip("A species name from the list, or Perch class name(s), comma-separated "
                                   "(e.g. Serinus canaria). Used for the 'bird sound' score.")
         self.f_output.setToolTip("Leave empty for <station output folder>/<bird name>.")
@@ -676,7 +682,9 @@ class BirdPage(QWidget):
         f.addRow("Species ⓘ", self.f_species)
         f.addRow("Watch this bird", self.f_enabled)
         f.addRow("Output folder ⓘ", self.f_output)
-        for fld in (self.f_roots, self.f_species, self.f_enabled, self.f_output):
+        f.addRow("Reference date (day 0) ⓘ", self.f_ref_date)
+        f.addRow("Day label", self.f_day_label)
+        for fld in (self.f_roots, self.f_species, self.f_enabled, self.f_output, self.f_ref_date, self.f_day_label):
             fld.changed.connect(self._changed)
         keep = lambda k: not any(k == s or k.startswith(s + ".") for s in  # noqa: E731
                                  STATION_ONLY + BIRD_FIELDS + ["song.reference.by_source"])
@@ -811,6 +819,8 @@ class BirdPage(QWidget):
             self.f_species.set(", ".join(sp) if isinstance(sp, list) else sp)
             self.f_enabled.set(b.get("enabled", True))
             self.f_output.set(b.get("output") or "")
+            self.f_ref_date.set(b.get("ref_date"))
+            self.f_day_label.set(b.get("day_label"))
             self.f_output.w.setPlaceholderText(str(st.root_dir / name))
             self.f_ref.set(b.get("reference") or [])
             self.f_thr.set(b.get("threshold"))
@@ -853,6 +863,8 @@ class BirdPage(QWidget):
         b["species"] = parts[0] if len(parts) == 1 else (parts or None)
         b["enabled"] = bool(self.f_enabled.get())
         b["output"] = self.f_output.get() or None
+        b["ref_date"] = self.f_ref_date.get()
+        b["day_label"] = self.f_day_label.get()
         b["reference"] = self.f_ref.get() or None
         b["threshold"] = self.f_thr.get()
         b["overrides"] = self.form.collect_overrides(b.get("overrides"))

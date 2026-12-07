@@ -49,6 +49,16 @@ CREATE TABLE IF NOT EXISTS windows (
     vocal   REAL,
     PRIMARY KEY (path, idx)
 );
+
+-- Song bouts: runs of song sound (see features.song_bouts); times from file start.
+CREATE TABLE IF NOT EXISTS bouts (
+    path    TEXT,
+    idx     INTEGER,
+    onset   REAL,
+    offset  REAL,
+    score   REAL,
+    PRIMARY KEY (path, idx)
+);
 """
 
 # Columns added after the first release: (table, column, type).
@@ -56,6 +66,8 @@ MIGRATIONS = [
     ("files", "vocal_score_max", "REAL"),
     ("files", "vocal_windows", "INTEGER"),
     ("windows", "vocal", "REAL"),
+    ("files", "song_bouts", "INTEGER"),     # number of song bouts (renditions) in the file
+    ("files", "song_bout_sec", "REAL"),     # summed bout durations = song time
 ]
 
 
@@ -96,6 +108,7 @@ class Store:
     def remove(self, paths: list[str]):
         self.con.executemany("DELETE FROM files WHERE path=?", [(p,) for p in paths])
         self.con.executemany("DELETE FROM windows WHERE path=?", [(p,) for p in paths])
+        self.con.executemany("DELETE FROM bouts WHERE path=?", [(p,) for p in paths])
         self.con.commit()
 
     # ---- processing ------------------------------------------------------
@@ -120,13 +133,26 @@ class Store:
         self.con.execute(f"UPDATE files SET {sets}, t1_done=1, updated_at=datetime('now','localtime') WHERE path=:path",
                          {**row, "path": path})
 
-    def save_t2(self, path: str, row: dict, windows: list[tuple[int, float, float, float, float]]):
+    def save_t2(self, path: str, row: dict, windows: list[tuple[int, float, float, float, float]],
+                bouts: list[tuple[float, float, float]] | None = None):
         sets = ", ".join(f"{k}=:{k}" for k in row)
         self.con.execute(f"UPDATE files SET {sets}, t2_done=1, updated_at=datetime('now','localtime') WHERE path=:path",
                          {**row, "path": path})
         self.con.execute("DELETE FROM windows WHERE path=?", (path,))
         self.con.executemany("INSERT INTO windows (path, idx, start, score, sound_sec, vocal) VALUES (?,?,?,?,?,?)",
                              [(path, *w) for w in windows])
+        self.save_bouts(path, bouts)
+
+    def save_bouts(self, path: str, bouts: list[tuple[float, float, float]] | None):
+        """Replace a file's bouts; None leaves song_bouts unknown (NULL)."""
+        self.con.execute("DELETE FROM bouts WHERE path=?", (path,))
+        if bouts is None:
+            self.con.execute("UPDATE files SET song_bouts=NULL, song_bout_sec=NULL WHERE path=?", (path,))
+            return
+        self.con.executemany("INSERT INTO bouts (path, idx, onset, offset, score) VALUES (?,?,?,?,?)",
+                             [(path, i, *b) for i, b in enumerate(bouts)])
+        self.con.execute("UPDATE files SET song_bouts=?, song_bout_sec=? WHERE path=?",
+                         (len(bouts), float(sum(b[1] - b[0] for b in bouts)), path))
 
     def set_error(self, path: str, msg: str):
         self.con.execute("UPDATE files SET error=? WHERE path=?", (msg[:500], path))
@@ -134,8 +160,9 @@ class Store:
     def reset_t2(self):
         self.con.execute("UPDATE files SET t2_done=0, t2_skipped=0, t2_model=NULL, n_windows=NULL, "
                          "song_score_max=NULL, song_windows=NULL, song_sec=NULL, is_song=NULL, "
-                         "vocal_score_max=NULL, vocal_windows=NULL")
+                         "vocal_score_max=NULL, vocal_windows=NULL, song_bouts=NULL, song_bout_sec=NULL")
         self.con.execute("DELETE FROM windows")
+        self.con.execute("DELETE FROM bouts")
         self.con.commit()
 
     def rethreshold(self, threshold: float) -> int:
@@ -158,6 +185,24 @@ class Store:
     def files_df(self) -> pd.DataFrame:
         df = pd.read_sql_query("SELECT * FROM files", self.con)
         df["rec_time"] = pd.to_datetime(df["rec_time"], format="ISO8601", errors="coerce")
+        return df
+
+    def bouts_df(self, paths: list[str] | None = None) -> pd.DataFrame:
+        """Bouts joined with their file's recording time; adds absolute onset 'time'."""
+        q = "SELECT b.*, f.rec_time, f.source FROM bouts b JOIN files f ON f.path = b.path"
+        if paths is None:
+            df = pd.read_sql_query(q, self.con)
+        else:
+            parts = []
+            for i in range(0, len(paths), 900):
+                chunk = paths[i:i + 900]
+                parts.append(pd.read_sql_query(q + f" WHERE b.path IN ({','.join('?' * len(chunk))})",
+                                               self.con, params=chunk))
+            df = pd.concat(parts) if parts else pd.DataFrame(
+                columns=["path", "idx", "onset", "offset", "score", "rec_time", "source"])
+        df["rec_time"] = pd.to_datetime(df["rec_time"], format="ISO8601", errors="coerce")
+        df["time"] = df["rec_time"] + pd.to_timedelta(df["onset"].astype(float), unit="s")
+        df["dur"] = df["offset"].astype(float) - df["onset"].astype(float)
         return df
 
     def windows_df(self, paths: list[str] | None = None) -> pd.DataFrame:

@@ -160,3 +160,12 @@ def test_cli_add_edit_remove(tmp_path, monkeypatch, capsys):
     assert "canary" in capsys.readouterr().out
     cli(["remove-bird", "A"])
     assert load_station(tmp_path / "station.yaml").birds == []
+
+
+def test_ref_date_setting(tmp_path):
+    st = load_station(_station(tmp_path, ref_date="2026-03-14", day_label="dph"))
+    zf, bf = (st.config_for(b) for b in st.birds)
+    assert zf["report"]["ref_date"] == "2026-03-14" and zf["report"]["day_label"] == "dph"
+    assert bf["report"]["ref_date"] is None
+    with pytest.raises(ValueError, match="not a date"):
+        load_station(_station(tmp_path / "bad", ref_date="14/03/2026"))

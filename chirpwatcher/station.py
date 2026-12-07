@@ -12,6 +12,9 @@ station.yaml::
         species: zebra finch             # or Perch class name(s)
         reference: [D:/songs/ZF_26251]   # folders/files of this bird's song
         threshold: 0.5                   # song threshold (omit: method default)
+        ref_date: 2026-03-15             # day 0 (hatch, or first day in the box); omit: from Chirp's
+                                         # day folders (dph46, day_3, ...)
+        day_label: dph                   # how days since ref_date are labelled (omit: from the folders)
         enabled: true
         output: null                     # optional: a different output folder
         overrides: {tier1: {band_hz: [400, 9000]}}   # any other per-bird setting
@@ -45,7 +48,8 @@ SPECIES: dict[str, list[str]] = {
 # Settings shared by all birds: the watcher is one process with one model.
 STATION_ONLY = ["resources", "perch.model", "watch.poll_seconds"]
 # Settings that have their own field in a bird entry (not set through overrides).
-BIRD_FIELDS = ["watch.roots", "output_dir", "perch.target_labels", "song.threshold", "song.reference.default"]
+BIRD_FIELDS = ["watch.roots", "output_dir", "perch.target_labels", "song.threshold", "song.reference.default",
+               "report.ref_date", "report.day_label"]
 STATION_FILE_DEFAULTS = {"filenames": {"source": "root"}}  # bird id = the bird's folder name
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
@@ -219,6 +223,10 @@ class Station:
             data["song"]["reference"]["default"] = [str(self._resolve(r)) for r in _as_list(bird["reference"])]
         if bird.get("threshold") is not None:
             data["song"]["threshold"] = float(bird["threshold"])
+        if bird.get("ref_date"):
+            data["report"]["ref_date"] = str(bird["ref_date"])
+        if bird.get("day_label"):
+            data["report"]["day_label"] = str(bird["day_label"])
         cfg = Config(data)
         cfg.path = self.path
         cfg.bird = bird["name"]
@@ -264,9 +272,22 @@ def check_bird(b: dict):
     if not (b.get("root") or b.get("roots")):
         raise ValueError(f"bird {name}: set root (its recordings folder)")
     extra = set(b) - {"name", "root", "roots", "species", "reference", "threshold", "enabled", "output",
-                      "overrides"}
+                      "ref_date", "day_label", "overrides"}
+    if b.get("ref_date"):
+        parse_ref_date(b["ref_date"], name)
     if extra:
         raise ValueError(f"bird {name}: unknown keys {sorted(extra)} (put other settings under overrides:)")
+
+
+def parse_ref_date(v, name: str = ""):
+    """A bird's ref_date as a date (YAML may already have turned it into one)."""
+    import datetime as dt
+    if isinstance(v, dt.date):
+        return v if not isinstance(v, dt.datetime) else v.date()
+    try:
+        return dt.date.fromisoformat(str(v).strip())
+    except ValueError:
+        raise ValueError(f"bird {name}: ref_date {v!r} is not a date (use YYYY-MM-DD)") from None
 
 
 def is_station_file(path) -> bool:
@@ -312,6 +333,11 @@ def bird_from_config(path, station: Station, name: str | None = None) -> dict:
     song = raw.get("song") or {}
     if song.get("threshold") is not None:
         bird["threshold"] = song["threshold"]
+    rep = raw.get("report") or {}
+    if rep.get("ref_date"):
+        bird["ref_date"] = str(rep["ref_date"])
+    if rep.get("day_label"):
+        bird["day_label"] = str(rep["day_label"])
     ref = song.get("reference") or {}
     by = ref.get("by_source") or {}
     if ref.get("default"):

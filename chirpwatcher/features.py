@@ -111,3 +111,44 @@ def sound_seconds_in(result: Tier1Result, start: float, stop: float) -> float:
     sel = (result.frame_times >= start) & (result.frame_times < stop)
     dt_frame = float(np.median(np.diff(result.frame_times))) if result.frame_times.size > 1 else 0.0
     return float(result.sound_mask[sel].sum() * dt_frame)
+
+
+def song_bouts(result: Tier1Result, starts, scores, threshold: float, win_s: float,
+               gap_s: float = 0.5, min_s: float = 0.3) -> tuple[float, list[tuple[float, float, float]]]:
+    """Song inside a file, at frame resolution.
+
+    Song sound = tier-1 sound frames inside windows scored >= threshold. Runs of song
+    sound closer than ``gap_s`` are one bout (a rendition: motifs with their short
+    gaps); bouts shorter than ``min_s`` are dropped. Returns (vocal seconds of song,
+    [(onset, offset, max window score), ...]) with times in seconds from file start.
+    """
+    ft = result.frame_times
+    if ft.size < 2:
+        return 0.0, []
+    dtf = float(np.median(np.diff(ft)))
+    in_song = np.zeros(ft.size, bool)
+    best = np.full(ft.size, -np.inf, np.float32)
+    for start, sc in zip(starts, scores):
+        if sc is None or not np.isfinite(sc) or sc < threshold:
+            continue
+        sel = (ft >= start) & (ft < start + win_s)
+        in_song |= sel
+        best[sel] = np.maximum(best[sel], sc)
+    m = result.sound_mask & in_song
+    vocal = float(m.sum() * dtf)
+    runs = _runs(m)
+    if not runs:
+        return vocal, []
+    max_gap = max(1, int(round(gap_s / dtf)))
+    merged = [list(runs[0])]
+    for a, b in runs[1:]:
+        if a - merged[-1][1] < max_gap:
+            merged[-1][1] = b
+        else:
+            merged.append([a, b])
+    bouts = []
+    for a, b in merged:
+        on, off = float(ft[a] - dtf / 2), float(ft[b - 1] + dtf / 2)
+        if off - on >= min_s:
+            bouts.append((max(0.0, on), off, float(np.max(best[a:b]))))
+    return vocal, bouts
