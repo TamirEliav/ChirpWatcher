@@ -214,6 +214,38 @@ def _clip_embeddings(cfg, model, folder: Path):
     return (np.concatenate(embs) if embs else np.zeros((0, 1))), len(files)
 
 
+def cmd_view(args):
+    """Serve the reports on this computer, with spectrograms and sound read from the recordings."""
+    import webbrowser
+    from chirpwatcher.viewer import make_server, page_url, parse_remaps
+    st, birds = _setup(args, need_birds=False)
+    remaps = parse_remaps(args.remap)
+    try:
+        srv, viewer = make_server(st, args.port, remaps)
+    except OSError as err:
+        sys.exit(f"Port {args.port} is busy ({err}); choose another with --port.")
+    base = f"http://127.0.0.1:{args.port}"
+    if getattr(args, "bird", None):
+        cfg = st.config_for(st.select([args.bird])[0]) if st.legacy is None else st.legacy
+        page = cfg.output_dir / "reports" / "index.html"
+    elif st.legacy is not None:
+        page = st.legacy.output_dir / "reports" / "index.html"
+    else:
+        page = st.index_path
+    url = page_url(base, st, page)
+    print(f"[view] serving {viewer.root} at {base} (this computer only)")
+    print(f"[view] open {url}")
+    print("[view] stop with Ctrl+C", flush=True)
+    if not args.no_browser:
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
 def cmd_train(args):
     """Fit a song / not-song head on Perch embeddings of labelled clips.
 
@@ -519,6 +551,13 @@ def main(argv=None):
     p.add_argument("--replace", action="store_true", help="overwrite an existing clips folder")
     p = add("bouts", cmd_bouts, "recompute song time and song bouts from stored scores (no Perch run)")
     p.add_argument("--missing", action="store_true", help="only files that have no bouts yet")
+    p = add("view", cmd_view, "open the reports through a local viewer: spectrograms and sound of any dot "
+                              "in the plots, read from the recordings", birds=False)
+    p.add_argument("--bird", default=None, help="open this bird's overview (default: the station page)")
+    p.add_argument("--port", type=int, default=8780)
+    p.add_argument("--remap", action="append", default=None, metavar="OLD=NEW",
+                   help="recordings moved from folder OLD to NEW (repeatable); usually found without this")
+    p.add_argument("--no-browser", action="store_true", help="do not open a browser")
     add("gui", cmd_gui, "open the control panel (birds, settings, watcher, tools)", birds=False)
 
     add("birds", cmd_birds, "list the station's birds with today's status", birds=False)

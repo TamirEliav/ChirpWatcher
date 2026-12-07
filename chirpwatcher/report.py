@@ -22,6 +22,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from chirpwatcher.examples import GALLERY_CSS, GALLERY_JS, best_per_day, gallery, pick_examples
+from chirpwatcher.viewer import file_id
 
 SONG_C, CALL_C, SKIP_C, PEND_C, UNSC_C = "#d1495b", "#4f8fc0", "#c0c5c9", "#e8c547", "#9b7fc4"
 STATUS_ORDER = [("song", SONG_C), ("calls only", CALL_C), ("no bird sound", SKIP_C),
@@ -69,16 +70,18 @@ a { color:var(--accent); }
 """
 
 
-def _page(title: str, body: str, ref: dict | None = None) -> str:
+def _page(title: str, body: str, ref: dict | None = None, bird: str | None = None) -> str:
     script = f"<script>const CW_REF = {json.dumps(ref)};{DAYS_JS}</script>" if ref is not None else ""
-    if 'class="ex"' in body:
+    if 'class="ex"' in body or 'id="cwspec"' in body:
         script += f"<script>{GALLERY_JS}</script>"
+    if 'id="cwspec"' in body or 'data-fid=' in body:
+        script += f"<script>const CW_BIRD = {json.dumps(bird or '_')};{SPEC_JS}</script>"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)}</title>
 <script src="plotly.min.js"></script>
-<style>{CSS}{GALLERY_CSS}</style></head>
+<style>{CSS}{GALLERY_CSS}{SPEC_CSS}</style></head>
 <body><main>{body}</main>{script}</body></html>"""
 
 
@@ -188,6 +191,154 @@ DAYS_JS = r"""
     document.getElementById('cwreset').addEventListener('click', () => { st = {}; localStorage.removeItem(MK); save(); });
   }
   if (document.readyState === 'complete') apply(); else window.addEventListener('load', apply);
+})();
+"""
+
+# ------------------------------------------------ spectrograms on demand --
+# Works when the page is served by `chirpwatcher view` (see viewer.py): the viewer draws
+# spectrograms and streams sound from the original recordings; nothing is stored.
+SPEC_CSS = """
+#cwpop { position:fixed; z-index:20; display:none; pointer-events:none; background:var(--card);
+         border:1px solid var(--line); border-radius:6px; padding:4px 6px; box-shadow:0 4px 14px rgba(0,0,0,.25); }
+#cwpop .pt { font-size:11px; color:var(--muted); margin-bottom:3px; max-width:720px; }
+#cwpop img { display:block; background:#fff; }
+#cwmodal { position:fixed; inset:0; z-index:30; display:none; align-items:center; justify-content:center;
+           background:rgba(0,0,0,.45); }
+#cwmodal .box { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px;
+                width:min(1200px, 94vw); max-height:90vh; overflow:auto; position:relative; }
+#cwmodal .x { position:absolute; right:8px; top:4px; font-size:20px; background:none; border:0; color:var(--fg);
+              cursor:pointer; }
+#cwmodal .ex { margin-top:16px; }
+#cwspec code { font-size:12px; }
+"""
+
+SPEC_JS = r"""
+(function () {
+  const api = (p, q) => '/api/' + p + '?' + new URLSearchParams(Object.assign({bird: CW_BIRD}, q)).toString();
+  const viewer = location.protocol.startsWith('http')
+    ? fetch('/api/ping').then(r => r.ok ? r.json() : null).then(j => j && j.viewer === 'chirpwatcher' ? j : null)
+        .catch(() => null)
+    : Promise.resolve(null);
+  // Served by the viewer, the examples play through it (it also finds recordings that moved).
+  viewer.then(v => {
+    if (!v) return;
+    document.querySelectorAll('.ex[data-fid]').forEach(ex => {
+      const au = ex.querySelector('audio'), l = ex.querySelector('.exh a');
+      au.src = api('audio', {id: ex.dataset.fid});
+      if (l) l.href = au.src;
+    });
+  });
+  const bar = document.getElementById('cwspec');
+  if (!bar) return;
+  const cb = bar.querySelector('input'), msg = bar.querySelector('.msg');
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+  let on = false;
+  cb.checked = false;
+  cb.addEventListener('change', () => {
+    on = false; msg.textContent = ''; hide();
+    if (!cb.checked) return;
+    viewer.then(v => {
+      if (v) { on = cb.checked; return; }
+      msg.innerHTML = ' &mdash; needs the ChirpWatcher viewer, which reads the recordings: open the reports ' +
+        'with <code>chirpwatcher view</code> or the GUI\'s "Open ... report" buttons.';
+    });
+  });
+  const cache = {};
+  const fileInfo = id => cache[id] || (cache[id] = fetch(api('file', {id})).then(r => r.json()));
+  const missing = f => f.error ? esc(f.error) : 'Recording not found: ' + esc(f.path) +
+    '<br>Moved? Set the bird\'s recordings folder to the new place, or start the viewer with ' +
+    '<code>chirpwatcher view --remap OLD_FOLDER=NEW_FOLDER</code>.';
+  const span = (cd, f) => cd[1] >= 0 ? [cd[1], cd[2]] : f.focus;
+  // Plot dots carry the file id as a number (a bout: [id, onset, offset]).
+  const hex = n => Math.round(n).toString(16).padStart(10, '0');
+  const norm = cd => typeof cd === 'number' ? [hex(cd), -1, -1]
+    : (cd && cd.length === 3 ? [typeof cd[0] === 'number' ? hex(cd[0]) : cd[0], +cd[1], +cd[2]] : null);
+  const head = (cd, f) => {
+    const n = f.bouts.length, [a] = span(cd, f);
+    const k = f.bouts.findIndex(b => Math.abs(b[0] - a) < 1e-3);
+    const what = cd[1] >= 0 ? (n > 1 ? `bout ${k + 1} of ${n}` : 'the only bout') + ` (${(cd[2] - cd[1]).toFixed(1)} s at ${cd[1].toFixed(1)} s)`
+                            : `${n} song bout${n === 1 ? '' : 's'}`;
+    return `${esc((f.rec_time || '').replace('T', ' ').slice(0, 19))} &middot; ${what} &middot; best window ` +
+      `${f.score == null ? '-' : (+f.score).toFixed(2)} &middot; ${esc(f.name)} (${f.duration.toFixed(0)} s)` +
+      (f.moved ? ' &middot; <i>found in a new place</i>' : '');
+  };
+
+  // ---- pop-up under the pointer
+  const pop = document.createElement('div'); pop.id = 'cwpop'; document.body.appendChild(pop);
+  let tok = 0, timer = 0, mx = 0, my = 0;
+  document.addEventListener('mousemove', e => { mx = e.clientX; my = e.clientY; if (pop.style.display === 'block') place(); });
+  function place() {
+    const w = pop.offsetWidth, h = pop.offsetHeight;
+    pop.style.left = (mx + 18 + w > innerWidth ? Math.max(4, mx - w - 18) : mx + 18) + 'px';
+    pop.style.top = Math.min(Math.max(4, my - h / 2), innerHeight - h - 4) + 'px';
+  }
+  function hide() { tok++; clearTimeout(timer); pop.style.display = 'none'; }
+  function show(cd) {
+    const t = ++tok; clearTimeout(timer);
+    timer = setTimeout(() => fileInfo(cd[0]).then(f => {
+      if (t !== tok) return;
+      if (f.error || !f.found) { pop.innerHTML = '<div class="pt">' + missing(f) + '</div>'; }
+      else {
+        const [on, off] = span(cd, f);
+        let a = Math.max(0, on - 1), b = Math.min(f.duration, Math.max(off + 1, a + 4));
+        if (b - a > 12) b = a + 12;
+        const w = Math.round((b - a) * 60);
+        pop.innerHTML = '<div class="pt">' + head(cd, f) + '</div><img width="' + w + '" height="110" src="' +
+          api('spec', {id: f.id, a: a.toFixed(2), b: b.toFixed(2), pps: 60, h: 110}) + '" alt="">';
+      }
+      pop.style.display = 'block'; place();
+    }), 120);
+  }
+
+  // ---- player
+  const modal = document.createElement('div'); modal.id = 'cwmodal';
+  modal.innerHTML = '<div class="box"><button class="x" title="Close (Esc)">&times;</button><div class="body"></div></div>';
+  document.body.appendChild(modal);
+  const body = modal.querySelector('.body');
+  function close() { body.querySelectorAll('audio').forEach(a => a.pause()); body.innerHTML = ''; modal.style.display = 'none'; }
+  modal.addEventListener('click', e => { if (e.target === modal) close(); });
+  modal.querySelector('.x').addEventListener('click', close);
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+  function open(cd) {
+    hide();
+    fileInfo(cd[0]).then(f => {
+      modal.style.display = 'flex';
+      if (f.error || !f.found) { body.innerHTML = '<p>' + missing(f) + '</p>'; return; }
+      const [on, off] = span(cd, f), pps = 90, H = 140, M = f.max_seconds, d = f.duration;
+      let a = 0, b = d;
+      if (d > M) { a = Math.floor(Math.min(Math.max(0, (on + off) / 2 - M / 2), d - M)); b = Math.min(d, a + M); }
+      const px = t => ((t - a) * pps).toFixed(0), w = Math.round((b - a) * pps);
+      const marks = f.bouts.filter(x => x[1] > a && x[0] < b && Math.abs(x[0] - on) > 1e-3)
+        .map(x => `<div class="exo" style="left:${px(x[0])}px;width:${Math.max(2, (x[1] - x[0]) * pps).toFixed(0)}px"></div>`).join('');
+      const frame = (cd[1] >= 0 || f.bouts.length)
+        ? `<div class="exb" style="left:${px(on)}px;width:${Math.max(2, (off - on) * pps).toFixed(0)}px"></div>` : '';
+      let ticks = '';
+      for (let t = Math.ceil(a / 5) * 5; t <= b + 1e-9; t += 5) ticks += `<span style="left:${px(t)}px">${t}s</span>`;
+      body.innerHTML = `<div class="ex" data-a="${a}" data-on="${on}" data-pps="${pps}">` +
+        `<div class="exh">${head(cd, f)}</div><div class="exs"><div class="exw" style="width:${w}px">` +
+        `<img src="${api('spec', {id: f.id, a: a.toFixed(2), b: b.toFixed(2), pps, h: H})}" width="${w}" height="${H}" ` +
+        `alt="spectrogram" title="0-12 kHz; click to play from here">${marks}${frame}` +
+        `<div class="exp" style="left:${px(on)}px"></div>` +
+        `<div class="exr" style="background-position:${(-(a % 1) * pps).toFixed(0)}px 0">${ticks}</div></div></div>` +
+        `<audio controls preload="auto" src="${api('audio', {id: f.id})}"></audio></div>`;
+      const ex = body.querySelector('.ex');
+      window.cwInitEx(ex);
+      ex.querySelector('audio').play().catch(() => {});
+    });
+  }
+
+  function hook() {
+    document.querySelectorAll('.js-plotly-plot').forEach(gd => {
+      if (gd._cw || !gd.on) return;
+      gd._cw = true;
+      const pt = ev => { const p = ev && ev.points && ev.points[0]; return p ? norm(p.customdata) : null; };
+      gd.on('plotly_hover', ev => { const cd = on && pt(ev); if (cd) show(cd); });
+      gd.on('plotly_unhover', () => { if (on) hide(); });
+      gd.on('plotly_click', ev => { const cd = on && pt(ev); if (cd) open(cd); });
+    });
+  }
+  hook();
+  window.addEventListener('load', hook);
 })();
 """
 
@@ -465,7 +616,7 @@ def daily_page(df_day: pd.DataFrame, bouts_day: pd.DataFrame, day: dt.date, days
             "<th>file (s)</th><th>song (s)</th><th>bouts</th><th>max score</th><th>song windows</th></tr></thead>"
             f"<tbody>{rows}</tbody></table></div>")
     parts.append(BOUT_NOTE.format(gap=cfg["song"]["bout_gap_seconds"]))
-    return _page(f"ChirpWatcher {day}", "".join(parts), ref=ref)
+    return _page(f"ChirpWatcher {day}", "".join(parts), ref=ref, bird=cfg.bird)
 
 
 # --------------------------------------------------------------- overview --
@@ -550,6 +701,7 @@ def _raster(song: pd.DataFrame, b: pd.DataFrame, days: list, shift: int) -> str:
         off = _sina(dd, hours, rng)
         x = pd.to_datetime(pd.Series(dd)) + pd.to_timedelta(0.5 + off, unit="D")
         fig.add_scattergl(x=x, y=d["tod_ts"], mode="markers", name=kind, visible=(kind == "song bouts"),
+                          customdata=_ids(d, kind == "song bouts"),
                           marker=dict(size=size, opacity=0.45, color=SONG_C if kind == "song bouts" else "#8c2f3c",
                                       line=dict(width=0)),
                           text=label, hovertemplate="%{text}<extra></extra>", showlegend=False)
@@ -565,6 +717,65 @@ def _raster(song: pd.DataFrame, b: pd.DataFrame, days: list, shift: int) -> str:
                       yaxis=dict(type="date", range=[y0, y1], tickformat="%H:%M", dtick=7200000,
                                  title="time of day"))
     return _fig_html(fig, top=95)
+
+
+def _ids(d: pd.DataFrame, bouts: bool) -> np.ndarray:
+    """Per dot, for the viewer: the file id as a number (bouts: [id, onset, offset]). Numeric arrays
+    are stored in binary in the page, which keeps pages with many dots small."""
+    ids = np.array([int(file_id(p), 16) for p in d["path"]], np.float64)  # 40 bits: exact in a double
+    if bouts:
+        return np.column_stack([ids, d["onset"].to_numpy(np.float64), d["offset"].to_numpy(np.float64)])
+    return ids
+
+
+def _ms(ts: pd.Series) -> np.ndarray:
+    """Wall-clock times as plotly date numbers (ms), binary in the page instead of text."""
+    return ((pd.to_datetime(ts) - pd.Timestamp(0)) / pd.Timedelta(milliseconds=1)).to_numpy(np.float64)
+
+
+MAX_FILE_DOTS = 15000
+
+
+def _score_plot(df: pd.DataFrame, b: pd.DataFrame, days: list, thr: float) -> str:
+    """Song score against date and time: one dot per bout, or per analysed file (song and not)."""
+    files = df[df["song_score_max"].notna() & df["rec_time"].notna()]
+    song, other = files[files["status"] == "song"], files[files["status"] != "song"]
+    cut = len(other) > MAX_FILE_DOTS
+    if cut:
+        other = other.nlargest(MAX_FILE_DOTS, "song_score_max")
+    x0, x1 = _day_range(days)
+    fig = go.Figure()
+    fig.add_scattergl(x=_ms(b["time"]), y=b["score"].to_numpy(np.float32), mode="markers", name="song bouts",
+                      customdata=_ids(b, True),
+                      text=[f"{du:.1f} s bout" for du in b["dur"]],
+                      marker=dict(size=5, opacity=0.5, color=SONG_C, line=dict(width=0)),
+                      hovertemplate="%{x|%Y-%m-%d %H:%M:%S} · score %{y:.2f} · %{text}<extra></extra>")
+    for name, d, c, vis in (("not song", other, "#9aa0a6", False), ("song files", song, "#8c2f3c", False)):
+        fig.add_scattergl(x=_ms(d["rec_time"]), y=d["song_score_max"].to_numpy(np.float32), mode="markers",
+                          name=name, visible=vis,
+                          customdata=_ids(d, False),
+                          marker=dict(size=4 if name == "not song" else 5, opacity=0.45, color=c, line=dict(width=0)),
+                          hovertemplate="%{x|%Y-%m-%d %H:%M:%S} · best window %{y:.2f} · " + name + "<extra></extra>")
+    lo = min(0.0, float(np.nanmin(files["song_score_max"])) if len(files) else 0.0)
+    hi = max(1.0, float(np.nanmax(files["song_score_max"])) if len(files) else 1.0)
+    menus = [dict(type="buttons", direction="right", x=0, y=1.02, xanchor="left", yanchor="bottom",
+                  showactive=True, active=0, pad=dict(r=2, t=2), font=dict(size=11),
+                  buttons=[dict(label="one dot per bout", method="update", args=[{"visible": [True, False, False]}]),
+                           dict(label="one dot per file", method="update",
+                                args=[{"visible": [False, True, True]}])])]
+    note = f"<br><sup>per file: only the {MAX_FILE_DOTS:,} best-scoring non-song files</sup>" if cut else ""
+    fig.update_layout(title=dict(text=f"Song score over time (dashed line: threshold {thr:g}){note}", y=0.985),
+                      height=420, updatemenus=menus, showlegend=False,
+                      xaxis=_day_axis(x0, x1, len(days)), meta=dict(dayaxes=["xaxis"]),
+                      yaxis=dict(range=[lo - 0.02, hi + 0.02], title="song score"),
+                      shapes=[dict(type="line", xref="paper", x0=0, x1=1, y0=thr, y1=thr,
+                                   line=dict(color=SONG_C, width=1, dash="dash"))])
+    return _fig_html(fig, top=95)
+
+
+SPEC_BAR = ('<div class="refbar" id="cwspec"><label><input type="checkbox"> Show spectrograms: pointer on a dot '
+            "of the raster or score plot shows its sound; click the dot to open it and play it</label>"
+            '<span class="note msg"></span></div>')
 
 
 def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, reports_dir: Path,
@@ -615,7 +826,9 @@ def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, r
         d = df[df["source"].astype(str) == src]
         bs = bouts[bouts["source"].astype(str) == src]
         parts.append(_heatmap(d, bs, days, shift, f"{src}: activity by day and time of day"))
+    parts.append(SPEC_BAR)
     parts.append(_raster(song, bouts, days, shift))
+    parts.append(_score_plot(df, bouts, days, _threshold(cfg, df)))
 
     ex = best_per_day(bouts, 60)
     if len(ex):
@@ -627,7 +840,7 @@ def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, r
 
     parts.append("<h2>Days</h2>" + _summary_table(df, link_days=True))
     parts.append(BOUT_NOTE.format(gap=cfg["song"]["bout_gap_seconds"]))
-    return _page("ChirpWatcher overview", "".join(parts), ref=ref)
+    return _page("ChirpWatcher overview", "".join(parts), ref=ref, bird=cfg.bird)
 
 
 # ------------------------------------------------------------------ write --

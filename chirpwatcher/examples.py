@@ -12,6 +12,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from chirpwatcher.viewer import file_id
+
 MAX_SECONDS = 60.0   # whole file when it is at most this long, else this much around the bout
 PX_PER_S = 90
 HEIGHT = 140
@@ -57,19 +59,21 @@ def _window(duration: float, onset: float, offset: float) -> tuple[float, float]
     return a, min(duration, a + MAX_SECONDS)
 
 
-def render(path: str, a: float, b: float, out_png: Path):
-    """Write a greyscale spectrogram PNG of [a, b] seconds of the file (PX_PER_S wide per second)."""
+def spectrogram_image(path: str, a: float, b: float, pps: int = PX_PER_S, height: int = HEIGHT):
+    """Greyscale spectrogram (PIL image, 0-FMAX Hz) of [a, b] seconds of the file, `pps` pixels per second."""
     import soundfile as sf
     from PIL import Image
     from scipy.signal import spectrogram
 
-    if out_png.exists():
-        return
-    sr = sf.info(path).samplerate
-    x, _ = sf.read(path, start=int(a * sr), stop=int(b * sr), always_2d=True, dtype="float32")
+    info = sf.info(path)
+    sr = info.samplerate
+    a, b = max(0.0, a), min(float(info.duration), b)
+    x, _ = sf.read(path, start=int(a * sr), stop=max(int(a * sr) + 1, int(b * sr)), always_2d=True, dtype="float32")
     x = x.mean(axis=1)
-    hop = max(32, int(sr / PX_PER_S / 2))  # two frames per pixel, resized below
+    hop = max(32, int(sr / pps / 2))  # two frames per pixel, resized below
     nper = 512 if sr <= 50000 else 1024
+    if len(x) < nper:
+        x = np.pad(x, (0, nper - len(x)))
     f, t, S = spectrogram(x, fs=sr, nperseg=nper, noverlap=max(0, nper - hop), mode="magnitude")
     S = 20 * np.log10(S[f <= min(FMAX, sr / 2)] + 1e-10)
     # Black = loudest, white = the recording's own noise floor (so faint noise stays white).
@@ -77,10 +81,17 @@ def render(path: str, a: float, b: float, out_png: Path):
     lo = min(np.percentile(S, 65) + 3, hi - 20)
     img = np.clip((S - lo) / (hi - lo), 0, 1) ** 0.8
     grey = (255 * (1 - img[::-1])).astype(np.uint8)  # low frequencies at the bottom
-    w = max(40, int(round((b - a) * PX_PER_S)))
+    w = max(40, int(round((b - a) * pps)))
+    return Image.fromarray(grey, "L").resize((w, height), Image.BILINEAR)
+
+
+def render(path: str, a: float, b: float, out_png: Path):
+    """Write a greyscale spectrogram PNG of [a, b] seconds of the file (PX_PER_S wide per second)."""
+    if out_png.exists():
+        return
     out_png.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_png.with_suffix(".tmp.png")
-    Image.fromarray(grey, "L").resize((w, HEIGHT), Image.BILINEAR).save(tmp, optimize=True)
+    spectrogram_image(path, a, b).save(tmp, optimize=True)
     tmp.replace(out_png)
 
 
@@ -134,7 +145,8 @@ def gallery(bouts: pd.DataFrame, reports_dir: Path, caption=None, all_bouts: pd.
             if off > a and on < b and abs(on - float(r.onset)) > 1e-6)
         which = f"bout {k} of {len(fb)}" if len(fb) > 1 else "the only bout"
         rows.append(
-            f'<div class="ex" data-a="{a:.3f}" data-on="{float(r.onset):.3f}" data-pps="{PX_PER_S}">'
+            f'<div class="ex" data-a="{a:.3f}" data-on="{float(r.onset):.3f}" data-pps="{PX_PER_S}" '
+            f'data-fid="{file_id(r.path)}">'
             f'<div class="exh">{head} &middot; {which} in the file ({r.dur:.1f} s at {float(r.onset):.1f} s) &middot; '
             f'score {r.score:.2f} &middot; <a href="{href}">{html.escape(name)}</a> ({dur:.0f} s)</div>'
             f'<div class="exs"><div class="exw" style="width:{w}px">'
@@ -171,45 +183,43 @@ GALLERY_CSS = """
 # Playhead: a line that follows the audio; click the spectrogram to play from that point.
 # The first play starts just before the bout. One example plays at a time.
 GALLERY_JS = r"""
-(function () {
-  const exs = Array.from(document.querySelectorAll('.ex[data-a]'));
-  exs.forEach(ex => {
-    const au = ex.querySelector('audio'), sc = ex.querySelector('.exs'), wr = ex.querySelector('.exw'),
-          ph = ex.querySelector('.exp'), a = +ex.dataset.a, on = +ex.dataset.on, pps = +ex.dataset.pps;
-    let started = false, raf = 0;
-    sc.scrollLeft = Math.max(0, (on - a) * pps - 60);
-    // A seek before the audio has loaded (preload="none"), or past what a server without range
-    // requests has sent, is dropped: keep the target and re-apply it as data arrives (for 6 s).
-    let target = null, tt = 0;
-    const retry = () => {
-      if (target !== null && Math.abs(au.currentTime - target) > 0.3 && au.readyState >= 1) au.currentTime = target;
-    };
-    const seek = t => {
-      target = t; clearTimeout(tt); tt = setTimeout(() => { target = null; }, 6000);
-      retry(); draw();
-    };
-    ['loadedmetadata', 'progress', 'canplay'].forEach(n => au.addEventListener(n, retry));
-    const draw = () => {
-      const x = (au.currentTime - a) * pps;
-      ph.style.left = x + 'px';
-      if (x < sc.scrollLeft + 20 || x > sc.scrollLeft + sc.clientWidth - 40) sc.scrollLeft = Math.max(0, x - 60);
-      if (!au.paused) raf = requestAnimationFrame(draw);
-    };
-    au.addEventListener('play', () => {
-      if (!started) { started = true; seek(Math.max(a, on - 0.3)); }
-      exs.forEach(o => { if (o !== ex) o.querySelector('audio').pause(); });
-      ex.classList.add('on'); cancelAnimationFrame(raf); raf = requestAnimationFrame(draw);
-    });
-    au.addEventListener('seeked', () => {
-      if (target !== null && Math.abs(au.currentTime - target) <= 0.3) target = null;
-      draw();
-    });
-    au.addEventListener('pause', () => cancelAnimationFrame(raf));
-    wr.addEventListener('click', e => {
-      const r = wr.getBoundingClientRect();
-      started = true; ex.classList.add('on');
-      au.play(); seek(a + (e.clientX - r.left) / pps);  // after play(): play() on an ended clip rewinds
-    });
+window.cwInitEx = function (ex) {
+  const au = ex.querySelector('audio'), sc = ex.querySelector('.exs'), wr = ex.querySelector('.exw'),
+        ph = ex.querySelector('.exp'), a = +ex.dataset.a, on = +ex.dataset.on, pps = +ex.dataset.pps;
+  let started = false, raf = 0;
+  sc.scrollLeft = Math.max(0, (on - a) * pps - 60);
+  // A seek before the audio has loaded (preload="none"), or past what a server without range
+  // requests has sent, is dropped: keep the target and re-apply it as data arrives (for 6 s).
+  let target = null, tt = 0;
+  const retry = () => {
+    if (target !== null && Math.abs(au.currentTime - target) > 0.3 && au.readyState >= 1) au.currentTime = target;
+  };
+  const seek = t => {
+    target = t; clearTimeout(tt); tt = setTimeout(() => { target = null; }, 6000);
+    retry(); draw();
+  };
+  ['loadedmetadata', 'progress', 'canplay'].forEach(n => au.addEventListener(n, retry));
+  const draw = () => {
+    const x = (au.currentTime - a) * pps;
+    ph.style.left = x + 'px';
+    if (x < sc.scrollLeft + 20 || x > sc.scrollLeft + sc.clientWidth - 40) sc.scrollLeft = Math.max(0, x - 60);
+    if (!au.paused) raf = requestAnimationFrame(draw);
+  };
+  au.addEventListener('play', () => {
+    if (!started) { started = true; seek(Math.max(a, on - 0.3)); }
+    document.querySelectorAll('.ex audio').forEach(o => { if (o !== au) o.pause(); });
+    ex.classList.add('on'); cancelAnimationFrame(raf); raf = requestAnimationFrame(draw);
   });
-})();
+  au.addEventListener('seeked', () => {
+    if (target !== null && Math.abs(au.currentTime - target) <= 0.3) target = null;
+    draw();
+  });
+  au.addEventListener('pause', () => cancelAnimationFrame(raf));
+  wr.addEventListener('click', e => {
+    const r = wr.getBoundingClientRect();
+    started = true; ex.classList.add('on');
+    au.play(); seek(a + (e.clientX - r.left) / pps);  // after play(): play() on an ended clip rewinds
+  });
+};
+document.querySelectorAll('.gallery .ex[data-a]').forEach(window.cwInitEx);
 """

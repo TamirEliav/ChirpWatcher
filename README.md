@@ -72,6 +72,7 @@ chirpwatcher birds                       # list birds with today's status
 chirpwatcher watch                       # keep watching every enabled bird
 chirpwatcher scan --bird ZF_26251        # process everything once + write reports (default: all birds)
 chirpwatcher report                      # rewrite reports from the databases
+chirpwatcher view                        # open the reports, with spectrograms and sound of any dot
 chirpwatcher rescore --bird ZF_26251     # re-score song from stored embeddings after changing references
 chirpwatcher bouts --bird ZF_26251       # re-cut song bouts (after changing song.bout_* settings)
 chirpwatcher starter-reference --bird NG_152   # clips to review for a bird without reference songs
@@ -260,8 +261,10 @@ the same by hand).
   song files); a day x time-of-day **heatmap** (buttons switch between song time, bouts,
   song files, files and recorded time, and the bin size between 5 and 60 minutes); a
   **raster** with one dot per bout (size = bout length) or per song file, time of day going
-  up and dots spread sideways by density so busy hours are readable; and one spectrogram
-  example per day (the best-scored bout), each with a player.
+  up and dots spread sideways by density so busy hours are readable; a **song score** plot
+  (score against date and time, one dot per bout or per file, song and not song, with the
+  threshold line: shows near misses and how the detector behaves over the days); and one
+  spectrogram example per day (the best-scored bout), each with a player.
 * **Per day** (`reports/YYYY-MM-DD.html`): song time, bouts and files through the day
   (bin size buttons), max song score per file, eight spectrogram examples spread over the
   day, and the files with the most song.
@@ -286,6 +289,27 @@ Play starts at the bout and a line follows the sound; click the spectrogram to p
 that point. Images are cached in `reports/examples/`. The players link to the original WAV
 files (by a path relative to the reports folder), so they play only on a PC that has the
 recordings.
+
+**Spectrogram of any dot (report viewer).** Open the reports through the viewer and tick
+"Show spectrograms" (above the raster; off by default): with the pointer on a dot of the
+raster or the song score plot, a pop-up shows that bout's (or file's) spectrogram; click
+the dot to open the whole file with a player, the bouts shaded and a line following the
+sound (click the spectrogram to play from there; Esc closes).
+
+```powershell
+chirpwatcher view                  # station page; --bird NG_152 for one bird's overview
+```
+
+The GUI's "Open ... report" and "Open station dashboard" buttons use the viewer by
+themselves. It is a small web server for this computer only (127.0.0.1): it draws each
+spectrogram when asked, keeps it in memory only, and streams the sound from the recording
+itself, so nothing is added to the output folder. Opened as a plain file the reports still
+work, only without this.
+
+Recordings that moved are found again: first under the bird's current recordings folder
+(after moving the data, point the bird at the new place), then next to the ChirpWatcher
+output (when the data folder and the output were moved together, e.g. to another drive);
+for anything else give `chirpwatcher view --remap D:/old/place=E:/new/place`.
 
 ## Filenames
 

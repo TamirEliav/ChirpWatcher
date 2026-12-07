@@ -56,6 +56,29 @@ def open_path(p: Path):
         subprocess.Popen(["xdg-open" if sys.platform.startswith("linux") else "open", str(p)])
 
 
+_VIEWER = {}  # station path -> (base URL, Viewer or None when another process serves it)
+
+
+def open_report(station, page: Path):
+    """Open a report page through the local viewer (spectrograms and sound of the plotted dots),
+    started in this process on first use. Falls back to opening the file itself."""
+    if station is None or station.path is None or not page.exists():
+        return open_path(page)
+    try:
+        import webbrowser
+        from chirpwatcher.viewer import page_url, running_viewer, start_background
+        key = str(station.path)
+        base, viewer = _VIEWER.get(key, (None, None))
+        if viewer is not None:
+            viewer.load(station)  # pick up changed recordings folders
+        elif base is None or not running_viewer(station.path, int(base.rsplit(":", 1)[1])):
+            base, viewer = start_background(station)
+            _VIEWER[key] = (base, viewer)
+        webbrowser.open(page_url(base, station, page))
+    except Exception:
+        open_path(page)
+
+
 def _fmt_age(seconds: float) -> str:
     if seconds < 90:
         return f"{seconds:.0f} s"
@@ -380,7 +403,7 @@ class StationPage(QWidget):
         QVBoxLayout(tb).addWidget(self.table)
 
         rb = QHBoxLayout()
-        for text, fn in (("Open station dashboard", lambda: open_path(self.win.station.index_path)),
+        for text, fn in (("Open station dashboard", lambda: open_report(self.win.station, self.win.station.index_path)),
                          ("Rewrite all reports", lambda: self.win.commands.run(["report"])),
                          ("Measure Perch speed", lambda: self.win.commands.run(["benchmark"])),
                          ("Open output folder", lambda: open_path(self.win.station.root_dir)),
@@ -677,7 +700,8 @@ class BirdPage(QWidget):
         self.err_lbl.hide()
         rb = QHBoxLayout()
         for text, fn in (("Open today's report", self.open_today),
-                         ("Open overview report", lambda: open_path(self.cfg().output_dir / "reports" / "index.html")),
+                         ("Open overview report",
+                          lambda: open_report(self.win.station, self.cfg().output_dir / "reports" / "index.html")),
                          ("Open output folder", lambda: open_path(self.cfg().output_dir)),
                          ("Open recordings folder", lambda: open_path(Path(self.cfg()["watch"]["roots"][0])))):
             b = QPushButton(text)
@@ -951,7 +975,7 @@ class BirdPage(QWidget):
         cfg = self.cfg()
         day = (dt.datetime.now() - dt.timedelta(hours=int(cfg["report"]["day_start_hour"]))).date()
         p = cfg.output_dir / "reports" / f"{day}.html"
-        open_path(p if p.exists() else cfg.output_dir / "reports" / "index.html")
+        open_report(self.win.station, p if p.exists() else cfg.output_dir / "reports" / "index.html")
 
     def rescore(self):
         if confirm(self, "Re-score?", f"Re-score every file of {self.name} with the current reference? "
@@ -1154,7 +1178,8 @@ class MainWindow(QMainWindow):
         self.btn_start.clicked.connect(self.start)
         self.btn_stop.clicked.connect(self.stop)
         b_dash = QPushButton("Open station dashboard")
-        b_dash.clicked.connect(lambda: open_path(self.station.index_path))
+        b_dash.clicked.connect(lambda: open_report(self.station, self.station.index_path) if self.station
+                               else None)
         self.banner = QLabel()
         self.banner.setWordWrap(True)
         self.banner.setStyleSheet(f"color:{WARN_C}; font-weight:bold")
