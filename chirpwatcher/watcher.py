@@ -1,0 +1,318 @@
+"""The watcher: one process for all birds of a station, one Perch model.
+
+Every poll it looks for new files in every enabled bird's folder, then works
+through the backlog in small batches, round-robin across birds and newest
+files first, so this morning's recordings of every bird are analysed before
+anyone's old backlog. Edits to the station file (a bird added, disabled, a
+threshold changed) are picked up at the next poll without a restart; only the
+station-wide settings (resources, Perch model, poll interval) need one.
+
+A tool working on one bird (rescore, train, ...) holds that bird's busy.lock;
+the watcher skips that bird meanwhile and rebuilds its scorer afterwards.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import time
+import traceback
+from pathlib import Path
+
+from chirpwatcher import runtime
+from chirpwatcher.station import Station, load_station
+
+CHUNK = 100  # files per batch: new files never wait long behind a backlog
+
+
+def _db_now(store) -> str:
+    return store.con.execute("SELECT datetime('now','localtime')").fetchone()[0]
+
+
+def days_updated_since(store, since: str, shift_hours: int) -> set:
+    rows = store.con.execute(
+        "SELECT DISTINCT date(rec_time, ?) FROM files WHERE updated_at >= ? AND rec_time IS NOT NULL",
+        (f"-{shift_hours} hours", since)).fetchall()
+    return {dt.date.fromisoformat(r[0]) for r in rows if r[0]}
+
+
+def _print_stats(s: dict, who: str = ""):
+    rate = s["files"] / s["seconds"] if s["seconds"] else 0
+    print(f"[process] {who}{s['files']} files in {s['seconds']:.0f}s ({rate:.1f}/s): tier1={s['t1']} "
+          f"perch={s['t2']} ({s['windows']} windows) gated={s['skipped']} errors={s['errors']}", flush=True)
+
+
+def config_key(cfg) -> str:
+    return json.dumps(dict(cfg), sort_keys=True, default=str)
+
+
+class BirdRun:
+    """One bird inside the watcher: its config, database, parser and processor."""
+
+    def __init__(self, station: Station, bird: dict):
+        from chirpwatcher.db import Store
+        from chirpwatcher.filenames import FilenameParser
+        from chirpwatcher.pipeline import Processor
+        self.name = bird["name"]
+        self.cfg = station.config_for(bird)
+        self.key = config_key(self.cfg)
+        self.dir = self.cfg.output_dir
+        self.store = Store(self.cfg.db_path)
+        self.parser = FilenameParser(self.cfg["filenames"], self.cfg["watch"]["roots"])
+        self.proc = Processor(self.cfg, self.store)
+        self.pending = 0
+        self.paused_for: str | None = None   # a tool holds this bird
+        self.error: str | None = None
+        self.since = _db_now(self.store)
+        self.last_day = self.last_overview = time.time()
+        self.info: dict = {"state": "starting"}
+        self.totals = {"files": 0, "errors": 0, "windows": 0, "busy_seconds": 0.0}
+
+    def close(self):
+        try:
+            self.proc._write_embeddings()
+            self.store.commit()
+            self.store.close()
+        except Exception:
+            pass
+
+    def rebuild_scorer(self):
+        """After a tool changed the reference/head: score new files with the new one."""
+        self.proc.model = self.proc.scorer = None
+
+
+class Watcher:
+    def __init__(self, station_path: str | Path):
+        self.path = Path(station_path).resolve()
+        self.station = load_station(self.path)
+        self.base = self.station.base_config()
+        self.out = self.station.root_dir
+        self.runs: dict[str, BirdRun] = {}
+        self.mtime = 0.0
+        self.status = runtime.Status(self.out)
+        self.poll = float(self.base["watch"]["poll_seconds"])
+        self.last_index = 0.0
+
+    # ------------------------------------------------------------ config --
+    def sync(self, first: bool = False):
+        """(Re)load the station file; start, stop or rebuild birds that changed."""
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            return
+        if not first and mtime == self.mtime:
+            return
+        self.mtime = mtime
+        if not first:
+            try:
+                self.station = load_station(self.path)
+            except Exception as err:
+                print(f"[watch] station file not reloaded ({type(err).__name__}: {err}); keeping the old one")
+                return
+            print("[watch] station file changed: reloading birds")
+        wanted = {b["name"]: b for b in self.station.birds if b.get("enabled", True)}
+        for name in list(self.runs):
+            r = self.runs[name]
+            new = wanted.get(name)
+            if new is None or r.error or r.key != config_key(self.station.config_for(new)):
+                r.close()
+                del self.runs[name]
+                if new is None:
+                    print(f"[watch] {name}: removed or disabled")
+        for name, b in wanted.items():
+            if name not in self.runs:
+                try:
+                    self.runs[name] = BirdRun(self.station, b)
+                    roots = ", ".join(self.runs[name].cfg["watch"]["roots"])
+                    print(f"[watch] {name}: watching {roots} -> {self.runs[name].dir}")
+                except Exception as err:
+                    print(f"[watch] {name}: cannot start ({type(err).__name__}: {err})")
+
+    # ------------------------------------------------------------- birds --
+    def _hold(self, r: BirdRun) -> bool:
+        if runtime.try_hold_bird(r.dir, "watcher"):
+            if r.paused_for:
+                print(f"[watch] {r.name}: {r.paused_for} finished; resuming")
+                r.paused_for = None
+                r.info["state"] = "idle"
+                r.rebuild_scorer()
+            return True
+        h = runtime.bird_holder(r.dir)
+        what = h[1] if h else "another process"
+        if r.paused_for != what:
+            print(f"[watch] {r.name}: paused while {what} works on it")
+        r.paused_for = what
+        r.info["state"] = f"paused ({what})"
+        return False
+
+    def discover(self, r: BirdRun):
+        from chirpwatcher.pipeline import discover
+        if not self._hold(r):
+            return
+        try:
+            n = discover(r.cfg, r.store, r.parser)
+            r.pending = len(r.store.pending(r.proc.perch_enabled))
+            r.info.update(last_scan=runtime._now(), new_files_last_scan=n, pending=r.pending)
+            if n:
+                print(f"[watch] {dt.datetime.now():%H:%M:%S} {r.name}: {n} new files")
+        except Exception as err:
+            self._fail(r, err)
+        finally:
+            runtime.release_bird(r.dir)
+
+    def process(self, r: BirdRun) -> int:
+        if r.error or not r.pending or not self._hold(r):
+            return 0
+        stop = lambda: runtime.stop_requested(self.out)  # noqa: E731
+
+        def on_file(i, n, path):
+            self.status.update(state="loading model" if i < 0 else "processing", bird=r.name,
+                               current=f"{r.name}: {Path(path).name}" if i >= 0 else path,
+                               chunk_progress=f"{max(i, 0)}/{n}")
+        try:
+            r.info["state"] = "processing"
+            self.publish()
+            s = r.proc.run(limit=CHUNK, progress=False, should_stop=stop, on_file=on_file)
+            r.pending = len(r.store.pending(r.proc.perch_enabled))
+            if s["files"]:
+                _print_stats(s, f"{r.name}: ")
+                for k in ("files", "errors", "windows"):
+                    r.totals[k] += s[k]
+                r.totals["busy_seconds"] += s["seconds"]
+                r.info.update(last_processed=runtime._now(), totals=r.totals,
+                              model=getattr(r.proc.scorer, "tag", None))
+                self.status.update(force=True, model=getattr(r.proc.model, "name", None),
+                                   device=getattr(r.proc.model, "device", None))
+            r.info.update(pending=r.pending, state="idle" if not r.pending else "waiting")
+            self.reports(r)
+            return s["files"]
+        except BaseException as err:  # SystemExit from a bad reference folder must not kill the watcher
+            if isinstance(err, KeyboardInterrupt):
+                raise
+            self._fail(r, err)
+            return 0
+        finally:
+            runtime.release_bird(r.dir)
+
+    def _fail(self, r: BirdRun, err: BaseException):
+        r.error = f"{type(err).__name__}: {err}"
+        r.info["state"] = "error"
+        r.info["error"] = r.error
+        print(f"[watch] {r.name}: ERROR {r.error} -- fix the settings and save the station file to retry")
+        if not isinstance(err, SystemExit):
+            traceback.print_exc()
+
+    def reports(self, r: BirdRun, force: bool = False):
+        from chirpwatcher.report import write_reports
+        now = time.time()
+        w = r.cfg["watch"]
+        if not force and now - r.last_day < float(w["today_report_minutes"]) * 60:
+            return
+        days = days_updated_since(r.store, r.since, int(r.cfg["report"]["day_start_hour"]))
+        r.last_day = now
+        if not days and not force:
+            return
+        self.status.update(force=True, state="writing reports", bird=r.name, current=None)
+        r.since = _db_now(r.store)
+        overview = force or now - r.last_overview >= float(w["overview_report_minutes"]) * 60
+        try:
+            write_reports(r.cfg, r.store, only_days=None if force else days, overview=overview)
+        except Exception as err:
+            print(f"[watch] {r.name}: report failed: {type(err).__name__}: {err}")
+            return
+        if days:
+            print(f"[watch] {dt.datetime.now():%H:%M:%S} {r.name}: reports updated: "
+                  f"{', '.join(str(d) for d in sorted(days))}{' + overview' if overview else ''}")
+        r.last_overview = now if overview else r.last_overview
+        r.info["last_report"] = runtime._now()
+        self.station_index(force=True)
+
+    def station_index(self, force: bool = False):
+        if not force and time.time() - self.last_index < 300:
+            return
+        from chirpwatcher.station_report import write_station_index
+        try:
+            write_station_index(self.station)
+        except Exception as err:
+            print(f"[watch] station page failed: {type(err).__name__}: {err}")
+        self.last_index = time.time()
+
+    def publish(self, **fields):
+        birds = {}
+        for b in self.station.birds:
+            name = b["name"]
+            if name in self.runs:
+                birds[name] = dict(self.runs[name].info, output=str(self.runs[name].dir))
+            elif not b.get("enabled", True):
+                birds[name] = {"state": "disabled"}
+            else:
+                birds[name] = {"state": "error", "error": "could not start (see log)"}
+        total = {k: sum(r.totals[k] for r in self.runs.values()) for k in ("files", "errors", "windows",
+                                                                           "busy_seconds")}
+        self.status.update(force=True, birds=birds, totals=total,
+                           pending=sum(r.pending for r in self.runs.values()), **fields)
+
+    # -------------------------------------------------------------- loop --
+    def run(self):
+        runtime.acquire_lock(self.out)
+        stop = lambda: runtime.stop_requested(self.out)  # noqa: E731
+        self.sync(first=True)
+        print(f"[watch] station {self.path.name}: {len(self.runs)} birds, checking every {self.poll:.0f}s; "
+              f"Ctrl+C or the GUI to stop")
+        self.status.update(force=True, state="starting", config=str(self.path), poll_seconds=self.poll,
+                           threads=self.base["resources"]["max_threads"], station=True)
+        for r in self.runs.values():
+            self.reports(r, force=True)
+        self.station_index(force=True)
+        try:
+            while not stop():
+                self.sync()
+                self.publish(state="scanning folders", current=None, bird=None)
+                for r in list(self.runs.values()):
+                    if stop():
+                        break
+                    if not r.error:
+                        self.discover(r)
+                self.publish(last_scan=runtime._now())
+                while not stop():
+                    done = 0
+                    for r in list(self.runs.values()):  # round-robin: one batch per bird per pass
+                        if stop():
+                            break
+                        done += self.process(r)
+                        self.publish()
+                    if not done:
+                        break
+                    for r in list(self.runs.values()):  # files that arrived during the backlog
+                        if not r.error and not stop():
+                            self.discover(r)
+                for r in self.runs.values():
+                    self.reports(r)
+                self.station_index()
+                self.publish(state="idle", current=None, bird=None, chunk_progress=None)
+                t_wake = time.time() + self.poll
+                while time.time() < t_wake and not stop():
+                    time.sleep(0.5)
+            print("[watch] stop requested")
+        except KeyboardInterrupt:
+            print("\n[watch] interrupted")
+        finally:
+            self.status.update(force=True, state="stopping: writing reports", current=None)
+            for r in self.runs.values():
+                if runtime.try_hold_bird(r.dir, "watcher"):  # a tool holding it writes its own reports
+                    try:
+                        self.reports(r, force=True)
+                    except Exception as err:
+                        print(f"[watch] {r.name}: {type(err).__name__}: {err}")
+                    r.close()
+                    runtime.release_bird(r.dir)
+                else:
+                    r.close()
+            self.publish(state="stopped", stopped=runtime._now())
+            runtime.clear_stop(self.out)
+            runtime.release_lock(self.out)
+            self.station_index(force=True)  # after the lock: the page shows "not running"
+            print("[watch] stopped")
+
+
+def watch(station_path):
+    Watcher(station_path).run()

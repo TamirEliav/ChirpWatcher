@@ -1,9 +1,15 @@
-"""Files the watcher shares with the GUI (or anything else) in <output_dir>:
+"""Files the watcher shares with the GUI (or anything else).
 
+In the station folder (output_root; for a single config, its output_dir):
 status.json      what the watcher is doing right now (rewritten every few seconds)
-watcher.lock     PID of the running watcher; one watcher per output folder
+watcher.lock     PID of the running watcher; one watcher per station
 watch.stop       created by the GUI to ask the watcher to stop gracefully
 chirpwatcher.log everything the CLI prints, with timestamps
+
+In each bird's output folder:
+busy.lock        PID + command of whoever is working on this bird's database right
+                 now (the watcher for one batch, or a tool such as rescore). The
+                 watcher skips a bird a tool holds; a tool waits for the watcher's batch.
 """
 from __future__ import annotations
 
@@ -21,6 +27,7 @@ def _paths(output_dir: Path) -> dict[str, Path]:
         "lock": output_dir / "watcher.lock",
         "stop": output_dir / "watch.stop",
         "log": output_dir / "chirpwatcher.log",
+        "busy": output_dir / "busy.lock",
     }
 
 
@@ -95,6 +102,77 @@ def release_lock(output_dir: Path):
             lock.unlink()
     except OSError:
         pass
+
+
+# ---------------------------------------------------------- per-bird lock --
+def bird_holder(bird_dir: Path) -> tuple[int, str] | None:
+    """(pid, what) of a live process holding this bird, if any."""
+    try:
+        pid_s, _, what = _paths(bird_dir)["busy"].read_text().partition(" ")
+        pid = int(pid_s)
+    except (OSError, ValueError):
+        return None
+    return (pid, what.strip()) if pid_alive(pid) else None
+
+
+def try_hold_bird(bird_dir: Path, what: str) -> bool:
+    """Take the bird's busy lock without waiting. Re-entrant for the same process."""
+    p = _paths(bird_dir)["busy"]
+    p.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            h = bird_holder(bird_dir)
+            if h is None:  # stale: its process is gone
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+                continue
+            return h[0] == os.getpid()
+        with os.fdopen(fd, "w") as f:
+            f.write(f"{os.getpid()} {what}")
+        return True
+    return False
+
+
+def release_bird(bird_dir: Path):
+    p = _paths(bird_dir)["busy"]
+    try:
+        if p.read_text().split(" ")[0] == str(os.getpid()):
+            p.unlink()
+    except OSError:
+        pass
+
+
+class hold_bird:
+    """``with hold_bird(dir, "rescore"):`` waits (printing why) until the bird is free."""
+
+    def __init__(self, bird_dir: Path, what: str, poll: float = 2.0):
+        self.dir, self.what, self.poll = bird_dir, what, poll
+        self.mine = False
+
+    def __enter__(self):
+        said = False
+        while True:
+            h = bird_holder(self.dir)
+            if h and h[0] == os.getpid():
+                return self  # already ours (nested)
+            if try_hold_bird(self.dir, self.what):
+                self.mine = True
+                return self
+            h = bird_holder(self.dir)
+            if h and not said:
+                print(f"[lock] {self.dir.name} is busy ({h[1]}, PID {h[0]}); waiting for it to finish "
+                      f"(the watcher pauses this bird once its current batch is done)...", flush=True)
+                said = True
+            time.sleep(self.poll)
+
+    def __exit__(self, *exc):
+        if self.mine:
+            release_bird(self.dir)
+        return False
 
 
 # -------------------------------------------------------------------- stop --

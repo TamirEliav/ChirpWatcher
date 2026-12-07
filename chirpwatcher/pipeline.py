@@ -100,13 +100,17 @@ class Processor:
 
     def _ensure_model(self):
         if self.model is None:
-            from chirpwatcher.perch import PerchModel
+            from chirpwatcher.perch import _SHARED, shared_model
             from chirpwatcher.song import SongScorer
             t0 = time.time()
-            self.model = PerchModel(self.cfg["perch"]["model"], self.cfg["resources"]["device"])
+            fresh = (self.cfg["perch"]["model"], self.cfg["resources"]["device"]) not in _SHARED
+            self.model = shared_model(self.cfg["perch"]["model"], self.cfg["resources"]["device"])
+            if fresh:
+                print(f"[perch] loaded {self.model.name} on {self.model.device} "
+                      f"({len(self.model.labels)} labels) in {time.time() - t0:.1f}s")
             self.scorer = SongScorer(self.cfg, self.model)
-            print(f"[perch] loaded {self.model.name} on {self.model.device} "
-                  f"({len(self.model.labels)} labels, scoring={self.scorer.method}) in {time.time() - t0:.1f}s")
+            who = f"{self.cfg.bird}: " if self.cfg.bird else ""
+            print(f"[perch] {who}scoring={self.scorer.method} threshold={self.scorer.threshold}")
 
     def run(self, limit: int | None = None, progress: bool = True,
             should_stop=None, on_file=None) -> dict:

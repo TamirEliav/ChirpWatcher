@@ -143,6 +143,24 @@ def _summary_table(df: pd.DataFrame, link_days: bool = False) -> str:
 
 
 # ------------------------------------------------------------------ daily --
+def _station_link(cfg) -> str:
+    """'All birds' link back to the station page, when this bird belongs to one."""
+    idx = getattr(cfg, "station_index", None)
+    if not idx:
+        return ""
+    import os
+    reports = cfg.output_dir / "reports"
+    try:
+        href = Path(os.path.relpath(idx, reports)).as_posix()
+    except ValueError:
+        href = Path(idx).resolve().as_uri()
+    return f'<a href="{html.escape(href)}">All birds</a>'
+
+
+def _title_name(cfg) -> str:
+    return html.escape(cfg.bird) + " &middot; " if getattr(cfg, "bird", None) else ""
+
+
 def _zero_shot_note(model_tags: str) -> str:
     if "+zs" not in model_tags:
         return ""
@@ -159,8 +177,8 @@ def daily_page(df_day: pd.DataFrame, day: dt.date, days: list, cfg, model_tags: 
     i = days.index(day)
     prev_l = f'<a href="{days[i - 1]}.html">&larr; {days[i - 1]}</a>' if i > 0 else ""
     next_l = f'<a href="{days[i + 1]}.html">{days[i + 1]} &rarr;</a>' if i + 1 < len(days) else ""
-    parts = [f'<nav><a href="index.html">Overview</a>{prev_l}{next_l}</nav>',
-             f"<h1>{day} &middot; {html.escape(', '.join(sources))}</h1>",
+    parts = [f'<nav>{_station_link(cfg)}<a href="index.html">Overview</a>{prev_l}{next_l}</nav>',
+             f"<h1>{_title_name(cfg)}{day} &middot; {html.escape(', '.join(sources))}</h1>",
              f'<div class="sub">Generated {dt.datetime.now():%Y-%m-%d %H:%M} &middot; model: {html.escape(model_tags)}</div>',
              _zero_shot_note(model_tags)]
 
@@ -246,7 +264,8 @@ def overview_page(df: pd.DataFrame, cfg, model_tags: str) -> str:
     sources = sorted(df["source"].astype(str).unique())
     song = df[df["status"] == "song"]
     days = sorted(df["day"].unique())
-    parts = [f"<h1>ChirpWatcher overview</h1>",
+    nav = _station_link(cfg)
+    parts = [f"<nav>{nav}</nav>" if nav else "", f"<h1>{_title_name(cfg)}ChirpWatcher overview</h1>",
              f'<div class="sub">{days[0]} &ndash; {days[-1]} &middot; {len(days)} days &middot; '
              f"{html.escape(', '.join(sources))} &middot; generated {dt.datetime.now():%Y-%m-%d %H:%M} "
              f"&middot; model: {html.escape(model_tags)}</div>", _zero_shot_note(model_tags)]

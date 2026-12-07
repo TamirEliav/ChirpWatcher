@@ -26,10 +26,10 @@ def load_embeddings(output_dir: Path) -> dict[str, tuple[np.ndarray, np.ndarray]
 
 
 def rescore(cfg, store) -> dict:
-    from chirpwatcher.perch import PerchModel
+    from chirpwatcher.perch import shared_model
     from chirpwatcher.song import SongScorer
 
-    model = PerchModel(cfg["perch"]["model"], cfg["resources"]["device"])
+    model = shared_model(cfg["perch"]["model"], cfg["resources"]["device"])
     scorer = SongScorer(cfg, model)
     if scorer.method == "zero_shot":
         raise SystemExit("zero_shot scores come from Perch logits, which are not stored; "

@@ -21,12 +21,13 @@ DEFAULTS: dict[str, Any] = {
         "invalid_grace_seconds": 600,  # unreadable files younger than this are retried, not flagged
         "today_report_minutes": 5,   # watcher: refresh today's page at most this often
         "overview_report_minutes": 30,  # watcher: refresh the overview this often
+        "stale_minutes": 60,         # health warning when a bird has no new file for this long
     },
     "filenames": {
         "format": "auto",            # auto | chirp | sap | regex
         "regex": None,               # used when format == regex (named groups)
         "datetime_format": None,     # strptime format for a (?P<datetime>...) group
-        "source": "auto",            # auto | prefix | suffix | folder | regex
+        "source": "auto",            # auto | prefix | suffix | folder | root | regex
         "fallback_to_mtime": True,   # unparseable names: use file mtime
     },
     "output_dir": "output",
@@ -88,6 +89,8 @@ class Config(dict):
     """Nested dict with attribute access for the top level and a few helpers."""
 
     path: Path | None = None
+    bird: str | None = None            # set for a bird of a station
+    station_index: Path | None = None  # the station's all-birds page, linked from reports
 
     @property
     def output_dir(self) -> Path:

@@ -38,12 +38,16 @@ File names start with that similarity (higher = more typical).
 1. Listen to the clips (or look at their spectrograms).
 2. Delete every clip that is not this bird's song (calls, noise, other birds).
    Keep at least ~10 good ones.
-3. In the config set:
+3. {step3}
+4. Run "Re-score song from stored embeddings" (chirpwatcher rescore{bird_arg}).
+"""
+STEP3_CONFIG = """In the config set:
      song:
        reference:
          by_source:
-           "{source}": ["{folder}"]
-4. Run "Re-score song from stored embeddings" (chirpwatcher rescore).
+           "{source}": ["{folder}"]"""
+STEP3_STATION = """GUI: bird {bird} > Song reference > "Use starter clips as reference" and Save.
+   Command line: chirpwatcher edit-bird {bird} --reference "{folder}"
 """
 
 
@@ -83,9 +87,9 @@ def starter_reference(cfg, store, source: str | None = None, n_clips: int = 40, 
 
     like_centroid = None
     if like:
-        from chirpwatcher.perch import PerchModel
+        from chirpwatcher.perch import shared_model
         from chirpwatcher.song import reference_centroid
-        model = PerchModel(cfg["perch"]["model"], cfg["resources"]["device"])
+        model = shared_model(cfg["perch"]["model"], cfg["resources"]["device"])
         like_centroid, n = reference_centroid(cfg, model, like)
         if n == 0:
             raise SystemExit(f"No audio files found in {like}")
@@ -131,8 +135,10 @@ def starter_reference(cfg, store, source: str | None = None, n_clips: int = 40, 
             a = int(round(r.start * info.samplerate))
             x, sr = sf.read(r.path, start=a, stop=a + int(win_s * info.samplerate), always_2d=True)
             sf.write(folder / f"{r.sim:.3f}__{Path(r.path).stem}__{r.start:.0f}s.wav", x, sr)
+        bird = getattr(cfg, "bird", None)
+        step3 = (STEP3_STATION if bird else STEP3_CONFIG).format(source=src, folder=folder.as_posix(), bird=bird)
         (folder / "README.txt").write_text(README.format(
-            source=src, folder=folder.as_posix(),
+            source=src, step3=step3, bird_arg=f" --bird {bird}" if bird else "",
             like=f" and to your examples ({', '.join(like)})" if like else ""), encoding="utf-8")
         results.append({"source": src, "folder": folder, "clips": len(picks), "windows": len(g),
                         "sim_range": (float(picks["sim"].min()), float(picks["sim"].max()))})

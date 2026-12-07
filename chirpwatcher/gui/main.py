@@ -1,9 +1,10 @@
-"""ChirpWatcher control panel.
+"""ChirpWatcher control panel for a station of birds.
 
-The GUI never analyses audio itself. It edits the config, starts/stops the
-watcher as a separate background process (which keeps running if the GUI is
-closed), runs one-off commands, and shows whether everything is healthy.
-Analysis results live in the HTML reports, opened in the browser.
+The GUI never analyses audio itself. It edits the station file (shared
+defaults + one entry per bird), starts/stops the one watcher process that
+serves every bird (it keeps running if the GUI is closed), runs one-off
+commands for a bird, and shows whether each bird is healthy. Analysis results
+live in the HTML reports, opened in the browser.
 """
 from __future__ import annotations
 
@@ -11,26 +12,31 @@ import copy
 import datetime as dt
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 
-from PyQt5.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer
+from PyQt5.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QTextCursor
-from PyQt5.QtWidgets import (QAction, QApplication, QCheckBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-                             QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
-                             QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QTableWidget,
+from PyQt5.QtWidgets import (QAction, QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
+                             QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+                             QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
+                             QPushButton, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTableWidget,
                              QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from chirpwatcher import runtime
-from chirpwatcher.config import DEFAULTS, Config, load_config, save_config
+from chirpwatcher.config import DEFAULTS, _merge
 from chirpwatcher.gui.fields import SECTIONS, get_key, make_field, set_key
+from chirpwatcher.station import (BIRD_FIELDS, NAME_RE, SPECIES, STATION_FILE_DEFAULTS, STATION_ONLY, Station,
+                                  _diff, _has_key, _pop_key, _prune, bird_from_config, is_station_file,
+                                  load_station)
 
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 DETACHED = (0x00000008 | 0x00000200) if sys.platform == "win32" else 0  # DETACHED_PROCESS | NEW_PROCESS_GROUP
 
 OK_C, WARN_C, BAD_C, MUTED_C = "#2e8b57", "#d08a00", "#c0392b", "#777777"
+SPARK = "▁▂▃▄▅▆▇█"
 
 
 def python_exe() -> str:
@@ -60,57 +66,155 @@ def _fmt_age(seconds: float) -> str:
     return f"{seconds / 86400:.1f} days"
 
 
+def _ago(ts) -> str:
+    if not ts:
+        return "-"
+    try:
+        age = (dt.datetime.now() - dt.datetime.fromisoformat(ts)).total_seconds()
+    except ValueError:
+        return str(ts)
+    return f"{ts[11:19]}  ({_fmt_age(age)} ago)"
+
+
 def _gb(n) -> str:
     return f"{n / 1e9:.0f} GB"
 
 
-# =============================================================== settings ==
-class SettingsTab(QWidget):
-    def __init__(self, on_change):
+def _spark(values: list[float]) -> str:
+    peak = max(values, default=0) or 1
+    return "".join(SPARK[min(7, int(v / peak * 7.999))] if v > 0 else "·" for v in values)
+
+
+def _health(cfg, summary: dict, enabled: bool, error: str | None) -> tuple[str, str]:
+    """(colour, short text) for a bird's dot."""
+    if not enabled:
+        return MUTED_C, "disabled"
+    if error:
+        return BAD_C, "error"
+    if not summary.get("newest_mtime"):
+        return MUTED_C, "no files yet"
+    age = dt.datetime.now().timestamp() - float(summary["newest_mtime"])
+    stale = float(cfg["watch"].get("stale_minutes", 60)) * 60
+    return (OK_C if age < stale else WARN_C if age < 3 * stale else BAD_C), f"newest file {_fmt_age(age)} ago"
+
+
+def _table(headers: list[str]) -> QTableWidget:
+    t = QTableWidget(0, len(headers))
+    t.setHorizontalHeaderLabels(headers)
+    t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+    t.horizontalHeader().setStretchLastSection(True)
+    t.verticalHeader().setVisible(False)
+    t.setEditTriggers(QTableWidget.NoEditTriggers)
+    t.setSelectionBehavior(QTableWidget.SelectRows)
+    return t
+
+
+def _muted(text: str) -> QLabel:
+    lab = QLabel(text)
+    lab.setStyleSheet(f"color:{MUTED_C}")
+    lab.setWordWrap(True)
+    return lab
+
+
+# ============================================================ settings form ==
+class SettingsForm(QWidget):
+    """Fields from SECTIONS. In override mode each row has a checkbox: unchecked
+    rows show (greyed) the value inherited from the station defaults."""
+
+    changed = pyqtSignal()
+
+    def __init__(self, keep, override: bool = False, mark_station_only: bool = False):
         super().__init__()
+        self.override = override
         self.fields: dict[str, object] = {}
+        self.checks: dict[str, QCheckBox] = {}
+        self.inherited: dict = {}
         self.advanced_boxes: list[QGroupBox] = []
+        self._loading = False
         inner = QWidget()
         col = QVBoxLayout(inner)
+        self.extra = QVBoxLayout()
+        col.addLayout(self.extra)
         for title, advanced, items in SECTIONS:
+            items = [it for it in items if keep(it[0])]
+            if not items:
+                continue
             box = QGroupBox(title)
             form = QFormLayout(box)
             form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
             for key, label, kind, opts, help_ in items:
                 w = make_field(kind, opts)
-                w.changed.connect(on_change)
-                lab = QLabel(label)
+                w.changed.connect(self._changed)
+                if mark_station_only and any(key == s or key.startswith(s + ".") for s in STATION_ONLY):
+                    label += " (all birds)"
+                    help_ = (help_ + "\n" if help_ else "") + ("Shared by all birds (one watcher, one model). "
+                                                               "Takes effect when the watcher restarts.")
+                lab = QLabel(label + (" ⓘ" if help_ else ""))
                 if help_:
                     w.setToolTip(help_)
                     lab.setToolTip(help_)
-                    lab.setText(label + " ⓘ")
-                form.addRow(lab, w)
+                if override:
+                    cb = QCheckBox()
+                    cb.setToolTip("Tick to give this bird its own value instead of the station default")
+                    cb.toggled.connect(partial(self._toggle, key))
+                    holder = QWidget()
+                    row = QHBoxLayout(holder)
+                    row.setContentsMargins(0, 0, 0, 0)
+                    row.addWidget(cb)
+                    row.addWidget(w, 1)
+                    form.addRow(lab, holder)
+                    self.checks[key] = cb
+                else:
+                    form.addRow(lab, w)
                 self.fields[key] = w
             col.addWidget(box)
             if advanced:
                 self.advanced_boxes.append(box)
         col.addStretch()
-        scroll = QScrollArea(); scroll.setWidget(inner); scroll.setWidgetResizable(True)
-
+        scroll = QScrollArea()
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
         self.show_adv = QCheckBox("Show advanced settings")
         self.show_adv.stateChanged.connect(self._toggle_adv)
-        note = QLabel("Hover a label marked ⓘ for help. A running watcher picks up changes after a restart.")
-        note.setStyleSheet(f"color:{MUTED_C}")
-        top = QHBoxLayout(); top.addWidget(self.show_adv); top.addStretch(); top.addWidget(note)
-        lay = QVBoxLayout(self); lay.addLayout(top); lay.addWidget(scroll)
+        top = QHBoxLayout()
+        top.addWidget(self.show_adv)
+        top.addStretch()
+        top.addWidget(_muted("Tick a box to override the station default for this bird. Hover ⓘ for help."
+                             if override else "Hover a label marked ⓘ for help."))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addLayout(top)
+        lay.addWidget(scroll)
         self._toggle_adv()
 
     def _toggle_adv(self):
         for b in self.advanced_boxes:
             b.setVisible(self.show_adv.isChecked())
 
-    def load(self, data: dict):
-        for key, w in self.fields.items():
-            w.blockSignals(True)
-            try:
-                w.set(get_key(data, key))
-            finally:
-                w.blockSignals(False)
+    def _changed(self):
+        if not self._loading:
+            self.changed.emit()
+
+    def _toggle(self, key, on):
+        self.fields[key].setEnabled(on)
+        if not on and _has_key(self.inherited, key):
+            was, self._loading = self._loading, True
+            self.fields[key].set(get_key(self.inherited, key))
+            self._loading = was
+        self._changed()
+
+    def load(self, values: dict, overrides: dict | None = None):
+        self._loading = True
+        self.inherited = values
+        try:
+            for key, w in self.fields.items():
+                own = self.override and _has_key(overrides or {}, key)
+                w.set(get_key(overrides, key) if own else get_key(values, key))
+                if self.override:
+                    self.checks[key].setChecked(own)
+                    w.setEnabled(own)
+        finally:
+            self._loading = False
 
     def collect(self, base: dict) -> dict:
         data = copy.deepcopy(base)
@@ -118,193 +222,189 @@ class SettingsTab(QWidget):
             set_key(data, key, w.get())
         return data
 
+    def collect_overrides(self, original: dict | None) -> dict:
+        out = copy.deepcopy(original or {})
+        for key in self.fields:
+            _pop_key(out, key)
+        for key, w in self.fields.items():
+            if self.checks[key].isChecked():
+                set_key(out, key, w.get())
+        return _prune(out)
 
-# ================================================================= run ====
-class RunTab(QWidget):
+
+# =========================================================== command panel ==
+class CommandPanel(QGroupBox):
+    """Runs one `chirpwatcher ...` command at a time and shows its output."""
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__("Command output")
+        self.win = win
+        self.proc: QProcess | None = None
+        self.out = QPlainTextEdit()
+        self.out.setReadOnly(True)
+        self.out.setFont(QFont("Consolas", 9))
+        self.btn_kill = QPushButton("Stop this command")
+        self.btn_kill.clicked.connect(self.kill)
+        self.btn_kill.setEnabled(False)
+        self.label = QLabel("")
+        r = QHBoxLayout()
+        r.addWidget(self.label)
+        r.addStretch()
+        r.addWidget(self.btn_kill)
+        lay = QVBoxLayout(self)
+        lay.addLayout(r)
+        lay.addWidget(self.out)
+
+    def run(self, args: list[str], bird: str | None = None):
+        if self.proc is not None:
+            QMessageBox.information(self, "Busy", "Another command is still running.")
+            return
+        path = self.win.ensure_saved("run this command")
+        if not path:
+            return
+        full = args[:1] + ["-c", str(path)] + (["--bird", bird] if bird else []) + args[1:]
+        self.out.clear()
+        self.out.appendPlainText(f"$ chirpwatcher {' '.join(full)}\n")
+        p = QProcess(self)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUNBUFFERED", "1")
+        p.setProcessEnvironment(env)
+        p.setProcessChannelMode(QProcess.MergedChannels)
+        p.setWorkingDirectory(str(Path(path).parent))
+        p.readyReadStandardOutput.connect(lambda: self._append(bytes(p.readAllStandardOutput())))
+        p.finished.connect(lambda code, _s: self._done(code))
+        self.proc = p
+        self.label.setText(f"Running: {args[0]}{' for ' + bird if bird else ''} ...")
+        self.btn_kill.setEnabled(True)
+        p.start(python_exe(), ["-m", "chirpwatcher"] + full)
+
+    def _append(self, data: bytes):
+        text = data.decode("utf-8", errors="replace")
+        keep = [ln for ln in text.splitlines(keepends=True)
+                if not any(s in ln for s in ("I0000 ", "oneDNN", "rebuild TensorFlow", "absl::InitializeLog"))]
+        self.out.moveCursor(QTextCursor.End)
+        self.out.insertPlainText("".join(keep))
+        self.out.ensureCursorVisible()
+
+    def _done(self, code):
+        self.out.appendPlainText(f"\n[finished with exit code {code}]")
+        self.label.setText("")
+        self.proc = None
+        self.btn_kill.setEnabled(False)
+        self.win.refresh_slow()
+
+    def kill(self):
+        if self.proc:
+            self.proc.kill()
+
+
+# ============================================================== log viewer ==
+class LogView(QPlainTextEdit):
+    def __init__(self):
+        super().__init__()
+        self.setReadOnly(True)
+        self.setMaximumBlockCount(2000)
+        self.setFont(QFont("Consolas", 9))
+        self._file, self._pos = None, 0
+
+    def tail(self, p: Path):
+        if not p.exists():
+            return
+        try:
+            size = p.stat().st_size
+            if self._file != p or size < self._pos:
+                self._file, self._pos = p, max(0, size - 64_000)
+                self.clear()
+            if size == self._pos:
+                return
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                f.seek(self._pos)
+                text = f.read()
+                self._pos = f.tell()
+        except OSError:
+            return
+        bar = self.verticalScrollBar()
+        at_end = bar.value() >= bar.maximum() - 4
+        self.moveCursor(QTextCursor.End)
+        self.insertPlainText(text)
+        if at_end:
+            bar.setValue(bar.maximum())
+
+
+# ========================================================= station overview ==
+class StationPage(QWidget):
+    """Watcher details, one row per bird, the watcher log."""
+
     def __init__(self, win: "MainWindow"):
         super().__init__()
         self.win = win
-        self.stop_sent_at: dt.datetime | None = None
-        self.prefs = QSettings("ChirpWatcher", "gui")
-
-        # --- watcher control
-        self.state = QLabel("-"); self.state.setFont(QFont("", 12, QFont.Bold))
-        self.btn_start, self.btn_stop = QPushButton("Start watching"), QPushButton("Stop")
-        self.btn_start.clicked.connect(self.start); self.btn_stop.clicked.connect(self.stop)
-        self.banner = QLabel(); self.banner.setWordWrap(True)
-        self.banner.setStyleSheet(f"color:{WARN_C}; font-weight:bold"); self.banner.hide()
-
         g = QGridLayout()
         self.info = {}
-        names = [("activity", "Activity"), ("current", "Current file"), ("pending", "Backlog (files waiting)"),
-                 ("last_scan", "Last folder check"), ("last_processed", "Last file analysed"),
-                 ("last_report", "Reports last updated"), ("totals", "Since start"),
+        names = [("activity", "Activity"), ("current", "Current file"), ("pending", "Backlog (all birds)"),
+                 ("last_scan", "Last folder check"), ("totals", "Since start"),
                  ("model", "Model / device"), ("cpu", "Watcher CPU / memory"), ("disk", "Free disk")]
         for i, (k, label) in enumerate(names):
-            lab = QLabel(label + ":"); lab.setStyleSheet(f"color:{MUTED_C}")
-            val = QLabel("-"); val.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            g.addWidget(lab, i % 5, (i // 5) * 2); g.addWidget(val, i % 5, (i // 5) * 2 + 1)
+            lab = QLabel(label + ":")
+            lab.setStyleSheet(f"color:{MUTED_C}")
+            val = QLabel("-")
+            val.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            g.addWidget(lab, i % 4, (i // 4) * 2)
+            g.addWidget(val, i % 4, (i // 4) * 2 + 1)
             self.info[k] = val
-        g.setColumnStretch(1, 1); g.setColumnStretch(3, 1)
+        g.setColumnStretch(1, 1)
+        g.setColumnStretch(3, 1)
+        wb = QGroupBox("Watcher (one process for all birds)")
+        wb.setLayout(g)
 
-        ctl = QGroupBox("Watcher")
-        cl = QVBoxLayout(ctl)
-        row = QHBoxLayout(); row.addWidget(self.state); row.addStretch()
-        row.addWidget(self.btn_start); row.addWidget(self.btn_stop)
-        cl.addLayout(row); cl.addWidget(self.banner); cl.addLayout(g)
+        self.table = _table(["Bird", "Watcher", "Song today", "First song", "Last song", "Files today",
+                             "Newest file", "Waiting", "Errors today", "Song, 7 days", "Folder"])
+        self.table.cellDoubleClicked.connect(
+            lambda r, _c: self.win.select_bird(self.table.item(r, 0).data(Qt.UserRole)))
+        tb = QGroupBox("Birds  (double-click to open)")
+        QVBoxLayout(tb).addWidget(self.table)
 
-        # --- per-bird health
-        self.stale_min = QSpinBox(); self.stale_min.setRange(1, 10000); self.stale_min.setSuffix(" min")
-        self.stale_min.setValue(int(self.prefs.value("stale_minutes", 60)))
-        self.stale_min.valueChanged.connect(lambda v: self.prefs.setValue("stale_minutes", v))
-        self.table = QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels(["Bird / box", "Newest file arrived", "Files today", "Recorded today",
-                                              "Waiting", "Errors today", "Song files today", "Last song",
-                                              "Newest recording"])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
-        hb = QGroupBox("Recording health per bird")
-        hl = QVBoxLayout(hb)
-        r2 = QHBoxLayout(); r2.addWidget(QLabel("Warn when no new file for")); r2.addWidget(self.stale_min)
-        r2.addStretch(); hl.addLayout(r2); hl.addWidget(self.table)
+        rb = QHBoxLayout()
+        for text, fn in (("Open station dashboard", lambda: open_path(self.win.station.index_path)),
+                         ("Rewrite all reports", lambda: self.win.commands.run(["report"])),
+                         ("Measure Perch speed", lambda: self.win.commands.run(["benchmark"])),
+                         ("Open output folder", lambda: open_path(self.win.station.root_dir)),
+                         ("Open watcher log", lambda: open_path(runtime.log_path(self.win.station.root_dir)))):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            rb.addWidget(b)
+        rb.addStretch()
 
-        # --- reports
-        rb = QGroupBox("Results")
-        rl = QHBoxLayout(rb)
-        for text, fn in (("Open today's report", self.open_today), ("Open overview", self.open_overview),
-                         ("Open output folder", lambda: open_path(self.win.cfg().output_dir)),
-                         ("Open log file", lambda: open_path(runtime.log_path(self.win.cfg().output_dir)))):
-            b = QPushButton(text); b.clicked.connect(fn); rl.addWidget(b)
-        rl.addStretch()
-
-        # --- log
-        self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumBlockCount(2000)
-        self.log.setFont(QFont("Consolas", 9))
-        lb = QGroupBox("Log (output/chirpwatcher.log)")
+        self.log = LogView()
+        lb = QGroupBox("Watcher log")
         QVBoxLayout(lb).addWidget(self.log)
-
         lay = QVBoxLayout(self)
-        lay.addWidget(ctl); lay.addWidget(hb, 2); lay.addWidget(rb); lay.addWidget(lb, 3)
+        lay.addWidget(wb)
+        lay.addWidget(tb, 3)
+        lay.addLayout(rb)
+        lay.addWidget(lb, 2)
+        self._proc_cache: dict = {}
 
-        self._log_pos = 0
-        self._log_file = None
-        self.timer = QTimer(self); self.timer.timeout.connect(self.refresh); self.timer.start(2000)
-        self.slow = QTimer(self); self.slow.timeout.connect(self.refresh_table); self.slow.start(15000)
-
-    # ---------------------------------------------------------------- actions
-    def start(self):
-        path = self.win.ensure_saved("start the watcher")
-        if not path:
-            return
-        cfg = self.win.cfg()
-        if not cfg["watch"]["roots"]:
-            QMessageBox.warning(self, "No folders", "Add at least one folder to watch on the Settings tab.")
-            return
-        cfg.output_dir.mkdir(parents=True, exist_ok=True)
-        runtime.clear_stop(cfg.output_dir)
-        subprocess.Popen([python_exe(), "-m", "chirpwatcher", "watch", "-c", str(path)],
-                         cwd=str(Path(path).parent), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, creationflags=DETACHED | NO_WINDOW, close_fds=True)
-        self.stop_sent_at = None
-        self.state.setText("Starting...")
-        QTimer.singleShot(1500, self.refresh)
-
-    def stop(self):
-        out = self.win.cfg().output_dir
-        pid = runtime.running_watcher(out)
-        if not pid:
-            return
-        if self.stop_sent_at and (dt.datetime.now() - self.stop_sent_at).total_seconds() > 60:
-            if QMessageBox.question(self, "Force stop?",
-                                    "The watcher has not stopped after a minute (it finishes the current "
-                                    "file and writes reports first). Kill it now?") == QMessageBox.Yes:
-                import psutil
-                psutil.Process(pid).kill()
-                runtime.release_lock(out)
-            return
-        runtime.request_stop(out)
-        self.stop_sent_at = dt.datetime.now()
-        self.refresh()
-
-    def open_today(self):
-        cfg = self.win.cfg()
-        day = (dt.datetime.now() - dt.timedelta(hours=int(cfg["report"]["day_start_hour"]))).date()
-        p = cfg.output_dir / "reports" / f"{day}.html"
-        open_path(p if p.exists() else cfg.output_dir / "reports" / "index.html")
-
-    def open_overview(self):
-        open_path(self.win.cfg().output_dir / "reports" / "index.html")
-
-    # ---------------------------------------------------------------- refresh
-    def refresh(self):
-        cfg = self.win.cfg()
-        out = cfg.output_dir
-        pid = runtime.running_watcher(out)
-        st = runtime.read_status(out) if out.exists() else {}
+    def refresh(self, st: dict, pid: int | None):
         running = pid is not None
-        self.btn_start.setEnabled(not running)
-        self.btn_stop.setEnabled(running)
-        self.win.tools.set_watcher_running(running)
-
-        if running:
-            stopping = self.stop_sent_at is not None
-            self.state.setText(f"● {'Stopping' if stopping else 'Running'}  (PID {pid})")
-            self.state.setStyleSheet(f"color:{WARN_C if stopping else OK_C}")
-            self.btn_stop.setText("Force stop..." if stopping and
-                                  (dt.datetime.now() - self.stop_sent_at).total_seconds() > 60 else "Stop")
-        else:
-            self.stop_sent_at = None
-            self.btn_stop.setText("Stop")
-            self.state.setText("○ Not running")
-            self.state.setStyleSheet(f"color:{MUTED_C}")
-
-        # Config edited after the watcher started?
-        warn = ""
-        if running and st.get("config"):
-            same = self.win.cfg_path and Path(st["config"]) == Path(self.win.cfg_path)
-            try:
-                newer = Path(st["config"]).stat().st_mtime > dt.datetime.fromisoformat(st["started"]).timestamp()
-            except (OSError, ValueError, KeyError):
-                newer = False
-            if not same:
-                warn = f"The running watcher uses a different config: {st['config']}"
-            elif newer or self.win.dirty:
-                warn = "Settings changed since the watcher started. Save, then Stop and Start to apply them."
-        self.banner.setText(warn); self.banner.setVisible(bool(warn))
-
         i = self.info
-        i["activity"].setText(st.get("state", "-") if running else (st.get("state", "-") + " (not running)"))
+        i["activity"].setText(st.get("state", "-") if running else "not running")
         cur = st.get("current") or "-"
         if st.get("chunk_progress") and running:
             cur += f"   [{st['chunk_progress']} in this batch]"
         i["current"].setText(cur if running else "-")
-        i["pending"].setText(str(st.get("pending", "-")))
-        for k in ("last_scan", "last_processed", "last_report"):
-            i[k].setText(self._ago(st.get(k)))
+        i["pending"].setText(str(st.get("pending", "-")) if running else "-")
+        i["last_scan"].setText(_ago(st.get("last_scan")) if running else "-")
         t = st.get("totals") or {}
-        if t.get("files"):
+        if running and t.get("files"):
             rate = t["files"] / max(t.get("busy_seconds", 0), 1e-9)
             i["totals"].setText(f"{t['files']:,} files, {t.get('errors', 0)} errors, {rate:.1f} files/s while busy")
         else:
             i["totals"].setText("-")
         dev = (st.get("device") or "-").strip("/").split(":")[0]
-        i["model"].setText(f"{st.get('model') or '-'} on {dev}")
+        i["model"].setText(f"{st.get('model') or '-'} on {dev}" if running else "-")
         i["cpu"].setText(self._proc_usage(pid) if running else "-")
-        i["disk"].setText(self._disk(cfg))
-        self._tail_log(out)
-
-    def _ago(self, ts):
-        if not ts:
-            return "-"
-        try:
-            age = (dt.datetime.now() - dt.datetime.fromisoformat(ts)).total_seconds()
-        except ValueError:
-            return ts
-        return f"{ts[11:19]}  ({_fmt_age(age)} ago)"
-
-    _proc_cache: dict = {}
+        i["disk"].setText(self._disk())
+        self.log.tail(runtime.log_path(self.win.station.root_dir))
 
     def _proc_usage(self, pid) -> str:
         try:
@@ -315,112 +415,118 @@ class RunTab(QWidget):
         except Exception:
             return "-"
 
-    def _disk(self, cfg) -> str:
+    def _disk(self) -> str:
+        st = self.win.station
         parts, seen = [], set()
-        for label, p in [("output", cfg.output_dir)] + [("data", Path(r)) for r in cfg["watch"]["roots"]]:
+        paths = [("output", st.root_dir)] + [("data", Path(r)) for b in st.birds
+                                             for r in st.config_for(b)["watch"]["roots"]]
+        for label, p in paths:
             try:
                 anchor = Path(p).resolve().anchor
                 if anchor in seen:
                     continue
                 seen.add(anchor)
                 u = shutil.disk_usage(anchor)
-                parts.append(f"{anchor} {_gb(u.free)} of {_gb(u.total)} ({label})")
+                parts.append(f"{anchor} {_gb(u.free)} free of {_gb(u.total)} ({label})")
             except OSError:
                 continue
         return ";  ".join(parts) or "-"
 
-    def _tail_log(self, out: Path):
-        p = runtime.log_path(out)
-        if not p.exists():
-            return
-        try:
-            size = p.stat().st_size
-            if self._log_file != p or size < self._log_pos:
-                self._log_file, self._log_pos = p, max(0, size - 64_000)
-                self.log.clear()
-            if size == self._log_pos:
-                return
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                f.seek(self._log_pos)
-                text = f.read()
-                self._log_pos = f.tell()
-        except OSError:
-            return
-        at_end = self.log.verticalScrollBar().value() >= self.log.verticalScrollBar().maximum() - 4
-        self.log.moveCursor(QTextCursor.End)
-        self.log.insertPlainText(text)
-        if at_end:
-            self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
-
-    def refresh_table(self):
-        cfg = self.win.cfg()
-        db = cfg.db_path
-        if not db.exists():
-            self.table.setRowCount(0)
-            return
-        shift = int(cfg["report"]["day_start_hour"])
-        start = (dt.datetime.now() - dt.timedelta(hours=shift)).replace(hour=0, minute=0, second=0, microsecond=0)
-        start += dt.timedelta(hours=shift)
-        try:
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
-            latest = {r[0]: r[1:] for r in con.execute(
-                "SELECT source, MAX(mtime), MAX(rec_time) FROM files GROUP BY source")}
-            today = {r[0]: r[1:] for r in con.execute(
-                """SELECT source, COUNT(*), SUM(duration),
-                          SUM(CASE WHEN error IS NULL AND (t1_done=0 OR t2_done=0) THEN 1 ELSE 0 END),
-                          SUM(error IS NOT NULL), SUM(is_song=1),
-                          MAX(CASE WHEN is_song=1 THEN rec_time END)
-                   FROM files WHERE rec_time >= ? GROUP BY source""", (start.isoformat(sep=" "),))}
-            con.close()
-        except sqlite3.Error:
-            return
-        now = dt.datetime.now().timestamp()
-        stale = self.stale_min.value() * 60
+    def refresh_table(self, rows: list[dict]):
         self.table.setRowCount(0)
-        for src in sorted(latest, key=str):
-            mtime, newest_rec = latest[src]
-            n, dur, waiting, errs, song, last_song = today.get(src, (0, 0, 0, 0, 0, None))
-            age = now - (mtime or 0)
-            vals = [str(src), f"{_fmt_age(age)} ago", f"{n:,}", f"{(dur or 0) / 3600:.1f} h", str(waiting or 0),
-                    str(errs or 0), f"{song or 0:,}", (last_song or "-")[11:16] or "-",
-                    (newest_rec or "-")[:16]]
-            r = self.table.rowCount(); self.table.insertRow(r)
+        for r in rows:
+            s = r["summary"]
+            vals = [r["name"], r["state"], f"{s['song_sec_today'] / 60:.1f} min",
+                    (s["first_song"] or "-")[11:16] or "-", (s["last_song"] or "-")[11:16] or "-",
+                    f"{s['files_today']:,}", r["health"][1].replace("newest file ", ""), f"{s['pending']:,}",
+                    str(s["errors_today"]), _spark([v for _, v in s["days"]]), r["folder"]]
+            k = self.table.rowCount()
+            self.table.insertRow(k)
             for c, v in enumerate(vals):
                 it = QTableWidgetItem(v)
-                if c > 0:
+                if 2 <= c <= 8:
                     it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                if c == 1:
-                    it.setForeground(QColor(BAD_C if age > 3 * stale else WARN_C if age > stale else OK_C))
-                    it.setToolTip("Time since the newest file of this bird appeared on disk. "
-                                  "A long gap during the day usually means the recorder stopped.")
-                if c == 5 and errs:
+                if c == 0:
+                    it.setForeground(QColor(r["health"][0]))
+                    it.setText("● " + v)
+                    it.setData(Qt.UserRole, v)
+                    it.setToolTip(r["health"][1])
+                if c == 6:
+                    it.setForeground(QColor(r["health"][0]))
+                if c == 8 and s["errors_today"]:
                     it.setForeground(QColor(BAD_C))
-                self.table.setItem(r, c, it)
+                if c == 9:
+                    it.setToolTip("Song minutes per day, oldest to newest: "
+                                  + ", ".join(f"{d}: {v / 60:.1f}" for d, v in s["days"]))
+                self.table.setItem(k, c, it)
 
 
-# ============================================================ filenames ===
-class FilenamesTab(QWidget):
+# ========================================================= station defaults ==
+class DefaultsPage(QWidget):
     def __init__(self, win: "MainWindow"):
         super().__init__()
         self.win = win
+        hide = {"watch.roots", "output_dir", "song.reference.by_source"}
+        self.form = SettingsForm(lambda k: k not in hide, mark_station_only=True)
+        self.form.changed.connect(win.changed)
+        self.output_root = make_field("dir", None)
+        self.output_root.changed.connect(win.changed)
+        box = QGroupBox("Station")
+        f = QFormLayout(box)
+        f.addRow(QLabel("Output folder (one subfolder per bird) ⓘ"), self.output_root)
+        self.output_root.setToolTip("Each bird's database, reports and logs go to <this folder>/<bird name>, "
+                                    "unless the bird sets its own output folder. Relative = next to the station file.")
+        self.form.extra.addWidget(box)
+        self.form.extra.addWidget(_muted(
+            "These settings apply to every bird that does not override them on its own Settings tab. "
+            "Saved changes reach a running watcher at its next check; settings marked (all birds) "
+            "need a watcher restart."))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.form)
+
+    def load(self, st: Station):
+        self.form.load(_merge(_merge(DEFAULTS, STATION_FILE_DEFAULTS), st.defaults))
+        self.output_root.blockSignals(True)
+        self.output_root.set(st.output_root)
+        self.output_root.blockSignals(False)
+
+    def commit(self, st: Station):
+        base = _merge(DEFAULTS, STATION_FILE_DEFAULTS)
+        st.defaults = _prune(_diff(self.form.collect(_merge(base, st.defaults)), base))
+        st.output_root = self.output_root.get() or "chirpwatcher_output"
+
+
+# ================================================================ filenames ==
+class FilenamesTab(QWidget):
+    def __init__(self, cfg_fn):
+        super().__init__()
+        self.cfg_fn = cfg_fn
         self.folder = make_field("dir", None)
-        self.n = QSpinBox(); self.n.setRange(10, 5000); self.n.setValue(200)
-        btn = QPushButton("Check names"); btn.clicked.connect(self.check)
-        top = QHBoxLayout(); top.addWidget(QLabel("Folder:")); top.addWidget(self.folder, 1)
-        top.addWidget(QLabel("newest")); top.addWidget(self.n); top.addWidget(QLabel("files")); top.addWidget(btn)
-        self.summary = QLabel("Uses the current (even unsaved) Filenames settings, so you can try a regex here.")
-        self.summary.setWordWrap(True)
-        self.table = QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(["File", "Recording time", "Bird / box", "Parsed as",
-                                              "Duration (s)", "Rate / ch", "Problem"])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.verticalHeader().setVisible(False); self.table.setEditTriggers(QTableWidget.NoEditTriggers)
-        lay = QVBoxLayout(self); lay.addLayout(top); lay.addWidget(self.summary); lay.addWidget(self.table)
+        self.n = QSpinBox()
+        self.n.setRange(10, 5000)
+        self.n.setValue(200)
+        btn = QPushButton("Check names")
+        btn.clicked.connect(self.check)
+        top = QHBoxLayout()
+        for w in (QLabel("Folder:"), self.folder, QLabel("newest"), self.n, QLabel("files"), btn):
+            top.addWidget(w, 1 if w is self.folder else 0)
+        self.summary = _muted("Uses this bird's current (even unsaved) Filenames settings, so you can try a "
+                              "regex here. Change them on the Settings tab.")
+        self.table = _table(["File", "Recording time", "Bird / box", "Parsed as", "Duration (s)", "Rate / ch",
+                             "Problem"])
+        lay = QVBoxLayout(self)
+        lay.addLayout(top)
+        lay.addWidget(self.summary)
+        lay.addWidget(self.table)
+
+    def reset(self):
+        self.folder.set("")
+        self.table.setRowCount(0)
 
     def showEvent(self, e):
         if not self.folder.get():
-            roots = self.win.cfg()["watch"]["roots"]
+            roots = self.cfg_fn()["watch"]["roots"]
             if roots:
                 self.folder.set(roots[0])
         super().showEvent(e)
@@ -428,7 +534,7 @@ class FilenamesTab(QWidget):
     def check(self):
         from chirpwatcher import audio
         from chirpwatcher.filenames import FilenameParser
-        cfg = self.win.cfg()
+        cfg = self.cfg_fn()
         folder = self.folder.get()
         if not folder or not os.path.isdir(folder):
             QMessageBox.warning(self, "Folder", "Choose an existing folder.")
@@ -458,7 +564,8 @@ class FilenamesTab(QWidget):
                         prob, fmt = "unparseable name", "none"
                     else:
                         t, src, fmt = r.time.isoformat(sep=" ", timespec="milliseconds"), r.source, r.fmt
-                        times.append(r.time); sources.add(r.source)
+                        times.append(r.time)
+                        sources.add(r.source)
                         if r.fmt == "mtime":
                             prob = "name not understood: using file time"
                 except Exception as e:
@@ -472,7 +579,8 @@ class FilenamesTab(QWidget):
                     prob = (prob + "; " if prob else "") + f"unreadable: {e}"
                 fmts[fmt] = fmts.get(fmt, 0) + 1
                 problems += bool(prob)
-                row = self.table.rowCount(); self.table.insertRow(row)
+                row = self.table.rowCount()
+                self.table.insertRow(row)
                 for c, v in enumerate([os.path.relpath(p, folder), t, str(src), fmt, dur, rate, prob]):
                     it = QTableWidgetItem(v)
                     if prob:
@@ -483,120 +591,359 @@ class FilenamesTab(QWidget):
         span = f"{min(times):%Y-%m-%d %H:%M} to {max(times):%Y-%m-%d %H:%M}" if times else "-"
         self.summary.setText(
             f"{len(files)} newest files: parsed as {', '.join(f'{k} {v}' for k, v in fmts.items()) or '-'}; "
-            f"birds/boxes: {', '.join(sorted(map(str, sources))) or '-'}; times {span}; "
+            f"bird/box ids: {', '.join(sorted(map(str, sources))) or '-'}; times {span}; "
             f"<b style='color:{BAD_C if problems else OK_C}'>{problems} with problems</b>")
 
 
-# =============================================================== tools ====
-class ToolsTab(QWidget):
+# ===================================================================== bird ==
+class BirdPage(QWidget):
+    """Everything about one bird. One instance, re-loaded for the selected bird."""
+
     def __init__(self, win: "MainWindow"):
         super().__init__()
         self.win = win
-        self.proc: QProcess | None = None
-        self.exclusive: list[QPushButton] = []  # not allowed while the watcher runs
+        self.name: str | None = None
+        self._loading = False
 
-        def button(text, fn, exclusive=False, tip=""):
-            b = QPushButton(text); b.clicked.connect(fn); b.setToolTip(tip)
-            if exclusive:
-                self.exclusive.append(b)
-            return b
+        self.header = QLabel()
+        self.header.setFont(QFont("", 12, QFont.Bold))
+        self.subheader = _muted("")
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._overview_tab(), "Overview")
+        self.tabs.addTab(self._settings_tab(), "Settings")
+        self.names = FilenamesTab(lambda: self.win.bird_cfg(self.name))
+        self.tabs.addTab(self.names, "Filenames")
+        self.tabs.addTab(self._reference_tab(), "Song reference")
+        self.tabs.addTab(self._tools_tab(), "Tools")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.header)
+        lay.addWidget(self.subheader)
+        lay.addWidget(self.tabs)
 
-        a = QGroupBox("Analysis")
+    # ---------------------------------------------------------------- tabs --
+    def _overview_tab(self) -> QWidget:
+        w = QWidget()
+        grid = QGridLayout()
+        self.cards = {}
+        for i, (k, label) in enumerate([("song", "Song today"), ("first", "First song"), ("last", "Last song"),
+                                        ("files", "Files today"), ("newest", "Newest file"),
+                                        ("pending", "Waiting"), ("errors", "Errors today"),
+                                        ("state", "Watcher")]):
+            box = QFrame()
+            box.setFrameShape(QFrame.StyledPanel)
+            v = QVBoxLayout(box)
+            val = QLabel("-")
+            val.setFont(QFont("", 14, QFont.Bold))
+            v.addWidget(val)
+            v.addWidget(_muted(label))
+            grid.addWidget(box, i // 4, i % 4)
+            self.cards[k] = val
+        self.days = _table(["Day", "Files", "Song (min)", "First song", "Last song", "Errors"])
+        self.err_lbl = QLabel()
+        self.err_lbl.setStyleSheet(f"color:{BAD_C}; font-weight:bold")
+        self.err_lbl.setWordWrap(True)
+        self.err_lbl.hide()
+        rb = QHBoxLayout()
+        for text, fn in (("Open today's report", self.open_today),
+                         ("Open overview report", lambda: open_path(self.cfg().output_dir / "reports" / "index.html")),
+                         ("Open output folder", lambda: open_path(self.cfg().output_dir)),
+                         ("Open recordings folder", lambda: open_path(Path(self.cfg()["watch"]["roots"][0])))):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            rb.addWidget(b)
+        rb.addStretch()
+        lay = QVBoxLayout(w)
+        lay.addWidget(self.err_lbl)
+        lay.addLayout(grid)
+        lay.addLayout(rb)
+        lay.addWidget(QLabel("Last 7 days"))
+        lay.addWidget(self.days, 1)
+        return w
+
+    def _settings_tab(self) -> QWidget:
+        w = QWidget()
+        box = QGroupBox("Bird")
+        f = QFormLayout(box)
+        self.f_roots = make_field("dirlist", None)
+        self.f_species = make_field("editchoice", list(SPECIES))
+        self.f_enabled = make_field("bool", None)
+        self.f_output = make_field("dir", None)
+        self.f_species.setToolTip("A species name from the list, or Perch class name(s), comma-separated "
+                                  "(e.g. Serinus canaria). Used for the 'bird sound' score.")
+        self.f_output.setToolTip("Leave empty for <station output folder>/<bird name>.")
+        f.addRow("Recordings folder(s)", self.f_roots)
+        f.addRow("Species ⓘ", self.f_species)
+        f.addRow("Watch this bird", self.f_enabled)
+        f.addRow("Output folder ⓘ", self.f_output)
+        for fld in (self.f_roots, self.f_species, self.f_enabled, self.f_output):
+            fld.changed.connect(self._changed)
+        keep = lambda k: not any(k == s or k.startswith(s + ".") for s in  # noqa: E731
+                                 STATION_ONLY + BIRD_FIELDS + ["song.reference.by_source"])
+        self.form = SettingsForm(keep, override=True)
+        self.form.changed.connect(self._changed)
+        self.form.extra.addWidget(box)
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.form)
+        return w
+
+    def _reference_tab(self) -> QWidget:
+        w = QWidget()
+        intro = _muted(
+            "Song is found by comparing each 5 s window with this bird's own song. "
+            "No songs yet? 1) Make starter clips from its recordings (optionally seeded by a song example "
+            "of the same species), 2) listen and delete the clips that are not song, 3) use them as the "
+            "reference, Save, 4) re-score. Another bird's song of the same species also works, with a lower "
+            "threshold (about 0.4).")
+        rb = QGroupBox("Reference and threshold")
+        f = QFormLayout(rb)
+        self.f_ref = make_field("dirlist", None)
+        self.f_thr = make_field("optfloat", (0.0, 1.0, 0.01, 0.5))
+        self.f_ref.changed.connect(self._changed)
+        self.f_thr.changed.connect(self._changed)
+        f.addRow("Reference song folder(s)", self.f_ref)
+        f.addRow("Song threshold", self.f_thr)
+        r = QHBoxLayout()
+        for text, fn, tip in (
+                ("Re-score from stored embeddings", lambda: self.run(["rescore"]),
+                 "After changing the reference: fast, no Perch run. Saves first."),
+                ("Re-flag at this threshold", self.rethreshold,
+                 "Uses stored scores (fast). Saves the threshold first.")):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(fn)
+            r.addWidget(b)
+        r.addStretch()
+        f.addRow(r)
+
+        sb = QGroupBox("Starter clips (for a bird whose songs you do not have yet)")
+        g = QGridLayout(sb)
+        self.n_clips = QSpinBox()
+        self.n_clips.setRange(5, 500)
+        self.n_clips.setValue(40)
+        self.like = QLineEdit()
+        self.like.setPlaceholderText("optional: a song example file or folder (same species) to seed from")
+        bl = QPushButton("Browse...")
+        bl.clicked.connect(self._browse_like)
+        self.replace = QCheckBox("replace existing clips")
+        g.addWidget(QLabel("Clips:"), 0, 0)
+        g.addWidget(self.n_clips, 0, 1)
+        g.addWidget(self.like, 0, 2)
+        g.addWidget(bl, 0, 3)
+        g.addWidget(self.replace, 0, 4)
+        g.setColumnStretch(2, 1)
+        r2 = QHBoxLayout()
+        for text, fn in (("1. Make starter clips", self.make_starter),
+                         ("2. Open clips folder", lambda: open_path(self.cfg().output_dir / "starter_reference")),
+                         ("3. Use starter clips as reference", self.use_starter)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            r2.addWidget(b)
+        r2.addStretch()
+        g.addLayout(r2, 1, 0, 1, 5)
+        lay = QVBoxLayout(w)
+        lay.addWidget(intro)
+        lay.addWidget(rb)
+        lay.addWidget(sb)
+        lay.addStretch()
+        return w
+
+    def _tools_tab(self) -> QWidget:
+        w = QWidget()
+        a = QGroupBox("Analysis (this bird)")
         al = QGridLayout(a)
-        al.addWidget(button("Analyse everything now", lambda: self.run(["scan"]), True,
-                            "Process all new files once, then write reports (like the watcher, but exits)."), 0, 0)
-        al.addWidget(button("Rewrite reports", lambda: self.run(["report"])), 0, 1)
-        al.addWidget(button("Re-score all files with Perch...", self.redo, True,
-                            "Needed after changing reference songs, method or Perch settings. Slow."), 0, 2)
-        self.thr = QDoubleSpinBox(); self.thr.setRange(-1, 1); self.thr.setSingleStep(0.01); self.thr.setDecimals(3)
-        self.thr.setValue(0.5)
-        al.addWidget(QLabel("Song threshold:"), 1, 0, Qt.AlignRight); al.addWidget(self.thr, 1, 1)
-        al.addWidget(button("Re-flag song files (fast)", lambda: self.run(
-            ["rethreshold", "--threshold", f"{self.thr.value():.3f}"]),
-            tip="Uses stored scores, no Perch run. Also set the threshold in Settings for new files."), 1, 2)
-        al.addWidget(button("Measure Perch speed", lambda: self.run(["benchmark"])), 2, 0)
-        al.addWidget(button("Re-score song from stored embeddings", lambda: self.run(["rescore"]), True,
-                            "After changing reference songs or the song method. Fast: no Perch run."), 2, 1)
-        al.addWidget(button("Make starter reference clips", lambda: self.run(["starter-reference"]),
-                            tip="For birds without reference songs: writes each bird's most song-like 5 s "
-                                "clips to output/starter_reference/<bird>. Review them, delete non-song, "
-                                "then add the folder under Song > reference per bird."), 2, 2)
-
+        for i, (text, fn, tip) in enumerate((
+                ("Analyse everything now", lambda: self.run(["scan"]),
+                 "Process all new files of this bird once, then write its reports."),
+                ("Rewrite reports", lambda: self.run(["report"]), ""),
+                ("Re-run Perch on all files...", self.redo,
+                 "Needed after changing Perch settings (window, model). Slow."))):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(fn)
+            al.addWidget(b, 0, i)
         lab = QGroupBox("Train a song detector from labelled examples (optional)")
         ll = QGridLayout(lab)
-        self.n = QSpinBox(); self.n.setRange(10, 5000); self.n.setValue(150)
+        self.n_label = QSpinBox()
+        self.n_label.setRange(10, 5000)
+        self.n_label.setValue(150)
         self.label_dir = make_field("dir", None)
-        ll.addWidget(QLabel("1. Copy"), 0, 0); ll.addWidget(self.n, 0, 1)
-        ll.addWidget(QLabel("files to label into"), 0, 2); ll.addWidget(self.label_dir, 0, 3)
-        ll.addWidget(button("Copy", self.sample), 0, 4)
+        ll.addWidget(QLabel("1. Copy"), 0, 0)
+        ll.addWidget(self.n_label, 0, 1)
+        ll.addWidget(QLabel("files to label into"), 0, 2)
+        ll.addWidget(self.label_dir, 0, 3)
+        b = QPushButton("Copy")
+        b.clicked.connect(self.sample)
+        ll.addWidget(b, 0, 4)
         ll.addWidget(QLabel("2. Move each file from to_label into song or not_song (delete unclear ones)."),
                      1, 0, 1, 5)
         ll.addWidget(QLabel("3."), 2, 0)
-        ll.addWidget(button("Train from song / not_song", self.train, True), 2, 1, 1, 2)
+        b = QPushButton("Train from song / not_song")
+        b.clicked.connect(self.train)
+        ll.addWidget(b, 2, 1, 1, 2)
         ll.setColumnStretch(3, 1)
+        note = _muted("Commands run in the background. If the watcher is running it pauses this bird while "
+                      "the command works (other birds continue), and picks up the result afterwards.")
+        lay = QVBoxLayout(w)
+        lay.addWidget(a)
+        lay.addWidget(lab)
+        lay.addWidget(note)
+        lay.addStretch()
+        return w
 
-        self.out = QPlainTextEdit(); self.out.setReadOnly(True); self.out.setFont(QFont("Consolas", 9))
-        self.btn_kill = button("Stop this command", self.kill); self.btn_kill.setEnabled(False)
-        self.running_lbl = QLabel("")
-        ob = QGroupBox("Command output")
-        ol = QVBoxLayout(ob)
-        r = QHBoxLayout(); r.addWidget(self.running_lbl); r.addStretch(); r.addWidget(self.btn_kill)
-        ol.addLayout(r); ol.addWidget(self.out)
+    # ------------------------------------------------------------- loading --
+    def bird(self) -> dict:
+        return self.win.station.get(self.name)
 
-        self.note = QLabel("Greyed-out commands are unavailable while the watcher runs (they would compete "
-                           "for the same files). Stop it on the Run tab first.")
-        self.note.setStyleSheet(f"color:{MUTED_C}"); self.note.setWordWrap(True)
-        lay = QVBoxLayout(self); lay.addWidget(a); lay.addWidget(lab); lay.addWidget(self.note); lay.addWidget(ob, 1)
-        self.watcher_running = False
+    def cfg(self):
+        return self.win.bird_cfg(self.name)
 
-    def set_watcher_running(self, running: bool):
-        self.watcher_running = running
-        busy = self.proc is not None
-        for b in self.exclusive:
-            b.setEnabled(not running and not busy)
+    def load(self, name: str):
+        self.name = name
+        b = self.bird()
+        st = self.win.station
+        self._loading = True
+        try:
+            self.f_roots.set([str(r) for r in ([b["roots"]] if isinstance(b.get("roots"), str)
+                                               else b.get("roots") or [b.get("root")])])
+            sp = b.get("species") or ""
+            self.f_species.set(", ".join(sp) if isinstance(sp, list) else sp)
+            self.f_enabled.set(b.get("enabled", True))
+            self.f_output.set(b.get("output") or "")
+            self.f_output.w.setPlaceholderText(str(st.root_dir / name))
+            self.f_ref.set(b.get("reference") or [])
+            self.f_thr.set(b.get("threshold"))
+            self.form.load(st.inherited(b), b.get("overrides") or {})
+        finally:
+            self._loading = False
+        self.names.reset()
+        self._header()
+        self.refresh()
 
-    def run(self, args: list[str]):
-        if self.proc is not None:
-            QMessageBox.information(self, "Busy", "Another command is still running.")
+    def _header(self):
+        b = self.bird()
+        sp = b.get("species") or "species: station default"
+        self.header.setText(f"{b['name']}{'' if b.get('enabled', True) else '  (not watched)'}")
+        roots = self.f_roots.get()
+        self.subheader.setText(f"{', '.join(sp) if isinstance(sp, list) else sp}  ·  "
+                               f"{'; '.join(roots) or 'no folder'}  ·  output {self.cfg().output_dir}")
+
+    def _changed(self):
+        if self._loading:
             return
-        path = self.win.ensure_saved("run this command")
-        if not path:
+        self.commit()
+        self.win.changed()
+        self._header()
+
+    def commit(self):
+        if self.name is None or self.name not in self.win.station.names():
             return
-        self.out.clear()
-        self.out.appendPlainText(f"$ chirpwatcher {' '.join(args)}\n")
-        p = QProcess(self)
-        env = QProcessEnvironment.systemEnvironment(); env.insert("PYTHONUNBUFFERED", "1")
-        p.setProcessEnvironment(env)
-        p.setProcessChannelMode(QProcess.MergedChannels)
-        p.setWorkingDirectory(str(Path(path).parent))
-        p.readyReadStandardOutput.connect(lambda: self._append(bytes(p.readAllStandardOutput())))
-        p.finished.connect(lambda code, _s: self._done(code))
-        self.proc = p
-        self.running_lbl.setText(f"Running: chirpwatcher {args[0]} ...")
-        self.btn_kill.setEnabled(True)
-        self.set_watcher_running(self.watcher_running)
-        p.start(python_exe(), ["-m", "chirpwatcher"] + args[:1] + ["-c", str(path)] + args[1:])
+        b = self.bird()
+        roots = self.f_roots.get()
+        b.pop("root", None)
+        b.pop("roots", None)
+        if len(roots) == 1:
+            b["root"] = roots[0]
+        elif roots:
+            b["roots"] = roots
+        sp = (self.f_species.get() or "")
+        sp = str(sp).strip()
+        parts = [s.strip() for s in sp.split(",") if s.strip()]
+        b["species"] = parts[0] if len(parts) == 1 else (parts or None)
+        b["enabled"] = bool(self.f_enabled.get())
+        b["output"] = self.f_output.get() or None
+        b["reference"] = self.f_ref.get() or None
+        b["threshold"] = self.f_thr.get()
+        b["overrides"] = self.form.collect_overrides(b.get("overrides"))
+        for k in [k for k, v in b.items() if v is None or v == {}]:
+            del b[k]
+        self.win.sync_bird_item(self.name)
 
-    def _append(self, data: bytes):
-        text = data.decode("utf-8", errors="replace")
-        keep = [l for l in text.splitlines(keepends=True)
-                if not any(s in l for s in ("I0000 ", "oneDNN", "rebuild TensorFlow", "absl::InitializeLog"))]
-        self.out.moveCursor(QTextCursor.End); self.out.insertPlainText("".join(keep)); self.out.ensureCursorVisible()
+    # ------------------------------------------------------------- refresh --
+    def refresh(self):
+        if self.name is None or self.name not in self.win.station.names():
+            return
+        from chirpwatcher.station_report import bird_summary
+        cfg = self.cfg()
+        s = bird_summary(cfg)
+        live = self.win.live_bird(self.name)
+        err = live.get("error")
+        color, htxt = _health(cfg, s, self.bird().get("enabled", True), err)
+        c = self.cards
+        c["song"].setText(f"{s['song_sec_today'] / 60:.1f} min")
+        c["first"].setText((s["first_song"] or "-")[11:16] or "-")
+        c["last"].setText((s["last_song"] or "-")[11:16] or "-")
+        c["files"].setText(f"{s['files_today']:,}")
+        c["newest"].setText(htxt.replace("newest file ", ""))
+        c["newest"].setStyleSheet(f"color:{color}")
+        c["pending"].setText(f"{s['pending']:,}")
+        c["errors"].setText(str(s["errors_today"]))
+        c["errors"].setStyleSheet(f"color:{BAD_C}" if s["errors_today"] else "")
+        c["state"].setText(live.get("state", "not running") if self.win.watcher_pid else "not running")
+        self.err_lbl.setText(f"Watcher error for this bird: {err}" if err else "")
+        self.err_lbl.setVisible(bool(err))
+        self.days.setRowCount(0)
+        for d, n, sec, fs, ls, e in s.get("day_rows", []):
+            k = self.days.rowCount()
+            self.days.insertRow(k)
+            for col, v in enumerate([str(d), f"{n:,}", f"{(sec or 0) / 60:.1f}", (fs or "-")[11:16] or "-",
+                                     (ls or "-")[11:16] or "-", str(e or 0)]):
+                it = QTableWidgetItem(v)
+                if col:
+                    it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.days.setItem(k, col, it)
 
-    def _done(self, code):
-        self.out.appendPlainText(f"\n[finished with exit code {code}]")
-        self.running_lbl.setText("")
-        self.proc = None
-        self.btn_kill.setEnabled(False)
-        self.set_watcher_running(self.watcher_running)
+    # ------------------------------------------------------------- actions --
+    def run(self, args):
+        self.win.commands.run(args, bird=self.name)
 
-    def kill(self):
-        if self.proc:
-            self.proc.kill()
+    def open_today(self):
+        cfg = self.cfg()
+        day = (dt.datetime.now() - dt.timedelta(hours=int(cfg["report"]["day_start_hour"]))).date()
+        p = cfg.output_dir / "reports" / f"{day}.html"
+        open_path(p if p.exists() else cfg.output_dir / "reports" / "index.html")
+
+    def rethreshold(self):
+        thr = self.f_thr.get()
+        self.run(["rethreshold"] + ([] if thr is None else ["--threshold", f"{thr:.3f}"]))
+
+    def _browse_like(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Song example (WAV)", "", "Audio (*.wav *.flac)")
+        if p:
+            self.like.setText(p)
+
+    def make_starter(self):
+        args = ["starter-reference", "--clips", str(self.n_clips.value())]
+        if self.like.text().strip():
+            args += ["--like", self.like.text().strip()]
+        if self.replace.isChecked():
+            args.append("--replace")
+        self.run(args)
+
+    def use_starter(self):
+        base = self.cfg().output_dir / "starter_reference"
+        folders = sorted(str(p) for p in base.glob("*") if p.is_dir() and any(p.glob("*.wav"))) \
+            if base.exists() else []
+        if not folders:
+            QMessageBox.information(self, "No clips", f"No starter clips in {base} yet. Make them first.")
+            return
+        n = sum(len(list(Path(f).glob("*.wav"))) for f in folders)
+        if QMessageBox.question(self, "Use starter clips?",
+                                f"Use {n} clips in\n" + "\n".join(folders) + "\nas this bird's song reference "
+                                "(replacing the current reference)? Make sure you deleted the clips that are "
+                                "not song.") != QMessageBox.Yes:
+            return
+        self.f_ref.set(folders)
+        self._changed()
+        if self.win.save() and QMessageBox.question(
+                self, "Re-score?", "Saved. Re-score this bird's files with the new reference now?") \
+                == QMessageBox.Yes:
+            self.run(["rescore"])
 
     def redo(self):
-        if QMessageBox.question(self, "Re-score everything?",
-                                "Re-run Perch on every file in the database. This takes about as long as the "
+        if QMessageBox.question(self, "Re-run Perch?",
+                                "Re-run Perch on every file of this bird. This takes about as long as the "
                                 "original analysis (roughly 10-25 min per day of recordings). Continue?") \
                 == QMessageBox.Yes:
             self.run(["scan", "--redo-perch"])
@@ -606,7 +953,7 @@ class ToolsTab(QWidget):
         if not d:
             QMessageBox.warning(self, "Folder", "Choose a folder for the labelling files.")
             return
-        self.run(["sample", "--n", str(self.n.value()), "--out", d])
+        self.run(["sample", "--n", str(self.n_label.value()), "--out", d])
 
     def train(self):
         d = Path(self.label_dir.get() or ".")
@@ -616,135 +963,569 @@ class ToolsTab(QWidget):
         self.run(["train", "--song", str(d / "song"), "--not-song", str(d / "not_song")])
 
 
-# ========================================================== main window ===
+# ============================================================ add a bird ====
+class AddBirdDialog(QDialog):
+    def __init__(self, win: "MainWindow", template: dict | None = None):
+        super().__init__(win)
+        self.win = win
+        self.template = template
+        self.setWindowTitle("Duplicate bird" if template else "Add a bird")
+        self.name = QLineEdit()
+        self.root = make_field("dir", None)
+        self.species = make_field("editchoice", list(SPECIES))
+        self.ref = make_field("dir", None)
+        self.preview = _muted("Choose the folder its recorder writes to; the newest file names are checked here.")
+        self.root.changed.connect(self._preview)
+        if template:
+            sp = template.get("species") or "zebra finch"
+            self.species.set(", ".join(sp) if isinstance(sp, list) else sp)
+            self.name.setText(template["name"] + "_2")
+        f = QFormLayout()
+        f.addRow("Name (becomes a folder name)", self.name)
+        f.addRow("Recordings folder", self.root)
+        f.addRow("Species", self.species)
+        f.addRow("Reference song folder (optional)", self.ref)
+        self.ref.setToolTip("Folder with this bird's song (WAV). Leave empty if you have none yet: make "
+                            "starter clips later on the Song reference tab.")
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay = QVBoxLayout(self)
+        lay.addLayout(f)
+        lay.addWidget(self.preview)
+        lay.addWidget(bb)
+        self.resize(720, 260)
+
+    def _preview(self):
+        from chirpwatcher.filenames import FilenameParser
+        folder = self.root.get()
+        if not os.path.isdir(folder):
+            self.preview.setText("Folder not found.")
+            return
+        cfg = self.win.station.base_config()
+        exts = tuple(e.lower() for e in cfg["watch"]["extensions"])
+        files = []
+        for r, _, names in os.walk(folder):
+            files += [os.path.join(r, n) for n in names if n.lower().endswith(exts)]
+            if len(files) > 20000:
+                break
+        if not self.name.text().strip():
+            self.name.setText(Path(folder).name)
+        if not files:
+            self.preview.setText("No recordings in this folder yet (fine for a new bird).")
+            return
+        files.sort(key=os.path.getmtime, reverse=True)
+        parser = FilenameParser(cfg["filenames"], [folder])
+        fmts, times = {}, []
+        for p in files[:50]:
+            r = parser.parse(p)
+            fmt = r.fmt if r else "unparseable"
+            fmts[fmt] = fmts.get(fmt, 0) + 1
+            if r:
+                times.append(r.time)
+        span = f"{min(times):%Y-%m-%d %H:%M} to {max(times):%Y-%m-%d %H:%M}" if times else "-"
+        bad = fmts.get("unparseable", 0) + fmts.get("mtime", 0)
+        self.preview.setText(
+            f"{len(files):,} recordings. Newest {min(50, len(files))} names: "
+            f"{', '.join(f'{k} {v}' for k, v in fmts.items())}; times {span}."
+            + (f" <b style='color:{WARN_C}'>{bad} not understood: check the Filenames tab after adding.</b>"
+               if bad else ""))
+
+    def accept(self):
+        name = self.name.text().strip()
+        if not NAME_RE.fullmatch(name):
+            QMessageBox.warning(self, "Name", "Use letters, digits, '.', '_' or '-' (no spaces).")
+            return
+        if name in self.win.station.names():
+            QMessageBox.warning(self, "Name", f"There is already a bird called {name}.")
+            return
+        if not self.root.get():
+            QMessageBox.warning(self, "Folder", "Choose the bird's recordings folder.")
+            return
+        b = copy.deepcopy(self.template) if self.template else {}
+        for k in ("root", "roots", "output", "reference"):
+            b.pop(k, None)
+        b.update(name=name, root=self.root.get())
+        sp = str(self.species.get() or "").strip()
+        if sp:
+            b["species"] = sp
+        if self.ref.get():
+            b["reference"] = [self.ref.get()]
+        self.bird = b
+        super().accept()
+
+
+# ============================================================== main window ==
 class MainWindow(QMainWindow):
-    def __init__(self, config_path: str | None):
+    def __init__(self, path: str | None):
         super().__init__()
-        self.cfg_path: str | None = None
-        self.base: dict = copy.deepcopy(DEFAULTS)
+        self.prefs = QSettings("ChirpWatcher", "gui")
+        self.path: str | None = None
+        self.station = Station()
         self.dirty = False
+        self.watcher_pid: int | None = None
+        self.status: dict = {}
+        self.stop_sent_at: dt.datetime | None = None
+        self._summaries: dict = {}
 
-        self.settings = SettingsTab(self._changed)
-        self.tools = ToolsTab(self)
-        self.run_tab = RunTab(self)
-        self.names = FilenamesTab(self)
-        tabs = QTabWidget()
-        tabs.addTab(self.run_tab, "Run")
-        tabs.addTab(self.settings, "Settings")
-        tabs.addTab(self.names, "Filenames")
-        tabs.addTab(self.tools, "Tools")
-        self.setCentralWidget(tabs)
+        # --- top bar: the watcher
+        self.state = QLabel("-")
+        self.state.setFont(QFont("", 11, QFont.Bold))
+        self.btn_start, self.btn_stop = QPushButton("Start watching"), QPushButton("Stop")
+        self.btn_start.clicked.connect(self.start)
+        self.btn_stop.clicked.connect(self.stop)
+        b_dash = QPushButton("Open station dashboard")
+        b_dash.clicked.connect(lambda: open_path(self.station.index_path))
+        self.banner = QLabel()
+        self.banner.setWordWrap(True)
+        self.banner.setStyleSheet(f"color:{WARN_C}; font-weight:bold")
+        self.banner.hide()
+        top = QHBoxLayout()
+        top.addWidget(self.state)
+        top.addStretch()
+        top.addWidget(b_dash)
+        top.addWidget(self.btn_start)
+        top.addWidget(self.btn_stop)
 
-        tb = self.addToolBar("File"); tb.setMovable(False)
-        for text, fn, key in (("New", self.new, "Ctrl+N"), ("Open...", self.open, "Ctrl+O"),
-                              ("Save", self.save, "Ctrl+S"), ("Save as...", self.save_as, "Ctrl+Shift+S")):
-            a = QAction(text, self); a.setShortcut(key); a.triggered.connect(fn); tb.addAction(a)
-        self.path_lbl = QLabel(); self.path_lbl.setStyleSheet(f"color:{MUTED_C}; margin-left:12px")
+        # --- left: station entries + birds
+        self.list = QListWidget()
+        self.list.setMinimumWidth(190)
+        self.list.currentRowChanged.connect(self._select)
+        self.list.itemChanged.connect(self._item_changed)
+        b_add, b_dup, b_rem = QPushButton("Add..."), QPushButton("Duplicate..."), QPushButton("Remove")
+        b_add.clicked.connect(self.add_bird)
+        b_dup.clicked.connect(self.duplicate_bird)
+        b_rem.clicked.connect(self.remove_bird)
+        lb = QHBoxLayout()
+        for b in (b_add, b_dup, b_rem):
+            lb.addWidget(b)
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.addWidget(self.list)
+        ll.addLayout(lb)
+        ll.addWidget(_muted("Tick = watched. Dot: green new files arriving, amber/red none for a while "
+                            "(watch.stale_minutes), grey off or no files."))
+
+        # --- right: pages
+        self.station_page = StationPage(self)
+        self.defaults_page = DefaultsPage(self)
+        self.bird_page = BirdPage(self)
+        self.stack = QStackedWidget()
+        for w in (self.station_page, self.defaults_page, self.bird_page):
+            self.stack.addWidget(w)
+        split = QSplitter(Qt.Horizontal)
+        split.addWidget(left)
+        split.addWidget(self.stack)
+        split.setStretchFactor(1, 1)
+        split.setSizes([220, 1000])
+
+        self.commands = CommandPanel(self)
+        vsplit = QSplitter(Qt.Vertical)
+        vsplit.addWidget(split)
+        vsplit.addWidget(self.commands)
+        vsplit.setStretchFactor(0, 1)
+        vsplit.setSizes([700, 160])
+
+        central = QWidget()
+        cl = QVBoxLayout(central)
+        cl.addLayout(top)
+        cl.addWidget(self.banner)
+        cl.addWidget(vsplit, 1)
+        self.setCentralWidget(central)
+
+        tb = self.addToolBar("File")
+        tb.setMovable(False)
+        for text, fn, key in (("New station", self.new, "Ctrl+N"), ("Open...", self.open, "Ctrl+O"),
+                              ("Save", self.save, "Ctrl+S"), ("Save as...", self.save_as, "Ctrl+Shift+S"),
+                              ("Import old config as bird...", self.import_config, None)):
+            a = QAction(text, self)
+            if key:
+                a.setShortcut(key)
+            a.triggered.connect(fn)
+            tb.addAction(a)
+        self.path_lbl = QLabel()
+        self.path_lbl.setStyleSheet(f"color:{MUTED_C}; margin-left:12px")
         tb.addWidget(self.path_lbl)
 
-        self.resize(1150, 860)
-        if config_path and Path(config_path).exists():
-            self.load(config_path)
+        self.resize(1250, 900)
+        last = self.prefs.value("last_config")
+        if path and Path(path).exists():
+            self.load(path)
+        elif not path and last and Path(last).exists():
+            self.load(last)
         else:
-            last = QSettings("ChirpWatcher", "gui").value("last_config")
-            if not config_path and last and Path(last).exists():
-                self.load(last)
-            else:
-                self.new()
-        self.run_tab.refresh(); self.run_tab.refresh_table()
+            self.new(ask=False)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(2000)
+        self.slow = QTimer(self)
+        self.slow.timeout.connect(self.refresh_slow)
+        self.slow.start(15000)
+        self.refresh()
+        self.refresh_slow()
 
-    # --------------------------------------------------------------- config
-    def cfg(self) -> Config:
-        c = Config(self.settings.collect(self.base))
-        c.path = Path(self.cfg_path).resolve() if self.cfg_path else None
-        return c
+    # ------------------------------------------------------------- station --
+    def bird_cfg(self, name: str):
+        return self.station.config_for(self.station.get(name))
 
-    def _changed(self):
+    def live_bird(self, name: str) -> dict:
+        return (self.status.get("birds") or {}).get(name, {}) if self.watcher_pid else {}
+
+    def _rebuild_list(self, select: str | None = None):
+        self.list.blockSignals(True)
+        self.list.clear()
+        for text in ("Station overview", "Station defaults"):
+            it = QListWidgetItem(text)
+            f = it.font()
+            f.setBold(True)
+            it.setFont(f)
+            self.list.addItem(it)
+        for b in self.station.birds:
+            it = QListWidgetItem("● " + b["name"])
+            it.setData(Qt.UserRole, b["name"])
+            if self.station.legacy is None:
+                it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+                it.setCheckState(Qt.Checked if b.get("enabled", True) else Qt.Unchecked)
+            it.setForeground(QColor(MUTED_C))
+            self.list.addItem(it)
+        self.list.blockSignals(False)
+        row = 0
+        if select is not None:
+            row = 2 + self.station.names().index(select) if select in self.station.names() else 0
+        self.list.setCurrentRow(row)
+        self._select(row)
+        self._color_list()
+
+    def sync_bird_item(self, name: str):
+        for i in range(2, self.list.count()):
+            it = self.list.item(i)
+            if it.data(Qt.UserRole) == name:
+                self.list.blockSignals(True)
+                it.setCheckState(Qt.Checked if self.station.get(name).get("enabled", True) else Qt.Unchecked)
+                self.list.blockSignals(False)
+
+    def _item_changed(self, it: QListWidgetItem):
+        name = it.data(Qt.UserRole)
+        if not name:
+            return
+        self.station.get(name)["enabled"] = it.checkState() == Qt.Checked
+        if self.bird_page.name == name:
+            self.bird_page.load(name)
+        self.changed()
+
+    def _select(self, row: int):
+        self.commit_page()
+        if row == 0:
+            self.stack.setCurrentWidget(self.station_page)
+        elif row == 1:
+            if self.station.legacy is not None:
+                QMessageBox.information(self, "Single-bird config",
+                                        "This is a single-bird config. Save it as a station to edit defaults.")
+            self.defaults_page.load(self.station)
+            self.stack.setCurrentWidget(self.defaults_page)
+        elif row >= 2:
+            name = self.list.item(row).data(Qt.UserRole)
+            self.bird_page.load(name)
+            self.stack.setCurrentWidget(self.bird_page)
+
+    def select_bird(self, name: str):
+        if name in self.station.names():
+            self.list.setCurrentRow(2 + self.station.names().index(name))
+
+    def commit_page(self):
+        """Write the visible page's fields into the station object."""
+        w = self.stack.currentWidget() if hasattr(self, "stack") else None
+        if w is self.defaults_page and self.dirty:
+            self.defaults_page.commit(self.station)
+        elif w is self.bird_page:
+            self.bird_page.commit()
+
+    def changed(self):
+        if self.stack.currentWidget() is self.defaults_page:
+            self.defaults_page.commit(self.station)
         if not self.dirty:
             self.dirty = True
-            self._title()
+        self._title()
 
     def _title(self):
-        name = self.cfg_path or "unsaved config"
+        name = self.path or "unsaved station"
         self.setWindowTitle(f"ChirpWatcher - {Path(name).name}{' *' if self.dirty else ''}")
         self.path_lbl.setText(str(name))
 
-    def new(self):
-        if not self._maybe_discard():
+    # ---------------------------------------------------------- birds ops --
+    def add_bird(self, template: dict | None = None):
+        if self.station.legacy is not None:
+            QMessageBox.information(self, "Single-bird config", "Convert this config to a station first "
+                                    "(New station, then Import old config as bird).")
             return
-        self.cfg_path, self.base, self.dirty = None, copy.deepcopy(DEFAULTS), False
-        self.settings.load(self.base)
+        self.commit_page()
+        d = AddBirdDialog(self, template if isinstance(template, dict) else None)
+        if d.exec_() != QDialog.Accepted:
+            return
+        self.station.add(d.bird)
+        self.changed()
+        self._rebuild_list(select=d.bird["name"])
+
+    def duplicate_bird(self):
+        name = self.bird_page.name if self.stack.currentWidget() is self.bird_page else None
+        if not name:
+            QMessageBox.information(self, "Duplicate", "Select a bird to duplicate first.")
+            return
+        self.commit_page()
+        self.add_bird(self.station.get(name))
+
+    def remove_bird(self):
+        name = self.bird_page.name if self.stack.currentWidget() is self.bird_page else None
+        if not name:
+            QMessageBox.information(self, "Remove", "Select a bird first.")
+            return
+        d = self.station.bird_dir(self.station.get(name))
+        if QMessageBox.question(self, "Remove bird?", f"Remove {name} from the station?\n\nIts recordings and "
+                                f"results are kept (in {d}); adding it again with the same name reuses them.") \
+                != QMessageBox.Yes:
+            return
+        self.station.remove(name)
+        self.bird_page.name = None
+        self.changed()
+        self._rebuild_list()
+
+    def import_config(self):
+        if self.station.legacy is not None:
+            QMessageBox.information(self, "Import", "Start a New station first, then import configs into it.")
+            return
+        files, _ = QFileDialog.getOpenFileNames(self, "Old single-bird config(s)", self.path or "",
+                                                "YAML (*.yaml *.yml)")
+        added = None
+        for f in files:
+            try:
+                if is_station_file(f):
+                    raise ValueError("this is a station file, not a single-bird config")
+                b = bird_from_config(f, self.station)
+                self.station.add(b)
+                added = b["name"]
+            except Exception as e:
+                QMessageBox.warning(self, "Cannot import", f"{f}\n\n{e}")
+        if added:
+            self.changed()
+            self._rebuild_list(select=added)
+
+    # ----------------------------------------------------------- file ops --
+    def new(self, ask: bool = True):
+        if ask and not self._maybe_discard():
+            return
+        self.path, self.station, self.dirty = None, Station(), False
         self._title()
+        self._rebuild_list()
+        self.defaults_page.load(self.station)
 
     def load(self, path):
         try:
-            c = load_config(path)
+            st = load_station(path)
         except Exception as e:
-            QMessageBox.critical(self, "Cannot read config", f"{path}\n\n{e}")
+            QMessageBox.critical(self, "Cannot read", f"{path}\n\n{e}")
             return
-        self.cfg_path, self.base, self.dirty = str(Path(path).resolve()), dict(c), False
-        self.settings.load(self.base)
-        QSettings("ChirpWatcher", "gui").setValue("last_config", self.cfg_path)
+        if st.legacy is not None:
+            r = QMessageBox.question(
+                self, "Single-bird config",
+                f"{Path(path).name} is a single-bird config. Convert it into a station (recommended)?\n\n"
+                "It becomes the first bird of a new station file; its results stay where they are.\n"
+                "No: open it as it is (one bird, no station features).",
+                QMessageBox.Yes | QMessageBox.No)
+            if r == QMessageBox.Yes:
+                new = Station({"output_root": str(Path(path).resolve().parent / "chirpwatcher_output")})
+                new.add(bird_from_config(path, new))
+                self.path, self.station, self.dirty = None, new, True
+                self._title()
+                self._rebuild_list(select=new.birds[0]["name"])
+                QMessageBox.information(self, "Save the station",
+                                        "Now save the station file (e.g. station.yaml next to the config).")
+                self.save_as()
+                return
+        self.path, self.station, self.dirty = str(Path(path).resolve()), st, False
+        self.prefs.setValue("last_config", self.path)
         self._title()
-        self.run_tab._log_file = None
+        self._rebuild_list()
+        self.defaults_page.load(self.station)
+        self.station_page.log._file = None
 
     def open(self):
         if not self._maybe_discard():
             return
-        p, _ = QFileDialog.getOpenFileName(self, "Open config", self.cfg_path or "", "YAML (*.yaml *.yml)")
+        p, _ = QFileDialog.getOpenFileName(self, "Open station or config", self.path or "", "YAML (*.yaml *.yml)")
         if p:
             self.load(p)
-            self.run_tab.refresh(); self.run_tab.refresh_table()
+            self.refresh()
+            self.refresh_slow()
 
     def save(self) -> bool:
-        if not self.cfg_path:
+        if self.station.legacy is not None:
+            QMessageBox.information(self, "Single-bird config",
+                                    "Edit single-bird configs in a text editor, or convert to a station "
+                                    "(open it again and choose Yes).")
+            return False
+        if not self.path:
             return self.save_as()
-        data = self.settings.collect(self.base)
+        self.commit_page()
         try:
-            save_config(data, self.cfg_path)
-        except OSError as e:
+            self.station.save(self.path)
+        except (OSError, ValueError) as e:
             QMessageBox.critical(self, "Cannot save", str(e))
             return False
-        self.base, self.dirty = data, False
-        QSettings("ChirpWatcher", "gui").setValue("last_config", self.cfg_path)
+        self.dirty = False
+        self.prefs.setValue("last_config", self.path)
         self._title()
+        self.refresh()
         return True
 
     def save_as(self) -> bool:
-        p, _ = QFileDialog.getSaveFileName(self, "Save config", self.cfg_path or "config.yaml", "YAML (*.yaml)")
+        p, _ = QFileDialog.getSaveFileName(self, "Save station", self.path or "station.yaml", "YAML (*.yaml)")
         if not p:
             return False
-        self.cfg_path = str(Path(p).resolve())
+        self.path = str(Path(p).resolve())
+        self.station.path = Path(self.path)
         return self.save()
 
     def ensure_saved(self, purpose: str) -> str | None:
-        if self.dirty or not self.cfg_path:
-            r = QMessageBox.question(self, "Save settings?", f"Save the settings to a config file to {purpose}?",
+        if self.station.legacy is not None:
+            return self.path
+        if self.dirty or not self.path:
+            r = QMessageBox.question(self, "Save settings?", f"Save the station file to {purpose}?",
                                      QMessageBox.Save | QMessageBox.Cancel)
             if r != QMessageBox.Save or not self.save():
                 return None
-        return self.cfg_path
+        return self.path
 
     def _maybe_discard(self) -> bool:
         if not self.dirty:
             return True
-        r = QMessageBox.question(self, "Unsaved changes", "Save changes to the settings first?",
+        r = QMessageBox.question(self, "Unsaved changes", "Save changes to the station first?",
                                  QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
         if r == QMessageBox.Save:
             return self.save()
         return r == QMessageBox.Discard
 
+    # -------------------------------------------------------------- watcher --
+    def start(self):
+        path = self.ensure_saved("start the watcher")
+        if not path:
+            return
+        if not any(b.get("enabled", True) for b in self.station.birds):
+            QMessageBox.warning(self, "No birds", "Add a bird (and tick it) first.")
+            return
+        out = self.station.root_dir
+        out.mkdir(parents=True, exist_ok=True)
+        runtime.clear_stop(out)
+        subprocess.Popen([python_exe(), "-m", "chirpwatcher", "watch", "-c", str(path)],
+                         cwd=str(Path(path).parent), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, creationflags=DETACHED | NO_WINDOW, close_fds=True)
+        self.stop_sent_at = None
+        self.state.setText("Starting...")
+        QTimer.singleShot(1500, self.refresh)
+
+    def stop(self):
+        out = self.station.root_dir
+        pid = runtime.running_watcher(out)
+        if not pid:
+            return
+        if self.stop_sent_at and (dt.datetime.now() - self.stop_sent_at).total_seconds() > 60:
+            if QMessageBox.question(self, "Force stop?",
+                                    "The watcher has not stopped after a minute (it finishes the current "
+                                    "file and writes reports first). Kill it now?") == QMessageBox.Yes:
+                import psutil
+                psutil.Process(pid).kill()
+                runtime.release_lock(out)
+            return
+        runtime.request_stop(out)
+        self.stop_sent_at = dt.datetime.now()
+        self.refresh()
+
+    def refresh(self):
+        out = self.station.root_dir
+        pid = runtime.running_watcher(out) if out.exists() else None
+        self.watcher_pid = pid
+        self.status = runtime.read_status(out) if pid else {}
+        st = self.status
+        running = pid is not None
+        self.btn_start.setEnabled(not running)
+        self.btn_stop.setEnabled(running)
+        if running:
+            stopping = self.stop_sent_at is not None
+            n = sum(1 for b in self.station.birds if b.get("enabled", True))
+            self.state.setText(f"● Watcher {'stopping' if stopping else 'running'}: {st.get('state', '-')}"
+                               f"  ({n} birds, PID {pid})")
+            self.state.setStyleSheet(f"color:{WARN_C if stopping else OK_C}")
+            self.btn_stop.setText("Force stop..." if stopping and
+                                  (dt.datetime.now() - self.stop_sent_at).total_seconds() > 60 else "Stop")
+        else:
+            self.stop_sent_at = None
+            self.btn_stop.setText("Stop")
+            self.state.setText("○ Watcher not running")
+            self.state.setStyleSheet(f"color:{MUTED_C}")
+        self.banner.setText(self._banner(st, running))
+        self.banner.setVisible(bool(self.banner.text()))
+        self.station_page.refresh(st, pid)
+
+    def _banner(self, st: dict, running: bool) -> str:
+        if not running:
+            return ""
+        if st.get("config") and self.path and Path(st["config"]) != Path(self.path):
+            return f"The running watcher uses a different station file: {st['config']}"
+        if self.dirty:
+            return "Unsaved changes: Save to apply them (the watcher picks up bird changes at its next check)."
+        base = self.station.base_config()
+        if (st.get("threads") is not None and st.get("threads") != base["resources"]["max_threads"]) or \
+                (st.get("poll_seconds") is not None and
+                 float(st["poll_seconds"]) != float(base["watch"]["poll_seconds"])):
+            return "CPU / poll settings changed since the watcher started: Stop and Start to apply them."
+        return ""
+
+    def refresh_slow(self):
+        """DB summaries (every 15 s): list dots, station table, bird overview."""
+        from chirpwatcher.station_report import bird_summary
+        rows = []
+        self._summaries = {}
+        for b in self.station.birds:
+            try:
+                cfg = self.station.config_for(b)
+                s = bird_summary(cfg)
+            except Exception:
+                continue
+            live = self.live_bird(b["name"])
+            h = _health(cfg, s, b.get("enabled", True), live.get("error"))
+            self._summaries[b["name"]] = h
+            state = live.get("state", "-") if self.watcher_pid else "-"
+            if not b.get("enabled", True):
+                state = "disabled"
+            rows.append({"name": b["name"], "summary": s, "health": h, "state": state,
+                         "folder": "; ".join(cfg["watch"]["roots"])})
+        self.station_page.refresh_table(rows)
+        self._color_list()
+        if self.stack.currentWidget() is self.bird_page:
+            self.bird_page.refresh()
+
+    def _color_list(self):
+        self.list.blockSignals(True)
+        for i in range(2, self.list.count()):
+            it = self.list.item(i)
+            h = self._summaries.get(it.data(Qt.UserRole))
+            if h:
+                it.setForeground(QColor(h[0]))
+                it.setToolTip(h[1])
+        self.list.blockSignals(False)
+
     def closeEvent(self, e):
+        self.commit_page()
         if not self._maybe_discard():
             e.ignore()
             return
-        if self.tools.proc is not None:
+        if self.commands.proc is not None:
             if QMessageBox.question(self, "Command running", "A command is still running. Stop it and quit?") \
                     != QMessageBox.Yes:
                 e.ignore()
                 return
-            self.tools.proc.kill()
-        if runtime.running_watcher(self.cfg().output_dir):
+            self.commands.proc.kill()
+        if runtime.running_watcher(self.station.root_dir):
             QMessageBox.information(self, "Watcher keeps running",
                                     "The watcher keeps analysing in the background.\n"
                                     "Open the GUI again to see its status or stop it.")

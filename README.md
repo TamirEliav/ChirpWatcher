@@ -13,8 +13,13 @@ one static HTML page per day plus an overview across days.
 | Tier 1 | Band energy, sound/silence segmentation, syllable count, Wiener entropy. Gates Perch: near-silent files are skipped | ms per file |
 | Tier 2 | [Perch 2.0](https://www.kaggle.com/models/google/bird-vocalization-classifier) (Google) embeddings on 5 s windows, scored as song / not song | ~100 ms per 5 s window on 4 CPU threads |
 
-Results go into a SQLite database (`output/chirpwatcher.sqlite`), so restarts never redo work.
-Reports: `output/reports/index.html` (overview) and `output/reports/YYYY-MM-DD.html` (per day).
+Several birds (each with its own folder, settings, database and reports) are handled by
+one **station** file and one watcher process; see [Several birds](#several-birds-a-station).
+
+Each bird's results go into a SQLite database (`<bird output>/chirpwatcher.sqlite`), so
+restarts never redo work. Reports: `<bird output>/reports/index.html` (overview) and
+`<bird output>/reports/YYYY-MM-DD.html` (per day), plus a station page with one row per
+bird (`<output_root>/index.html`).
 
 ## Install
 
@@ -32,34 +37,95 @@ The Perch model (~400 MB) downloads from Kaggle on first use and is cached in `~
 chirpwatcher gui            # or chirpwatcher-gui (no console window)
 ```
 
-The GUI is a control panel; it never shows analysis plots (those are the HTML reports,
-which it opens in your browser).
+The GUI is a control panel for a station; it never shows analysis plots (those are the
+HTML reports, which it opens in your browser).
 
-* **Run**: start/stop the watcher, what it is doing now, backlog, last activity,
-  CPU/memory, free disk, a per-bird recording-health table (time since the newest file,
-  files/recorded hours/errors/song files today), buttons to open reports, and the live log.
-* **Settings**: every config option with help tooltips; advanced ones hidden by default.
-* **Filenames**: shows how the newest files in a folder are parsed (time, bird id, format,
-  sample rate, truncated/unreadable files) using the current, even unsaved, settings.
-* **Tools**: analyse everything once, rewrite reports, re-flag song files at a new
-  threshold, re-score with Perch, measure Perch speed, and the labelling/training steps.
+* **Top bar**: start/stop the one watcher that serves all birds, and open the station dashboard.
+* **Bird list** (left): a dot per bird (green = new files arriving, amber/red = none for a
+  while, grey = off or no files), a tick to switch watching on/off, **Add...** (a small
+  wizard: folder with a live filename check, species, optional reference song folder),
+  **Duplicate...** (same settings, new folder) and **Remove** (keeps the data).
+* **Station overview**: what the watcher is doing, backlog, CPU/memory, free disk, one row
+  per bird (song today, first/last song, files today, time since the newest file, waiting,
+  errors, a 7-day song sparkline), and the watcher log. Double-click a bird to open it.
+* **Station defaults**: every setting, with help tooltips (advanced ones hidden), used by
+  all birds unless they override it. Settings marked "(all birds)" (CPU threads, priority,
+  device, Perch model, poll interval) cannot differ between birds.
+* **Per bird**:
+  * *Overview*: today's numbers, the last 7 days, buttons to open its reports and folders.
+  * *Settings*: folder(s), species, on/off, output folder, then every other setting with an
+    "override" tick box; unticked rows show (greyed) the value inherited from the defaults.
+  * *Filenames*: how the newest files are parsed with this bird's (even unsaved) settings.
+  * *Song reference*: reference folders, threshold, re-score / re-flag, and the starter-clip
+    steps (make, open, "use as reference").
+  * *Tools*: analyse now, rewrite reports, re-run Perch, label/train.
 
 The watcher runs as its own background process: closing the GUI does not stop it, and
-reopening the GUI picks it up again (via `output/status.json` and `output/watcher.lock`).
+reopening the GUI picks it up again (via `status.json` and `watcher.lock` in the station's
+output folder). Saved changes to birds reach it at its next check, without a restart.
 
 ## Command line
 
 ```powershell
-copy config.example.yaml config.yaml   # then edit watch.roots
-chirpwatcher scan -c config.yaml        # process everything once + write reports
-chirpwatcher watch -c config.yaml       # keep watching for new files
-chirpwatcher report -c config.yaml      # rewrite reports from the database
-chirpwatcher benchmark -c config.yaml   # how fast is Perch on this PC?
-chirpwatcher rescore -c config.yaml     # re-score song from stored embeddings after changing references
-chirpwatcher starter-reference -c config.yaml   # clips to review for birds without reference songs
+chirpwatcher add-bird --name ZF_26251 --root D:/data/ZF_26251 --species "zebra finch"  # creates station.yaml
+chirpwatcher birds                       # list birds with today's status
+chirpwatcher watch                       # keep watching every enabled bird
+chirpwatcher scan --bird ZF_26251        # process everything once + write reports (default: all birds)
+chirpwatcher report                      # rewrite reports from the databases
+chirpwatcher rescore --bird ZF_26251     # re-score song from stored embeddings after changing references
+chirpwatcher starter-reference --bird NG_152   # clips to review for a bird without reference songs
+chirpwatcher benchmark                   # how fast is Perch on this PC?
 ```
 
-`python -m chirpwatcher ...` works too.
+Commands read `station.yaml` in the current folder (or `config.yaml` if there is none);
+use `-c FILE` for another. Per-bird commands take `--bird NAME` (repeat it or comma-separate
+names); without it they run on every enabled bird. `python -m chirpwatcher ...` works too.
+
+## Several birds (a station)
+
+A station file lists the birds; everything else is shared defaults
+(see [station.example.yaml](station.example.yaml)):
+
+```yaml
+output_root: D:/chirpwatcher_out        # each bird writes to D:/chirpwatcher_out/<name>/
+defaults:                               # any setting from config.example.yaml
+  resources: {max_threads: 8}
+birds:
+  - name: ZF_26251
+    root: D:/data/ZF_26251
+    species: zebra finch                # or Perch class name(s)
+    reference: [D:/songs/ZF_26251]
+  - name: NG_152
+    root: D:/data/NG_152
+    species: nightingale
+    threshold: 0.4
+    overrides: {tier1: {gate_min_sound_sec: 0.2}}   # any other per-bird setting
+```
+
+* **One watcher, one Perch model** for all birds (each extra process would cost ~2 GB of RAM
+  and a model load). Each poll it finds new files for every bird, then works through them
+  in batches of 100, round-robin across birds and newest first, so this morning's files of
+  every bird are done before anyone's old backlog.
+* **Live edits**: adding, disabling or changing a bird is picked up at the next poll. Only
+  CPU threads/priority/device, the Perch model and the poll interval need a restart.
+* **Tools never need the watcher stopped**: a command on one bird (rescore, train,
+  starter-reference, scan...) takes that bird's `busy.lock`; the watcher pauses just that
+  bird, keeps the others going, and reloads the bird's scorer when the command is done. If
+  the watcher is mid-batch on that bird, the command waits for the batch (a minute or so).
+* **A bird with a problem** (missing reference folder, unreadable folder) is marked as an
+  error in the GUI and on the station page; the other birds carry on. Fix it and save the
+  station file to retry.
+* **Species** names known to the GUI/CLI: zebra finch, bengalese finch, canary, nightingale,
+  budgerigar, starling, house sparrow; anything else is used as a Perch class name.
+* The bird id inside a bird's data defaults to its folder name (`filenames.source: root`).
+* **Old single-bird configs** still work everywhere. To move them into a station (their
+  results are kept, nothing is re-analysed):
+
+  ```powershell
+  chirpwatcher add-bird -c station.yaml --from-config ZF_26251.yaml NG_152.yaml
+  ```
+
+  or open a config in the GUI and answer Yes to "convert into a station".
 
 ## Running on the fly
 
@@ -87,20 +153,21 @@ Every analysed window gets two scores:
   `Taeniopygia guttata`). It responds to any sound of the species, calls included, so the
   reports use it to split "calls only" from "no bird sound".
 * **song**, by one of three methods:
-  * **reference** (recommended): similarity to the bird's own song. Point
-    `song.reference.by_source` at a folder of that bird's song recordings; no labelling
+  * **reference** (recommended): similarity to the bird's own song. Set the bird's
+    `reference:` (single config: `song.reference.by_source`) to a folder of that bird's
+    song recordings; no labelling
     of calls or noise needed. The reference is "purified" (the least song-like windows,
     such as calls between motifs, are dropped) and cached. Default threshold 0.5; try
-    others instantly with `chirpwatcher rethreshold -c config.yaml --threshold 0.55`
+    others instantly with `chirpwatcher rethreshold --bird NAME --threshold 0.55 --save`
     (reuses stored scores, no Perch run) and look at the "Max song score per file" plot.
     For juveniles whose song is still changing, refresh the reference now and then.
   * **trained**: a small logistic-regression head on Perch embeddings.
 
   ```powershell
-  chirpwatcher sample -c config.yaml --n 150 --out labels
+  chirpwatcher sample --bird ZF_26251 --n 150 --out labels
   # sort labels/to_label/* into labels/song and labels/not_song (use short clips if you can)
-  chirpwatcher train -c config.yaml --song labels/song --not-song labels/not_song
-  chirpwatcher scan -c config.yaml --redo-perch   # re-score everything with the new head
+  chirpwatcher train --bird ZF_26251 --song labels/song --not-song labels/not_song
+  chirpwatcher rescore --bird ZF_26251   # re-score its files with the new head (no Perch run)
   ```
   * **zero_shot**: the vocal score used as the song score. Not a song detector (for zebra and
     Bengalese finches it scores calls higher than song); only a fallback.
@@ -108,14 +175,17 @@ Every analysed window gets two scores:
 ### A bird whose songs you do not have yet
 
 ```powershell
-chirpwatcher starter-reference -c config.yaml                  # every bird, or --source <bird>
-chirpwatcher starter-reference -c config.yaml --source NG_152 --like path/to/one_song.wav
+chirpwatcher starter-reference --bird NG_152
+chirpwatcher starter-reference --bird NG_152 --like path/to/one_song.wav
 ```
 
 This picks the bird's own most song-like 5 s clips from what has already been analysed
-and writes them to `output/starter_reference/<bird>/` (GUI: Tools > "Make starter
-reference clips"). Listen to them, delete anything that is not song, point
-`song.reference.by_source` at the folder and run `chirpwatcher rescore` (seconds). Nothing
+and writes them to `<bird output>/starter_reference/<bird>/` (GUI: the bird's Song
+reference tab). Listen to them, delete anything that is not song, make the folder the
+bird's reference (GUI: "Use starter clips as reference"; CLI:
+`chirpwatcher edit-bird NG_152 --reference <folder>`) and run `chirpwatcher rescore
+--bird NG_152` (seconds). With a single-bird config, point `song.reference.by_source` at the
+folder instead. Nothing
 is scored with these clips until you do. By default it seeds from the windows with the most
 bird sound; with `--like` it seeds from windows similar to example recordings you give.
 

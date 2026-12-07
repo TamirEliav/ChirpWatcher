@@ -1,5 +1,7 @@
-# ChirpWatcher configuration. Copy to config.yaml and edit.
+# ChirpWatcher configuration for ONE bird. Copy to config.yaml and edit.
 # Every key is optional; the values shown are the defaults unless noted.
+# Several birds: use a station file instead (station.example.yaml). Any key below can go
+# under its defaults: (all birds) or under a bird's overrides: (that bird only).
 
 watch:
   roots:                       # folders to scan, recursively (REQUIRED)
@@ -12,6 +14,7 @@ watch:
   invalid_grace_seconds: 600   # unreadable/truncated files younger than this are retried, not flagged
   today_report_minutes: 5      # watcher: rewrite pages of days with new results this often
   overview_report_minutes: 30  # watcher: rewrite the overview this often
+  stale_minutes: 60            # health warning (GUI, station page) when no new file for this long
 
 filenames:
   # auto  : try Chirp, then SAP (then `regex` if given)

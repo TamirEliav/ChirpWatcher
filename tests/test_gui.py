@@ -7,10 +7,10 @@ import yaml
 pytest.importorskip("PyQt5")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5.QtWidgets import QApplication  # noqa: E402
+from PyQt5.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
-from chirpwatcher.config import load_config  # noqa: E402
 from chirpwatcher.gui.main import MainWindow  # noqa: E402
+from chirpwatcher.station import load_station  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -18,44 +18,98 @@ def app():
     return QApplication.instance() or QApplication([])
 
 
-def _write_cfg(tmp_path):
-    p = tmp_path / "config.yaml"
+@pytest.fixture(autouse=True)
+def no_prefs(monkeypatch):
+    monkeypatch.setattr("chirpwatcher.gui.main.QSettings.setValue", lambda *a: None)
+    monkeypatch.setattr("chirpwatcher.gui.main.QSettings.value", lambda *a, **k: None)
+
+
+def _write_station(tmp_path):
+    p = tmp_path / "station.yaml"
     p.write_text(yaml.safe_dump({
-        "watch": {"roots": [str(tmp_path / "data")], "poll_seconds": 17},
-        "output_dir": "out",
-        "song": {"threshold": 0.55, "reference": {"by_source": {"24250": [str(tmp_path / "songs")]}}},
-        "tier1": {"band_hz": [400, 9000]},
+        "output_root": "out",
+        "defaults": {"watch": {"poll_seconds": 17}, "tier1": {"band_hz": [400, 9000]}},
+        "birds": [
+            {"name": "ZF1", "root": str(tmp_path / "data" / "ZF1"), "species": "zebra finch", "threshold": 0.55,
+             "reference": [str(tmp_path / "songs")], "overrides": {"report": {"day_start_hour": 6}}},
+            {"name": "NG1", "root": str(tmp_path / "data" / "NG1"), "species": "nightingale", "enabled": False},
+        ],
     }))
     return p
 
 
-def test_settings_roundtrip_and_save(app, tmp_path, monkeypatch):
-    monkeypatch.setattr("chirpwatcher.gui.main.QSettings.setValue", lambda *a: None)
-    p = _write_cfg(tmp_path)
+def test_load_edit_save_station(app, tmp_path):
+    p = _write_station(tmp_path)
+    before = load_station(p).to_dict()
     w = MainWindow(str(p))
-    original = dict(load_config(p))
-    assert w.settings.collect(w.base) == original  # loading then collecting changes nothing
-    assert not w.dirty
+    assert w.list.count() == 4  # overview, defaults, two birds
 
-    w.settings.fields["watch.poll_seconds"].set(42)
-    w.settings.fields["song.threshold"].set(None)
-    w._changed()
+    # Visiting every page without touching anything changes nothing.
+    for row in range(w.list.count()):
+        w.list.setCurrentRow(row)
+    w.commit_page()
+    assert w.station.to_dict() == before and not w.dirty
+
+    w.select_bird("ZF1")
+    page = w.bird_page
+    assert page.f_thr.get() == 0.55 and page.f_species.get() == "zebra finch"
+    assert page.form.checks["report.day_start_hour"].isChecked()          # its own override
+    assert not page.form.checks["tier1.band_hz"].isChecked()             # inherited...
+    assert page.form.fields["tier1.band_hz"].get() == [400, 9000]         # ...from the station defaults
+    assert "resources.max_threads" not in page.form.fields               # station-only: not per bird
+
+    page.form.checks["tier1.band_hz"].setChecked(True)
+    page.form.fields["tier1.band_hz"].set([300, 8000])
+    page.form.checks["report.day_start_hour"].setChecked(False)
+    page.f_thr.set(0.4)
     assert w.dirty
+
+    w.list.setCurrentRow(1)  # station defaults
+    w.defaults_page.form.fields["watch.poll_seconds"].set(42)
     assert w.save()
-    again = load_config(p)
-    assert again["watch"]["poll_seconds"] == 42
-    assert again["song"]["threshold"] is None
-    assert again["song"]["reference"]["by_source"] == {"24250": [str(tmp_path / "songs")]}
-    assert again["tier1"]["band_hz"] == [400, 9000]
+
+    st = load_station(p)
+    zf = st.get("ZF1")
+    assert zf["threshold"] == 0.4
+    assert zf["overrides"] == {"tier1": {"band_hz": [300, 8000]}}
+    assert st.defaults["watch"]["poll_seconds"] == 42
+    assert st.get("NG1")["enabled"] is False
+    w.dirty = False
     w.close()
 
 
-def test_run_tab_without_output(app, tmp_path, monkeypatch):
-    monkeypatch.setattr("chirpwatcher.gui.main.QSettings.setValue", lambda *a: None)
-    w = MainWindow(str(_write_cfg(tmp_path)))
-    w.run_tab.refresh()
-    w.run_tab.refresh_table()
-    assert "Not running" in w.run_tab.state.text()
-    assert w.run_tab.btn_start.isEnabled() and not w.run_tab.btn_stop.isEnabled()
+def test_enable_checkbox_and_remove(app, tmp_path, monkeypatch):
+    from PyQt5.QtCore import Qt
+    p = _write_station(tmp_path)
+    w = MainWindow(str(p))
+    ng = w.list.item(3)
+    assert ng.checkState() == Qt.Unchecked
+    ng.setCheckState(Qt.Checked)
+    assert w.station.get("NG1").get("enabled", True) is True and w.dirty
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    w.select_bird("NG1")
+    w.remove_bird()
+    assert w.station.names() == ["ZF1"] and w.list.count() == 3
     w.dirty = False
+    w.close()
+
+
+def test_refresh_without_output(app, tmp_path):
+    w = MainWindow(str(_write_station(tmp_path)))
+    w.refresh()
+    w.refresh_slow()
+    assert "not running" in w.state.text()
+    assert w.btn_start.isEnabled() and not w.btn_stop.isEnabled()
+    assert w.station_page.table.rowCount() == 2
+    w.close()
+
+
+def test_open_old_config_as_is(app, tmp_path, monkeypatch):
+    p = tmp_path / "config.yaml"
+    p.write_text(yaml.safe_dump({"watch": {"roots": [str(tmp_path / "data")]}, "output_dir": "out"}))
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.No)
+    w = MainWindow(str(p))
+    assert w.station.legacy is not None and w.station.names() == ["config"]
+    w.select_bird("config")
+    assert w.bird_page.cfg().output_dir == tmp_path / "out"
     w.close()

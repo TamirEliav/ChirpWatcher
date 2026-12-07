@@ -43,6 +43,17 @@ def _read_labels(model_dir: Path, n_classes: int) -> list[str]:
     return []
 
 
+_SHARED: dict[tuple[str, str], "PerchModel"] = {}
+
+
+def shared_model(name: str = "perch_v2", device: str = "auto") -> "PerchModel":
+    """One loaded model per process: every bird of a station uses the same instance."""
+    key = (name, device)
+    if key not in _SHARED:
+        _SHARED[key] = PerchModel(name, device)
+    return _SHARED[key]
+
+
 class PerchModel:
     def __init__(self, name: str = "perch_v2", device: str = "auto"):
         import tensorflow as tf

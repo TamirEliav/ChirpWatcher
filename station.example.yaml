@@ -1,0 +1,39 @@
+# ChirpWatcher station: several birds, one watcher, one Perch model.
+# Use with:  chirpwatcher watch -c station.yaml   (or the GUI: chirpwatcher gui)
+
+# Each bird writes its database, reports, starter clips and log to <output_root>/<name>/.
+# Relative paths are relative to this file. Keep it outside the recordings folders.
+output_root: chirpwatcher_output
+
+# Settings shared by all birds: any key from config.example.yaml.
+# resources.*, perch.model and watch.poll_seconds are station-wide only (one process);
+# the watcher applies changes to them after a restart. Everything else is picked up live.
+defaults:
+  resources:
+    max_threads: 8            # for all birds together
+    priority: below_normal
+  watch:
+    stale_minutes: 60         # health warning when a bird has no new file for this long
+  # filenames.source defaults to "root" in a station: the bird id is its folder name.
+
+birds:
+  - name: ZF_26251                       # letters, digits, . _ - (becomes a folder name)
+    root: D:/data/ZF_26251               # recordings folder (or roots: [a, b])
+    species: zebra finch                 # zebra finch | bengalese finch | canary | nightingale |
+                                         # budgerigar | starling | house sparrow | a Perch class name
+    reference: [D:/songs/ZF_26251]       # folders/files of this bird's song (none yet: see README,
+                                         # "A bird whose songs you do not have yet")
+    # threshold: 0.5                     # song threshold (default 0.5; ~0.4 with another bird's song)
+
+  - name: NG_152
+    root: D:/data/NG_152
+    species: nightingale
+    threshold: 0.4
+    overrides:                           # any other setting, for this bird only
+      report: {day_start_hour: 5}
+
+  - name: BF_25-127
+    root: D:/data/BF_25-127
+    species: bengalese finch
+    enabled: false                       # keep it in the list but do not watch it
+    # output: E:/elsewhere/BF_25-127     # optional: a different output folder

@@ -1,29 +1,54 @@
-"""Command line: scan | watch | report | train | sample | benchmark."""
+"""ChirpWatcher command line.
+
+Works on a station file (several birds; see station.example.yaml) or on a
+plain single-bird config. Per-bird commands take --bird NAME (repeat it, or
+give a comma-separated list); without it they run on every enabled bird.
+"""
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import shutil
 import sys
 import time
 from pathlib import Path
 
 from chirpwatcher import resources, runtime
-from chirpwatcher.config import load_config
+from chirpwatcher.station import (SPECIES, Station, bird_from_config, is_station_file, load_station,
+                                  species_labels)
 
 
-def _setup(args):
-    cfg = load_config(args.config)
-    runtime.tee_to_log(cfg.output_dir)
-    print(f"[{args.cmd}] config {cfg.path}")
-    resources.apply(cfg)  # before numpy/TensorFlow start their thread pools
-    if not cfg["watch"]["roots"] and args.cmd in ("scan", "watch"):
-        sys.exit("No watch.roots configured.")
-    if args.cmd in ("scan", "train", "rescore") or getattr(args, "redo_perch", False):
-        pid = runtime.running_watcher(cfg.output_dir)
-        if pid:
-            sys.exit(f"A watcher (PID {pid}) is running on {cfg.output_dir}; stop it first.")
-    return cfg
+# ------------------------------------------------------------------ setup --
+def _path(args) -> str:
+    if args.config:
+        return args.config
+    for cand in ("station.yaml", "config.yaml"):
+        if Path(cand).exists():
+            return cand
+    return "station.yaml"
+
+
+def _setup(args, need_birds: bool = True):
+    """Load the station, start the log, apply CPU limits. Returns (station, [(bird, cfg)])."""
+    path = _path(args)
+    if not Path(path).exists():
+        sys.exit(f"{path} not found. Create a station with: chirpwatcher add-bird -c station.yaml "
+                 f"--name NAME --root FOLDER --species \"zebra finch\"")
+    st = load_station(path)
+    birds = st.select(getattr(args, "bird", None)) if need_birds else []
+    if need_birds and not birds:
+        sys.exit("No enabled birds in the station (add one with add-bird, or enable one with edit-bird).")
+    log_dir = st.bird_dir(birds[0]) if len(birds) == 1 and st.legacy is None else st.root_dir
+    runtime.tee_to_log(log_dir)
+    print(f"[{args.cmd}] {'config' if st.legacy is not None else 'station'} {st.path}"
+          + (f"; birds: {', '.join(b['name'] for b in birds)}" if birds and st.legacy is None else ""))
+    resources.apply(st.base_config())  # before numpy/TensorFlow start their thread pools
+    return st, [(b, st.config_for(b)) for b in birds]
+
+
+def _one(st: Station, birds, cmd: str):
+    if len(birds) != 1:
+        sys.exit(f"{cmd} works on one bird at a time: add --bird NAME (one of {st.names()})")
+    return birds[0]
 
 
 def _open(cfg):
@@ -32,167 +57,118 @@ def _open(cfg):
     return Store(cfg.db_path), FilenameParser(cfg["filenames"], cfg["watch"]["roots"])
 
 
-def _print_stats(s: dict):
-    rate = s["files"] / s["seconds"] if s["seconds"] else 0
-    print(f"[process] {s['files']} files in {s['seconds']:.0f}s ({rate:.1f}/s): tier1={s['t1']} "
-          f"perch={s['t2']} ({s['windows']} windows) gated={s['skipped']} errors={s['errors']}")
+def _who(cfg) -> str:
+    return f"{cfg.bird}: " if cfg.bird else ""
 
 
+def _station_page(st: Station):
+    if st.legacy is None:
+        from chirpwatcher.station_report import write_station_index
+        print(f"[report] {write_station_index(st)}")
+
+
+# --------------------------------------------------------------- analysis --
 def cmd_scan(args):
-    cfg = _setup(args)
+    st, birds = _setup(args)
     from chirpwatcher.pipeline import Processor, discover
     from chirpwatcher.report import write_reports
-    store, parser = _open(cfg)
-    if args.redo_perch:
-        store.reset_t2()
-    t0 = time.time()
-    n = discover(cfg, store, parser)
-    print(f"[scan] {n} new/changed files registered in {time.time() - t0:.1f}s")
-    _print_stats(Processor(cfg, store).run(limit=args.limit))
+    from chirpwatcher.watcher import _print_stats
+    for b, cfg in birds:
+        with runtime.hold_bird(cfg.output_dir, "scan"):
+            store, parser = _open(cfg)
+            if args.redo_perch:
+                store.reset_t2()
+            t0 = time.time()
+            n = discover(cfg, store, parser)
+            print(f"[scan] {_who(cfg)}{n} new/changed files registered in {time.time() - t0:.1f}s")
+            _print_stats(Processor(cfg, store).run(limit=args.limit), _who(cfg))
+            if not args.no_report:
+                print(f"[report] {write_reports(cfg, store) / 'index.html'}")
+            store.close()
     if not args.no_report:
-        print(f"[report] {write_reports(cfg, store) / 'index.html'}")
+        _station_page(st)
 
 
 def cmd_watch(args):
-    cfg = _setup(args)
-    from chirpwatcher.pipeline import Processor, discover
-    from chirpwatcher.report import write_reports
-    out = cfg.output_dir
-    runtime.acquire_lock(out)
-    store, parser = _open(cfg)
-    proc = Processor(cfg, store)
-    w = cfg["watch"]
-    poll = float(w["poll_seconds"])
-    day_every = float(w["today_report_minutes"]) * 60
-    overview_every = float(w["overview_report_minutes"]) * 60
-    shift = int(cfg["report"]["day_start_hour"])
-    chunk = 100  # small chunks: new files never wait long behind a backlog
-
-    status = runtime.Status(out)
-    stop = lambda: runtime.stop_requested(out)  # noqa: E731
-    totals = {"files": 0, "errors": 0, "windows": 0, "busy_seconds": 0.0}
-
-    def on_file(i, n, path):
-        status.update(state="loading model" if i < 0 else "processing",
-                      current=Path(path).name if i >= 0 else path, chunk_progress=f"{max(i, 0)}/{n}")
-
-    print(f"[watch] watching {w['roots']} every {poll:.0f}s; Ctrl+C or the GUI to stop")
-    status.update(force=True, state="starting", config=str(cfg.path), roots=w["roots"],
-                  poll_seconds=poll, threads=cfg["resources"]["max_threads"])
-    write_reports(cfg, store)
-    last_day = last_overview = time.time()
-    since = _db_now(store)  # files updated after this need their day page rewritten
-    try:
-        while not stop():
-            status.update(state="scanning folders", current=None)
-            n = discover(cfg, store, parser)
-            if n:
-                print(f"[watch] {dt.datetime.now():%H:%M:%S} {n} new files")
-            status.update(force=True, last_scan=runtime._now(), new_files_last_scan=n,
-                          pending=len(store.pending(proc.perch_enabled)))
-            while not stop():
-                s = proc.run(limit=chunk, progress=False, should_stop=stop, on_file=on_file)
-                if s["files"]:
-                    _print_stats(s)
-                    for k in ("files", "errors", "windows"):
-                        totals[k] += s[k]
-                    totals["busy_seconds"] += s["seconds"]
-                    status.update(force=True, totals=totals, last_processed=runtime._now(),
-                                  pending=len(store.pending(proc.perch_enabled)),
-                                  model=getattr(proc.scorer, "tag", None),
-                                  device=getattr(proc.model, "device", None))
-                now = time.time()
-                if now - last_day >= day_every:
-                    days = _days_updated_since(store, since, shift)
-                    if days:
-                        status.update(force=True, state="writing reports", current=None)
-                        since = _db_now(store)
-                        overview = now - last_overview >= overview_every
-                        write_reports(cfg, store, only_days=days, overview=overview)
-                        print(f"[watch] {dt.datetime.now():%H:%M:%S} reports updated: "
-                              f"{', '.join(str(d) for d in sorted(days))}{' + overview' if overview else ''}")
-                        status.update(force=True, last_report=runtime._now())
-                        last_overview = now if overview else last_overview
-                    last_day = now
-                if s["files"] < chunk:
-                    break
-                n = discover(cfg, store, parser)  # pick up files that arrived during the backlog
-            status.update(force=True, state="idle", current=None, chunk_progress=None)
-            t_wake = time.time() + poll
-            while time.time() < t_wake and not stop():
-                time.sleep(0.5)
-        print("[watch] stop requested")
-    except KeyboardInterrupt:
-        print("\n[watch] interrupted")
-    finally:
-        status.update(force=True, state="stopping: writing reports", current=None)
-        write_reports(cfg, store)
-        status.update(force=True, state="stopped", stopped=runtime._now())
-        runtime.clear_stop(out)
-        runtime.release_lock(out)
-        print("[watch] stopped")
-
-
-def _db_now(store) -> str:
-    return store.con.execute("SELECT datetime('now','localtime')").fetchone()[0]
-
-
-def _days_updated_since(store, since: str, shift_hours: int) -> set:
-    rows = store.con.execute(
-        "SELECT DISTINCT date(rec_time, ?) FROM files WHERE updated_at >= ? AND rec_time IS NOT NULL",
-        (f"-{shift_hours} hours", since)).fetchall()
-    return {dt.date.fromisoformat(r[0]) for r in rows if r[0]}
-
-
-def cmd_rescore(args):
-    cfg = _setup(args)
-    from chirpwatcher.report import write_reports
-    from chirpwatcher.rescore import rescore
-    store, _ = _open(cfg)
-    t0 = time.time()
-    r = rescore(cfg, store)
-    print(f"[rescore] {r['files']} files re-scored with {r['method']} (threshold {r['threshold']}) in "
-          f"{time.time() - t0:.0f}s; {r['unscored']} without a reference; "
-          f"{r['no_embeddings']} without stored embeddings (need scan --redo-perch)")
-    print(f"[report] {write_reports(cfg, store) / 'index.html'}")
-
-
-def cmd_starter(args):
-    cfg = _setup(args)
-    from chirpwatcher.starter import starter_reference
-    store, _ = _open(cfg)
-    for r in starter_reference(cfg, store, args.source, args.clips, like=args.like, replace=args.replace):
-        if "skipped" in r:
-            print(f"[starter] {r['source']}: skipped, {r['skipped']}")
-            continue
-        lo, hi = r["sim_range"]
-        print(f"[starter] {r['source']}: {r['clips']} clips (similarity {lo:.2f}-{hi:.2f}) from "
-              f"{r['windows']} windows -> {r['folder']}")
-    print("Listen to the clips, delete the ones that are not song, then follow README.txt in each folder.")
-
-
-def cmd_gui(args):
-    from chirpwatcher.gui.main import main as gui_main
-    sys.exit(gui_main(args.config if Path(args.config).exists() else None))
+    path = _path(args)
+    st, _ = _setup(args, need_birds=False)
+    if not any(b.get("enabled", True) for b in st.birds):
+        sys.exit("No enabled birds in the station.")
+    if st.legacy is not None and not st.legacy["watch"]["roots"]:
+        sys.exit("No watch.roots configured.")
+    from chirpwatcher.watcher import watch
+    watch(path)
 
 
 def cmd_report(args):
-    cfg = _setup(args)
+    st, birds = _setup(args)
     from chirpwatcher.report import write_reports
-    store, _ = _open(cfg)
-    print(f"[report] {write_reports(cfg, store) / 'index.html'}")
+    for b, cfg in birds:
+        store, _ = _open(cfg)
+        print(f"[report] {_who(cfg)}{write_reports(cfg, store) / 'index.html'}")
+        store.close()
+    _station_page(st)
+
+
+def cmd_rescore(args):
+    st, birds = _setup(args)
+    from chirpwatcher.report import write_reports
+    from chirpwatcher.rescore import rescore
+    for b, cfg in birds:
+        with runtime.hold_bird(cfg.output_dir, "rescore"):
+            store, _ = _open(cfg)
+            t0 = time.time()
+            try:
+                r = rescore(cfg, store)
+            except SystemExit as e:
+                print(f"[rescore] {_who(cfg)}skipped: {e}")
+                continue
+            print(f"[rescore] {_who(cfg)}{r['files']} files re-scored with {r['method']} (threshold "
+                  f"{r['threshold']}) in {time.time() - t0:.0f}s; {r['unscored']} without a reference; "
+                  f"{r['no_embeddings']} without stored embeddings (need scan --redo-perch)")
+            print(f"[report] {write_reports(cfg, store) / 'index.html'}")
+            store.close()
+    _station_page(st)
 
 
 def cmd_rethreshold(args):
-    cfg = _setup(args)
+    st, birds = _setup(args)
     from chirpwatcher.report import _threshold, write_reports
-    store, _ = _open(cfg)
-    thr = args.threshold if args.threshold is not None else _threshold(cfg, store.files_df())
-    n = store.rethreshold(thr)
-    print(f"[rethreshold] {n} files re-flagged at song threshold {thr}")
-    if args.threshold is not None and cfg["song"].get("threshold") != args.threshold:
-        print(f"  note: set song.threshold: {args.threshold} in the config so new files use it too")
-    print(f"[report] {write_reports(cfg, store) / 'index.html'}")
+    for b, cfg in birds:
+        with runtime.hold_bird(cfg.output_dir, "rethreshold"):
+            store, _ = _open(cfg)
+            thr = args.threshold if args.threshold is not None else _threshold(cfg, store.files_df())
+            n = store.rethreshold(thr)
+            print(f"[rethreshold] {_who(cfg)}{n} files re-flagged at song threshold {thr}")
+            print(f"[report] {write_reports(cfg, store) / 'index.html'}")
+            store.close()
+        if args.threshold is not None and args.save and st.legacy is None:
+            b["threshold"] = args.threshold
+        elif args.threshold is not None and cfg["song"].get("threshold") != args.threshold:
+            where = (f"threshold: {args.threshold} for bird {b['name']} (or add --save)" if st.legacy is None
+                     else f"song.threshold: {args.threshold} in the config")
+            print(f"  note: set {where} so new files use it too")
+    if args.save and args.threshold is not None and st.legacy is None:
+        st.save()
+        print(f"[rethreshold] saved threshold {args.threshold} in {st.path}")
+    _station_page(st)
+
+
+def cmd_starter(args):
+    st, birds = _setup(args)
+    from chirpwatcher.starter import starter_reference
+    for b, cfg in birds:
+        with runtime.hold_bird(cfg.output_dir, "starter-reference"):
+            store, _ = _open(cfg)
+            for r in starter_reference(cfg, store, args.source, args.clips, like=args.like, replace=args.replace):
+                if "skipped" in r:
+                    print(f"[starter] {_who(cfg)}{r['source']}: skipped, {r['skipped']}")
+                    continue
+                lo, hi = r["sim_range"]
+                print(f"[starter] {_who(cfg)}{r['source']}: {r['clips']} clips (similarity {lo:.2f}-{hi:.2f}) "
+                      f"from {r['windows']} windows -> {r['folder']}")
+            store.close()
+    print("Listen to the clips, delete the ones that are not song, then follow README.txt in each folder.")
 
 
 def _clip_embeddings(cfg, model, folder: Path):
@@ -216,40 +192,44 @@ def cmd_train(args):
     Clips should be short (<= ~5 s) and contain only what their folder says;
     longer files are cut into 5 s windows that all inherit the folder label.
     """
-    cfg = _setup(args)
+    st, birds = _setup(args)
+    _, cfg = _one(st, birds, "train")
     import joblib
     import numpy as np
     from sklearn.linear_model import LogisticRegression
     from sklearn.model_selection import cross_val_score
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
-    from chirpwatcher.perch import PerchModel
+    from chirpwatcher.perch import shared_model
 
-    model = PerchModel(cfg["perch"]["model"], cfg["resources"]["device"])
-    X, y = [], []
-    for label, folders in ((1, args.song), (0, args.not_song)):
-        for f in folders:
-            e, nfiles = _clip_embeddings(cfg, model, Path(f))
-            print(f"[train] {'song' if label else 'not-song'}: {nfiles} files, {len(e)} windows from {f}")
-            X.append(e)
-            y.append(np.full(len(e), label))
-    X, y = np.concatenate(X), np.concatenate(y)
-    if len(set(y)) < 2:
-        sys.exit("Need examples of both classes.")
-    clf = make_pipeline(StandardScaler(), LogisticRegression(C=0.1, max_iter=2000, class_weight="balanced"))
-    k = min(5, int(min((y == 0).sum(), (y == 1).sum())))
-    if k >= 2:
-        acc = cross_val_score(clf, X, y, cv=k, scoring="balanced_accuracy")
-        print(f"[train] {k}-fold balanced accuracy: {acc.mean():.3f} +/- {acc.std():.3f}")
-    clf.fit(X, y)
-    cfg.head_path.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump(clf, cfg.head_path)
-    print(f"[train] saved {cfg.head_path}. Re-score existing files with: chirpwatcher scan -c ... --redo-perch")
+    with runtime.hold_bird(cfg.output_dir, "train"):
+        model = shared_model(cfg["perch"]["model"], cfg["resources"]["device"])
+        X, y = [], []
+        for label, folders in ((1, args.song), (0, args.not_song)):
+            for f in folders:
+                e, nfiles = _clip_embeddings(cfg, model, Path(f))
+                print(f"[train] {'song' if label else 'not-song'}: {nfiles} files, {len(e)} windows from {f}")
+                X.append(e)
+                y.append(np.full(len(e), label))
+        X, y = np.concatenate(X), np.concatenate(y)
+        if len(set(y)) < 2:
+            sys.exit("Need examples of both classes.")
+        clf = make_pipeline(StandardScaler(), LogisticRegression(C=0.1, max_iter=2000, class_weight="balanced"))
+        k = min(5, int(min((y == 0).sum(), (y == 1).sum())))
+        if k >= 2:
+            acc = cross_val_score(clf, X, y, cv=k, scoring="balanced_accuracy")
+            print(f"[train] {k}-fold balanced accuracy: {acc.mean():.3f} +/- {acc.std():.3f}")
+        clf.fit(X, y)
+        cfg.head_path.parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(clf, cfg.head_path)
+    bird = f" --bird {cfg.bird}" if cfg.bird else ""
+    print(f"[train] saved {cfg.head_path}. Re-score existing files with: chirpwatcher rescore{bird}")
 
 
 def cmd_sample(args):
     """Copy files for labelling into <out>/to_label, spread over the score range."""
-    cfg = _setup(args)
+    st, birds = _setup(args)
+    _, cfg = _one(st, birds, "sample")
     import numpy as np
     store, _ = _open(cfg)
     df = store.files_df()
@@ -264,13 +244,15 @@ def cmd_sample(args):
     for _, r in df.iloc[idx].iterrows():
         src = Path(r["path"])
         shutil.copy2(src, out / "to_label" / f"{r['song_score_max']:.2f}__{src.name}")
+    bird = f" --bird {cfg.bird}" if cfg.bird else ""
     print(f"[sample] copied {len(idx)} files to {out / 'to_label'}.\n"
           f"Move each into {out / 'song'} or {out / 'not_song'} (delete unclear ones), then run:\n"
-          f"  chirpwatcher train -c {args.config} --song {out / 'song'} --not-song {out / 'not_song'}")
+          f"  chirpwatcher train -c {_path(args)}{bird} --song {out / 'song'} --not-song {out / 'not_song'}")
 
 
 def cmd_benchmark(args):
-    cfg = _setup(args)
+    st, _ = _setup(args, need_birds=False)
+    cfg = st.base_config()
     import numpy as np
     from chirpwatcher.perch import PerchModel
     t0 = time.time()
@@ -288,40 +270,199 @@ def cmd_benchmark(args):
           f"-> {5 / per:.0f}x real time ({3600 / 5 * per:.1f} s per hour of audio)")
 
 
+def cmd_gui(args):
+    from chirpwatcher.gui.main import main as gui_main
+    p = _path(args)
+    sys.exit(gui_main(p if Path(p).exists() else None))
+
+
+# ------------------------------------------------------------------ birds --
+def _load_for_edit(args, create: bool = False) -> Station:
+    path = _path(args)
+    if not Path(path).exists():
+        if not create:
+            sys.exit(f"{path} not found.")
+        st = Station({"output_root": args.output_root or "chirpwatcher_output"}, path)
+        print(f"[station] new station {Path(path).resolve()} (output in {st.root_dir})")
+        return st
+    if not is_station_file(path):
+        sys.exit(f"{path} is a single-bird config, not a station. Start a station and import it:\n"
+                 f"  chirpwatcher add-bird -c station.yaml --from-config {path}")
+    return load_station(path)
+
+
+def cmd_birds(args):
+    path = _path(args)
+    if not Path(path).exists():
+        sys.exit(f"{path} not found.")
+    st = load_station(path)
+    from chirpwatcher.station_report import _age, bird_summary
+    out = st.root_dir
+    status = runtime.read_status(out) if runtime.running_watcher(out) else {}
+    live = status.get("birds") or {}
+    print(f"{'station' if st.legacy is None else 'config'} {st.path}  output {st.root_dir}  watcher: "
+          f"{'running' if status else 'not running'}")
+    rows = [("bird", "on", "species", "thr", "song today", "first song", "newest file", "waiting", "watcher",
+             "folder")]
+    for b in st.birds:
+        cfg = st.config_for(b)
+        s = bird_summary(cfg)
+        sp = b.get("species") or ", ".join(cfg["perch"]["target_labels"])
+        thr = cfg["song"].get("threshold")
+        rows.append((b["name"], "yes" if b.get("enabled", True) else "no",
+                     ", ".join(sp) if isinstance(sp, list) else str(sp),
+                     "-" if thr is None else f"{thr:g}", f"{s['song_sec_today'] / 60:.1f} min",
+                     (s["first_song"] or "-")[11:16] or "-", _age(s["newest_mtime"])[0], str(s["pending"]),
+                     (live.get(b["name"]) or {}).get("state", "-"), "; ".join(cfg["watch"]["roots"])))
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print("  ".join(v.ljust(w) for v, w in zip(r, widths)).rstrip())
+
+
+def _bird_args(b: dict, args):
+    if getattr(args, "root", None):
+        b.pop("roots", None)
+        b.pop("root", None)
+        if len(args.root) == 1:
+            b["root"] = args.root[0]
+        else:
+            b["roots"] = args.root
+    if getattr(args, "species", None):
+        b["species"] = args.species
+    if getattr(args, "reference", None) is not None:
+        b["reference"] = args.reference
+    if getattr(args, "threshold", None) is not None:
+        b["threshold"] = None if args.threshold < 0 else args.threshold
+    if getattr(args, "output", None):
+        b["output"] = args.output
+    if getattr(args, "enable", False):
+        b["enabled"] = True
+    if getattr(args, "disable", False):
+        b["enabled"] = False
+
+
+def cmd_add_bird(args):
+    st = _load_for_edit(args, create=True)
+    if args.from_config:
+        if args.name and len(args.from_config) > 1:
+            sys.exit("--name works with a single --from-config file")
+        for f in args.from_config:
+            b = bird_from_config(f, st, args.name)
+            _bird_args(b, args)
+            st.add(b)
+            print(f"[station] added {b['name']} from {f} (keeps its output folder {b["output"]})")
+    else:
+        if not (args.name and args.root):
+            sys.exit("add-bird needs --name and --root (or --from-config)")
+        b = {"name": args.name}
+        _bird_args(b, args)
+        if not b.get("species"):
+            print("[station] note: no --species; using the station default "
+                  f"({', '.join(st.base_config()['perch']['target_labels'])})")
+        st.add(b)
+        print(f"[station] added {b['name']} -> output {st.bird_dir(b)}")
+    for b in st.birds:
+        for lab in species_labels(b.get("species")):
+            if " " not in lab:
+                print(f"[station] warning: species {lab!r} of {b['name']} is not a known name or a Perch "
+                      f"class (e.g. 'zebra finch' or 'Taeniopygia guttata')")
+    st.save()
+    print(f"[station] saved {st.path}. A running watcher picks the change up at its next check.")
+
+
+def cmd_edit_bird(args):
+    st = _load_for_edit(args)
+    try:
+        b = st.get(args.name)
+    except KeyError:
+        sys.exit(f"No bird {args.name!r}; this station has {st.names()}")
+    _bird_args(b, args)
+    st.save()
+    print(f"[station] {args.name} updated in {st.path}")
+    if getattr(args, "reference", None) is not None or args.threshold is not None:
+        print(f"  re-score its existing files with: chirpwatcher rescore --bird {args.name}")
+
+
+def cmd_remove_bird(args):
+    st = _load_for_edit(args)
+    if args.name not in st.names():
+        sys.exit(f"No bird {args.name!r}; this station has {st.names()}")
+    d = st.bird_dir(st.get(args.name))
+    st.remove(args.name)
+    st.save()
+    print(f"[station] removed {args.name} from {st.path}; its data stays in {d}")
+
+
+# ------------------------------------------------------------------- main --
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="chirpwatcher", description=__doc__)
+    ap = argparse.ArgumentParser(prog="chirpwatcher", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    def add(name, fn, help_):
+    def add(name, fn, help_, birds=True):
         p = sub.add_parser(name, help=help_)
-        p.add_argument("-c", "--config", default="config.yaml")
+        p.add_argument("-c", "--config", default=None,
+                       help="station or config file (default: station.yaml, else config.yaml)")
+        if birds:
+            p.add_argument("--bird", action="append", default=None,
+                           help="bird name(s); repeat or comma-separate (default: all enabled birds)")
         p.set_defaults(fn=fn)
         return p
 
     p = add("scan", cmd_scan, "process everything new once, then write reports")
-    p.add_argument("--limit", type=int, default=None, help="process at most N files")
+    p.add_argument("--limit", type=int, default=None, help="process at most N files per bird")
     p.add_argument("--no-report", action="store_true")
     p.add_argument("--redo-perch", action="store_true", help="re-run Perch scoring on all files")
-    add("watch", cmd_watch, "keep watching the folders and update reports")
+    add("watch", cmd_watch, "keep watching every enabled bird and update reports", birds=False)
     add("report", cmd_report, "rewrite the HTML reports from the database")
     add("rescore", cmd_rescore, "re-score song from stored embeddings after changing references (no Perch run)")
     p = add("rethreshold", cmd_rethreshold, "re-flag song files from stored scores (fast, no Perch)")
     p.add_argument("--threshold", type=float, default=None, help="default: config / method default")
-    p = add("train", cmd_train, "train a song/not-song head from labelled folders")
+    p.add_argument("--save", action="store_true", help="also store the threshold in the bird's station entry")
+    p = add("train", cmd_train, "train a song/not-song head from labelled folders (one bird)")
     p.add_argument("--song", nargs="+", required=True)
     p.add_argument("--not-song", nargs="+", required=True)
-    p = add("sample", cmd_sample, "copy files to label, spread over the song-score range")
+    p = add("sample", cmd_sample, "copy files to label, spread over the song-score range (one bird)")
     p.add_argument("--n", type=int, default=100)
     p.add_argument("--out", default="labels")
-    p = add("benchmark", cmd_benchmark, "time Perch inference on this machine")
+    p = add("benchmark", cmd_benchmark, "time Perch inference on this machine", birds=False)
     p.add_argument("--windows", type=int, default=128)
     p = add("starter-reference", cmd_starter,
             "for a bird without reference songs: export its most song-like clips to review")
-    p.add_argument("--source", default=None, help="bird/box id (default: every bird)")
+    p.add_argument("--source", default=None, help="bird/box id inside the bird's data (default: all)")
     p.add_argument("--clips", type=int, default=40)
     p.add_argument("--like", nargs="+", default=None, help="song example file(s)/folder(s) to seed from")
     p.add_argument("--replace", action="store_true", help="overwrite an existing clips folder")
-    add("gui", cmd_gui, "open the control panel (settings, watcher control, tools)")
+    add("gui", cmd_gui, "open the control panel (birds, settings, watcher, tools)", birds=False)
+
+    add("birds", cmd_birds, "list the station's birds with today's status", birds=False)
+
+    def bird_opts(p, new: bool):
+        p.add_argument("--root", nargs="+", default=None, help="recordings folder(s)")
+        p.add_argument("--species", default=None,
+                       help=f"one of {', '.join(repr(s) for s in SPECIES)} or a Perch class name")
+        p.add_argument("--reference", nargs="*", default=None, help="folder(s)/file(s) of this bird's song")
+        p.add_argument("--threshold", type=float, default=None, help="song threshold (negative: method default)")
+        p.add_argument("--output", default=None, help="output folder (default: <output_root>/<name>)")
+        if new:
+            p.add_argument("--disable", action="store_true", help="add it switched off")
+        else:
+            g = p.add_mutually_exclusive_group()
+            g.add_argument("--enable", action="store_true")
+            g.add_argument("--disable", action="store_true")
+
+    p = add("add-bird", cmd_add_bird, "add a bird to the station (creates the station file if needed)", birds=False)
+    p.add_argument("--name", default=None)
+    p.add_argument("--from-config", nargs="+", default=None, metavar="CONFIG",
+                   help="import old single-bird config(s); keeps their output folders")
+    p.add_argument("--output-root", default=None, help="for a new station: where birds' output goes")
+    bird_opts(p, new=True)
+    p = add("edit-bird", cmd_edit_bird, "change a bird's folder, species, reference, threshold, on/off",
+            birds=False)
+    p.add_argument("name")
+    bird_opts(p, new=False)
+    p = add("remove-bird", cmd_remove_bird, "remove a bird from the station (its data is kept)", birds=False)
+    p.add_argument("name")
 
     args = ap.parse_args(argv)
     args.fn(args)
