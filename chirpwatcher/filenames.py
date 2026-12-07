@@ -105,6 +105,13 @@ class FilenameParser:
             return rel.parts[0] if rel.parts else root.name
         return parent.name
 
+    def _root_source(self, path: Path) -> str:
+        parent = path.parent.resolve()
+        for root in self.roots:
+            if parent == root or root in parent.parents:
+                return root.name
+        return parent.name
+
     def parse(self, path: str | Path) -> ParsedName | None:
         path = Path(path)
         stem = path.stem
@@ -127,12 +134,16 @@ class FilenameParser:
             if not self.fallback_to_mtime:
                 return None
             t = dt.datetime.fromtimestamp(path.stat().st_mtime)
-            return ParsedName(t, self._folder_source(path), "mtime")
+            src = self._root_source(path) if self.source_mode == "root" else self._folder_source(path)
+            return ParsedName(t, src, "mtime")
 
         t, tokens, fmt = result
         mode = self.source_mode
         if mode == "folder":
             source = self._folder_source(path)
+        elif mode == "root":
+            # One watch root per bird: the root folder's name is the bird.
+            source = self._root_source(path)
         elif mode == "suffix":
             source = tokens.get("suffix") or self._folder_source(path)
         elif mode in ("prefix", "regex"):

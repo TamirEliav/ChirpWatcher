@@ -21,7 +21,9 @@ filenames:
   format: auto
   regex: null
   datetime_format: null        # strptime format when the regex has a (?P<datetime>...) group
-  source: auto                 # bird/box id from: auto | prefix | suffix | folder | regex
+  source: auto                 # bird/box id from: auto | prefix | suffix | folder | root | regex
+                               #   folder = first folder below the watch root (root/<bird>/...)
+                               #   root   = the watch root's own name (one root per bird, any subfolders)
   fallback_to_mtime: true      # unparseable names: use the file's modified time
 
 output_dir: output             # database, reports, embeddings, trained models

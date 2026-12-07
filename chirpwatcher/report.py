@@ -38,6 +38,7 @@ body { margin:0; background:var(--bg); color:var(--fg);
 main { max-width:1200px; margin:0 auto; padding:20px 16px 60px; }
 h1 { font-size:22px; margin:0 0 4px; } h2 { font-size:17px; margin:28px 0 8px; }
 .sub { color:var(--muted); margin-bottom:16px; }
+.warn { border:1px solid #d9a400; background:rgba(217,164,0,.12); border-radius:8px; padding:8px 12px; margin:10px 0; }
 nav a { margin-right:14px; color:var(--accent); text-decoration:none; }
 .cards { display:grid; grid-template-columns:repeat(auto-fill,minmax(170px,1fr)); gap:10px; margin:14px 0; }
 .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
@@ -142,6 +143,15 @@ def _summary_table(df: pd.DataFrame, link_days: bool = False) -> str:
 
 
 # ------------------------------------------------------------------ daily --
+def _zero_shot_note(model_tags: str) -> str:
+    if "+zs" not in model_tags:
+        return ""
+    return ('<div class="warn"><b>"Song" here is Perch&#39;s zero-shot species score:</b> it counts any '
+            "vocalisation of the species, calls included (for finches it scores calls higher than song). "
+            "For real song detection make starter reference clips for each bird (GUI: Tools &gt; "
+            '"Make starter reference clips", or <code>chirpwatcher starter-reference</code>).</div>')
+
+
 def daily_page(df_day: pd.DataFrame, day: dt.date, days: list, cfg, model_tags: str) -> str:
     sources = sorted(df_day["source"].astype(str).unique())
     song = df_day[df_day["status"] == "song"]
@@ -151,7 +161,8 @@ def daily_page(df_day: pd.DataFrame, day: dt.date, days: list, cfg, model_tags: 
     next_l = f'<a href="{days[i + 1]}.html">{days[i + 1]} &rarr;</a>' if i + 1 < len(days) else ""
     parts = [f'<nav><a href="index.html">Overview</a>{prev_l}{next_l}</nav>',
              f"<h1>{day} &middot; {html.escape(', '.join(sources))}</h1>",
-             f'<div class="sub">Generated {dt.datetime.now():%Y-%m-%d %H:%M} &middot; model: {html.escape(model_tags)}</div>']
+             f'<div class="sub">Generated {dt.datetime.now():%Y-%m-%d %H:%M} &middot; model: {html.escape(model_tags)}</div>',
+             _zero_shot_note(model_tags)]
 
     analysed = int((df_day["t2_done"] == 1).sum())
     calls = int((df_day["status"] == "calls only").sum())
@@ -238,7 +249,7 @@ def overview_page(df: pd.DataFrame, cfg, model_tags: str) -> str:
     parts = [f"<h1>ChirpWatcher overview</h1>",
              f'<div class="sub">{days[0]} &ndash; {days[-1]} &middot; {len(days)} days &middot; '
              f"{html.escape(', '.join(sources))} &middot; generated {dt.datetime.now():%Y-%m-%d %H:%M} "
-             f"&middot; model: {html.escape(model_tags)}</div>"]
+             f"&middot; model: {html.escape(model_tags)}</div>", _zero_shot_note(model_tags)]
     parts.append(_cards([
         ("files", f"{len(df):,}"), ("recorded", _fmt_min(df["duration"].sum())),
         ("song files", f"{len(song):,}"), ("song time (vocal)", _fmt_min(song["song_sec"].sum())),

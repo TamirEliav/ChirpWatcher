@@ -515,6 +515,12 @@ class ToolsTab(QWidget):
             ["rethreshold", "--threshold", f"{self.thr.value():.3f}"]),
             tip="Uses stored scores, no Perch run. Also set the threshold in Settings for new files."), 1, 2)
         al.addWidget(button("Measure Perch speed", lambda: self.run(["benchmark"])), 2, 0)
+        al.addWidget(button("Re-score song from stored embeddings", lambda: self.run(["rescore"]), True,
+                            "After changing reference songs or the song method. Fast: no Perch run."), 2, 1)
+        al.addWidget(button("Make starter reference clips", lambda: self.run(["starter-reference"]),
+                            tip="For birds without reference songs: writes each bird's most song-like 5 s "
+                                "clips to output/starter_reference/<bird>. Review them, delete non-song, "
+                                "then add the folder under Song > reference per bird."), 2, 2)
 
         lab = QGroupBox("Train a song detector from labelled examples (optional)")
         ll = QGridLayout(lab)

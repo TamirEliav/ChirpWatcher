@@ -56,7 +56,7 @@ SECTIONS = [
     ("Filenames", False, [
         ("filenames.format", "Format", "choice", ["auto", "chirp", "sap", "regex"],
          "Check how names are parsed on the Filenames tab."),
-        ("filenames.source", "Bird/box id from", "choice", ["auto", "prefix", "suffix", "folder", "regex"], ""),
+        ("filenames.source", "Bird/box id from", "choice", ["auto", "prefix", "suffix", "folder", "root", "regex"], ""),
         ("filenames.regex", "Custom regex", "str", None,
          "Named groups: (?P<datetime>...) or year month day hour minute second [ms]; optional (?P<source>...)."),
         ("filenames.datetime_format", "Datetime format (strptime)", "str", None, "e.g. %Y%m%d_%H%M%S"),

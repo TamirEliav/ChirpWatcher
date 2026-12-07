@@ -44,6 +44,7 @@ def discover(cfg, store: Store, parser: FilenameParser) -> int:
     settle_before = now - float(cfg["watch"]["settle_seconds"])
     grace = float(cfg["watch"].get("invalid_grace_seconds", 600))
     rows = []
+    total = 0
     for e in iter_audio_files(cfg):
         try:
             st = e.stat()
@@ -75,11 +76,12 @@ def discover(cfg, store: Store, parser: FilenameParser) -> int:
                 continue  # probably still being written by a non-atomic recorder: retry next poll
             row["error"] = f"{type(err).__name__}: {err}"
         rows.append(row)
+        total += 1
         if len(rows) >= 2000:
             store.upsert_meta(rows)
             rows = []
     store.upsert_meta(rows)
-    return len(rows)
+    return total
 
 
 # ------------------------------------------------------------- tiers 1+2 --

@@ -55,6 +55,8 @@ chirpwatcher scan -c config.yaml        # process everything once + write report
 chirpwatcher watch -c config.yaml       # keep watching for new files
 chirpwatcher report -c config.yaml      # rewrite reports from the database
 chirpwatcher benchmark -c config.yaml   # how fast is Perch on this PC?
+chirpwatcher rescore -c config.yaml     # re-score song from stored embeddings after changing references
+chirpwatcher starter-reference -c config.yaml   # clips to review for birds without reference songs
 ```
 
 `python -m chirpwatcher ...` works too.
@@ -100,7 +102,43 @@ Every analysed window gets two scores:
   chirpwatcher train -c config.yaml --song labels/song --not-song labels/not_song
   chirpwatcher scan -c config.yaml --redo-perch   # re-score everything with the new head
   ```
-  * **zero_shot**: the vocal score used as the song score. Not a song detector; only a fallback.
+  * **zero_shot**: the vocal score used as the song score. Not a song detector (for zebra and
+    Bengalese finches it scores calls higher than song); only a fallback.
+
+### A bird whose songs you do not have yet
+
+```powershell
+chirpwatcher starter-reference -c config.yaml                  # every bird, or --source <bird>
+chirpwatcher starter-reference -c config.yaml --source NG_152 --like path/to/one_song.wav
+```
+
+This picks the bird's own most song-like 5 s clips from what has already been analysed
+and writes them to `output/starter_reference/<bird>/` (GUI: Tools > "Make starter
+reference clips"). Listen to them, delete anything that is not song, point
+`song.reference.by_source` at the folder and run `chirpwatcher rescore` (seconds). Nothing
+is scored with these clips until you do. By default it seeds from the windows with the most
+bird sound; with `--like` it seeds from windows similar to example recordings you give.
+
+What to expect, from a test on 2 zebra finches, 2 Bengalese finches and 2 nightingales:
+
+* **Adult zebra / Bengalese finch**: the starter clips were all song. With them as the
+  reference, song and calls separate cleanly (song 0.7-1.0, calls below 0.45).
+* **Another bird's song as the reference** (same species, e.g. `reference.default`):
+  generalises well, but on a lower scale. Song still separates cleanly from everything
+  else (median 0.52-0.64 on song vs 0.06-0.19 on the rest), but at the default 0.5
+  threshold 12-34% of the song is missed. Around 0.4 it agrees with the bird's own
+  reference at 88-100% recall and 86-100% precision (tested on ZF, BF and nightingale
+  pairs). Fine for a bird's first days; switch to its own clips once you have them.
+* **Juveniles** (plastic song/subsong): no stable song to compare with, so the reference
+  methods do not apply. An adult's song scores them ~0.2. Use the vocal score and
+  sound time (the "calls only" column, i.e. any vocalisation) to follow how much they
+  vocalise; with the tutor's song as the reference, the song score over days becomes a
+  rough learning curve.
+* **Nightingales**: Perch's zero-shot score is ~1 for every window (noise included), so
+  it carries no information for them, and their song is too varied for a seed from bird
+  sound alone (it locks onto the commonest call). Use `--like` with one or two of the
+  bird's songs. Their varied song also scores 0.4-0.5 against one average, so song minutes
+  at 0.5 are a lower bound; `rethreshold --threshold 0.4` counts more of it.
 
 Night-time playbacks of song are detected as song (they are song). Exclude them by
 time of day when reading the reports.
@@ -115,6 +153,10 @@ so it approximates vocal time rather than counting whole 5 s windows.
 * Anything else: set `filenames.format: regex` with named groups, e.g.
   `(?P<source>[^_]+)_(?P<datetime>\d{8}_\d{6})` plus `datetime_format: "%Y%m%d_%H%M%S"`,
   or `year month day hour minute second [ms]` groups.
+* Bird id (`filenames.source`): `auto` takes it from the filename. If the names are
+  inconsistent, keep one folder per bird and use `folder` (watch root `.../birds`, bird =
+  the first folder below it) or `root` (one watch root per bird, e.g. `.../ZF_26251`, with
+  any day subfolders below it).
 
 ## CPU / GPU
 

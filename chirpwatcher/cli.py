@@ -19,7 +19,7 @@ def _setup(args):
     resources.apply(cfg)  # before numpy/TensorFlow start their thread pools
     if not cfg["watch"]["roots"] and args.cmd in ("scan", "watch"):
         sys.exit("No watch.roots configured.")
-    if args.cmd in ("scan", "train") or getattr(args, "redo_perch", False):
+    if args.cmd in ("scan", "train", "rescore") or getattr(args, "redo_perch", False):
         pid = runtime.running_watcher(cfg.output_dir)
         if pid:
             sys.exit(f"A watcher (PID {pid}) is running on {cfg.output_dir}; stop it first.")
@@ -142,6 +142,33 @@ def _days_updated_since(store, since: str, shift_hours: int) -> set:
         "SELECT DISTINCT date(rec_time, ?) FROM files WHERE updated_at >= ? AND rec_time IS NOT NULL",
         (f"-{shift_hours} hours", since)).fetchall()
     return {dt.date.fromisoformat(r[0]) for r in rows if r[0]}
+
+
+def cmd_rescore(args):
+    cfg = _setup(args)
+    from chirpwatcher.report import write_reports
+    from chirpwatcher.rescore import rescore
+    store, _ = _open(cfg)
+    t0 = time.time()
+    r = rescore(cfg, store)
+    print(f"[rescore] {r['files']} files re-scored with {r['method']} (threshold {r['threshold']}) in "
+          f"{time.time() - t0:.0f}s; {r['unscored']} without a reference; "
+          f"{r['no_embeddings']} without stored embeddings (need scan --redo-perch)")
+    print(f"[report] {write_reports(cfg, store) / 'index.html'}")
+
+
+def cmd_starter(args):
+    cfg = _setup(args)
+    from chirpwatcher.starter import starter_reference
+    store, _ = _open(cfg)
+    for r in starter_reference(cfg, store, args.source, args.clips, like=args.like, replace=args.replace):
+        if "skipped" in r:
+            print(f"[starter] {r['source']}: skipped, {r['skipped']}")
+            continue
+        lo, hi = r["sim_range"]
+        print(f"[starter] {r['source']}: {r['clips']} clips (similarity {lo:.2f}-{hi:.2f}) from "
+              f"{r['windows']} windows -> {r['folder']}")
+    print("Listen to the clips, delete the ones that are not song, then follow README.txt in each folder.")
 
 
 def cmd_gui(args):
@@ -277,6 +304,7 @@ def main(argv=None):
     p.add_argument("--redo-perch", action="store_true", help="re-run Perch scoring on all files")
     add("watch", cmd_watch, "keep watching the folders and update reports")
     add("report", cmd_report, "rewrite the HTML reports from the database")
+    add("rescore", cmd_rescore, "re-score song from stored embeddings after changing references (no Perch run)")
     p = add("rethreshold", cmd_rethreshold, "re-flag song files from stored scores (fast, no Perch)")
     p.add_argument("--threshold", type=float, default=None, help="default: config / method default")
     p = add("train", cmd_train, "train a song/not-song head from labelled folders")
@@ -287,6 +315,12 @@ def main(argv=None):
     p.add_argument("--out", default="labels")
     p = add("benchmark", cmd_benchmark, "time Perch inference on this machine")
     p.add_argument("--windows", type=int, default=128)
+    p = add("starter-reference", cmd_starter,
+            "for a bird without reference songs: export its most song-like clips to review")
+    p.add_argument("--source", default=None, help="bird/box id (default: every bird)")
+    p.add_argument("--clips", type=int, default=40)
+    p.add_argument("--like", nargs="+", default=None, help="song example file(s)/folder(s) to seed from")
+    p.add_argument("--replace", action="store_true", help="overwrite an existing clips folder")
     add("gui", cmd_gui, "open the control panel (settings, watcher control, tools)")
 
     args = ap.parse_args(argv)

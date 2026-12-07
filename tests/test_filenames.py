@@ -76,3 +76,14 @@ def test_unparseable_falls_back_to_mtime(tmp_path):
     p = FilenameParser({"format": "auto"}, roots=[str(tmp_path)]).parse(f)
     assert p.fmt == "mtime"
     assert p.source == "bird7"
+
+
+def test_root_source_names_bird_after_watch_root(tmp_path):
+    root = tmp_path / "ZF_26251"
+    f = root / "rec_day_5" / "1777588535687_20260501_003535_687_x.wav"
+    f.parent.mkdir(parents=True)
+    f.write_bytes(b"")
+    folder = FilenameParser({"source": "folder"}, [str(root)]).parse(f)
+    rooted = FilenameParser({"source": "root"}, [str(root)]).parse(f)
+    assert folder.source == "rec_day_5"
+    assert rooted.source == "ZF_26251"
