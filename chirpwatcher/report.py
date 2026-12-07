@@ -195,9 +195,9 @@ DAYS_JS = r"""
 """
 
 # ------------------------------------------------ spectrograms in the page --
-# A page opened from disk may not read files by path, so the user picks the recordings folder
-# once (remembered per bird where the browser allows it); the page then reads the WAV files
-# itself, draws spectrograms and plays them. Nothing is stored next to the reports.
+# The page reads the recordings itself (from where they were analysed when the browser allows
+# it, else from a folder the user allowed once), draws spectrograms and plays them. Nothing is
+# stored next to the reports except the list of plotted recordings.
 SPEC_CSS = """
 #cwpop { position:fixed; z-index:20; display:none; pointer-events:none; background:var(--card);
          border:1px solid var(--line); border-radius:6px; padding:4px 6px; box-shadow:0 4px 14px rgba(0,0,0,.25); }
@@ -237,15 +237,32 @@ SPEC_JS = r"""
         const k = prev.indexOf(':');
         out.push({root: +prev.slice(0, k), rel: prev.slice(k + 1)});
       }
-      ok({list: out, roots: d.roots.map(r => r.split('/').filter(x => x && !/:$/.test(x)))});
+      ok({list: out, rootPaths: d.roots, relRoots: d.rel_roots || [],
+          roots: d.roots.map(r => r.split('/').filter(x => x && !/:$/.test(x)))});
     };
     s.onerror = () => bad(new Error('recordings.js is missing; rebuild the report'));
     document.head.appendChild(s);
   }));
+  const enc = p => p.split('/').map(encodeURIComponent).join('/');
+  // Where the recording was when it was analysed, as a URL this page can use.
+  function originalURL(L, e) {
+    if (location.protocol === 'file:') {
+      const root = L.rootPaths[e.root];
+      if (!root) return null;
+      const full = e.rel ? root + '/' + e.rel : root;
+      return 'file://' + (full.startsWith('/') ? '' : '/') + enc(full).replace(/^([A-Za-z])%3A/, '$1:');
+    }
+    const rr = L.relRoots[e.root];
+    return rr ? enc(rr) + (e.rel ? '/' + enc(e.rel) : '') : null;
+  }
 
-  // ---- the recordings folder: a folder handle (Chrome, Edge; remembered) or a picked file list
-  let folder = null;
-  const KEY = 'dir:' + CW_BIRD;
+  // ---- reading recordings. First from where they were analysed. A page opened from disk is
+  // usually not allowed to read files by their path, though (only to play them): then from
+  // folders the user allowed once (Chrome, Edge: remembered, shared by every bird's reports)
+  // or picked for this visit (other browsers).
+  let direct = null;                 // null: not tried yet; false: this page may not read by path
+  let folders = [];                  // [{name, h}] (folder handles) or [{name, map}] (picked files)
+  const KEY = 'folders';
   const idb = (mode, fn) => new Promise((ok, bad) => {
     const r = indexedDB.open('chirpwatcher', 1);
     r.onupgradeneeded = () => r.result.createObjectStore('folders');
@@ -257,29 +274,37 @@ SPEC_JS = r"""
   });
   const showFolder = () => {
     dirBox.hidden = false;
-    dirName.textContent = folder ? folder.name : 'not chosen';
-    pickBtn.textContent = folder ? 'change\u2026' : 'choose folder\u2026';
+    const names = [direct ? 'where they were analysed' : null].concat(folders.map(f => '"' + f.name + '"')).filter(Boolean);
+    dirName.textContent = names.length ? names.join(', ') : 'not readable yet';
+    pickBtn.textContent = folders.length ? 'add folder\u2026' : 'allow folder\u2026';
   };
   async function restore() {
-    if (folder || !window.showDirectoryPicker) return;
-    let h = null;
-    try { h = await idb('readonly', st => st.get(KEY)); } catch (e) { return; }
-    if (!h) return;
-    let p = await h.queryPermission({mode: 'read'});
-    if (p === 'prompt') { try { p = await h.requestPermission({mode: 'read'}); } catch (e) { /* needs a click */ } }
-    if (p === 'granted') folder = {name: h.name, h};
+    if (folders.length || !window.showDirectoryPicker) return;
+    let hs = [];
+    try { hs = (await idb('readonly', st => st.get(KEY))) || []; } catch (e) { return; }
+    for (const h of hs) {
+      let p = await h.queryPermission({mode: 'read'});
+      if (p === 'prompt') { try { p = await h.requestPermission({mode: 'read'}); } catch (e) { /* needs a click */ } }
+      if (p === 'granted') folders.push({name: h.name, h});
+    }
+  }
+  async function remember(h) {
+    try {
+      const hs = (await idb('readonly', st => st.get(KEY))) || [];
+      const keep = [h];
+      for (const o of hs) if (!(await o.isSameEntry(h))) keep.push(o);
+      await idb('readwrite', st => st.put(keep.slice(0, 8), KEY));
+    } catch (e) { /* not remembered */ }
   }
   async function pick() {
-    const list = await loadList().catch(() => null);
-    const hint = list && list.roots[0] ? list.roots[0].join('/') : '';
     let h = null;
     if (window.showDirectoryPicker) {
       try { h = await showDirectoryPicker({id: 'chirpwatcher', mode: 'read'}); }
       catch (e) { if (e.name === 'AbortError') throw e; }  // refused here: use the file input below
     }
     if (h) {
-      folder = {name: h.name, h};
-      try { await idb('readwrite', st => st.put(h, KEY)); } catch (e) { /* not remembered */ }
+      folders.unshift({name: h.name, h});
+      await remember(h);
     } else {  // Firefox, Safari: pick the folder for this visit (all its files are listed once)
       const inp = document.createElement('input');
       inp.type = 'file'; inp.webkitdirectory = true;
@@ -291,47 +316,484 @@ SPEC_JS = r"""
         name = parts[0];
         map.set(parts.slice(1).join('/').toLowerCase(), f);
       }
-      folder = {name, map};
+      folders.unshift({name, map});
     }
     showFolder();
     msg.textContent = '';
-    if (hint) console.log('[chirpwatcher] recordings were analysed in', hint);
   }
-  window.cwUseFolder = f => { folder = f.map ? f : {name: f.name, h: f}; showFolder(); msg.textContent = ''; };  // tests
+  window.cwUseFolder = f => { folders.unshift(f.map ? f : {name: f.name, h: f}); showFolder(); msg.textContent = ''; };
   pickBtn.addEventListener('click', () => pick().catch(e => { if (e.name !== 'AbortError') msg.textContent = e.message; }));
 
-  // Where a recording is now: its path below the folder it was analysed in, under the picked
-  // folder; the picked folder may be that folder itself, one above it, or one below it.
-  let learned = null;
-  async function openFile(i) {
-    const L = await loadList(), e = L.list[i];
-    if (!e) throw new Error('not in this page\'s list (rebuild the report)');
-    if (!folder) throw new Error('choose the recordings folder first');
+  async function fromOriginal(L, e) {
+    if (direct === false) return null;
+    const url = originalURL(L, e);
+    if (!url) return null;
+    try {
+      const r = await fetch(url);
+      if (!r.ok) { if (direct === null && r.status !== 404) direct = false; return null; }
+      direct = true;
+      return new File([await r.blob()], e.rel.split('/').pop());
+    } catch (err) {
+      direct = false;  // the browser does not let this page read files by path
+      return null;
+    }
+  }
+  // In a folder the user allowed: the path below the folder it was analysed in; the allowed
+  // folder may be that folder itself, one above it (e.g. the whole data folder), or one below.
+  async function fromFolders(L, e) {
     const rel = e.rel.split('/'), root = L.roots[e.root] || [];
-    const tries = [rel];
-    for (let k = root.length - 1; k >= 0; k--) tries.push(root.slice(k).concat(rel));
-    for (let k = 1; k < rel.length; k++) tries.push(rel.slice(k));
-    if (learned) tries.unshift(learned(rel, root));
-    for (const t of tries) {
-      const f = await lookup(t);
-      if (f) {
-        const n = t.length - rel.length;  // >0: folders above, <0: folders dropped
-        learned = (r, ro) => n >= 0 ? ro.slice(ro.length - n).concat(r) : r.slice(-n);
-        return f;
+    for (const f of folders) {
+      const tries = [rel];
+      for (let k = root.length - 1; k >= 0; k--) tries.push(root.slice(k).concat(rel));
+      for (let k = 1; k < rel.length; k++) tries.push(rel.slice(k));
+      if (f.learned) tries.unshift(f.learned(rel, root));
+      for (const t of tries) {
+        const file = await lookup(f, t);
+        if (file) {
+          const n = t.length - rel.length;  // >0: folders above, <0: folders dropped
+          f.learned = (r, ro) => n >= 0 ? ro.slice(ro.length - n).concat(r) : r.slice(-n);
+          return file;
+        }
       }
     }
-    throw new Error('not found in "' + folder.name + '": ' + (root.length ? root[root.length - 1] + '/' : '') + e.rel +
-                    '. Choose the folder holding ' + (root.length ? '"' + root[root.length - 1] + '"' : 'the recordings') + '.');
+    return null;
   }
-  async function lookup(parts) {
+  async function lookup(f, parts) {
     if (!parts.length) return null;
-    if (folder.map) return folder.map.get(parts.join('/').toLowerCase()) || null;
+    if (f.map) return f.map.get(parts.join('/').toLowerCase()) || null;
     try {
-      let d = folder.h;
+      let d = f.h;
       for (const p of parts.slice(0, -1)) d = await d.getDirectoryHandle(p);
       return await (await d.getFileHandle(parts[parts.length - 1])).getFile();
     } catch (err) { return null; }
   }
+
+  // ---- recordings inside .7z / .zip archives: read in place, only the wanted file is fetched
+  // and decompressed (a non-solid 7z keeps each file in its own block).
+  const ARC = /\.(7z|zip)$/i;
+  function splitArc(L, e) {
+    const rel = e.rel ? e.rel.split('/') : [], k = rel.findIndex(p => ARC.test(p));
+    if (k >= 0) return {arc: {root: e.root, rel: rel.slice(0, k + 1).join('/')}, member: rel.slice(k + 1).join('/')};
+    if (ARC.test(L.rootPaths[e.root] || '')) return {arc: {root: e.root, rel: ''}, member: e.rel};
+    return null;
+  }
+  const fileSource = f => ({size: f.size, read: async (o, n) => new Uint8Array(await f.slice(o, o + n).arrayBuffer())});
+  async function urlSource(url) {  // a web server that answers range requests reads just the parts needed
+    try {
+      const r = await fetch(url, {headers: {Range: 'bytes=0-31'}});
+      if (r.status === 206) {
+        direct = true;
+        return {size: +(r.headers.get('Content-Range') || '').split('/')[1], read: async (o, n) => {
+          const q = await fetch(url, {headers: {Range: 'bytes=' + o + '-' + (o + n - 1)}});
+          if (q.status !== 206) throw new Error('the server stopped answering range requests');
+          return new Uint8Array(await q.arrayBuffer());
+        }};
+      }
+      if (r.ok) {  // no range support: only a small archive is worth downloading whole
+        const len = +r.headers.get('Content-Length') || Infinity;
+        if (len <= 200e6) { direct = true; return fileSource(await r.blob()); }
+        if (r.body) r.body.cancel();
+        return null;
+      }
+      if (direct === null && r.status !== 404) direct = false;
+      return null;
+    } catch (err) { direct = false; return null; }
+  }
+  const arcs = new Map();
+  function openArchive(L, a) {
+    const key = a.root + '|' + a.rel;
+    if (!arcs.has(key)) {
+      const p = (async () => {
+        let src = null;
+        if (direct !== false) { const url = originalURL(L, a); if (url) src = await urlSource(url); }
+        if (!src) { const f = await fromFolders(L, a); if (f) src = fileSource(f); }
+        if (!src) return null;
+        const name = a.rel || L.rootPaths[a.root];
+        return {src, ix: /\.zip$/i.test(name) ? await zipIndex(src) : await index7(src)};
+      })();
+      p.then(v => { if (!v) arcs.delete(key); }, () => arcs.delete(key));
+      arcs.set(key, p);
+    }
+    return arcs.get(key);
+  }
+  function member(ix, name) {
+    let m = ix.members.get(name);
+    if (!m) {
+      if (!ix.lower) { ix.lower = new Map(); for (const [k, v] of ix.members) ix.lower.set(k.toLowerCase(), v); }
+      m = ix.lower.get(name.toLowerCase());
+    }
+    return m;
+  }
+  const u16 = (b, o) => b[o] | b[o + 1] << 8, u32 = (b, o) => (b[o] | b[o + 1] << 8 | b[o + 2] << 16 | b[o + 3] << 24) >>> 0,
+        u64 = (b, o) => u32(b, o) + u32(b, o + 4) * 4294967296;
+  async function inflate(b) {
+    const s = new Blob([b]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(s).arrayBuffer());
+  }
+  // zip: central directory at the end, then each member's local header and data
+  async function zipIndex(src) {
+    const n = Math.min(src.size, 65557), tail = await src.read(src.size - n, n);
+    let e = -1;
+    for (let i = tail.length - 22; i >= 0; i--) if (u32(tail, i) === 0x06054b50) { e = i; break; }
+    if (e < 0) throw new Error('not a zip archive');
+    let cnt = u16(tail, e + 10), cdSize = u32(tail, e + 12), cdOff = u32(tail, e + 16);
+    if (e >= 20 && u32(tail, e - 20) === 0x07064b50) {  // zip64
+      const z = await src.read(u64(tail, e - 12), 56);
+      cnt = u64(z, 32); cdSize = u64(z, 40); cdOff = u64(z, 48);
+    }
+    const cd = await src.read(cdOff, cdSize), td = new TextDecoder(), members = new Map();
+    for (let p = 0, k = 0; k < cnt && p + 46 <= cd.length && u32(cd, p) === 0x02014b50; k++) {
+      let cs = u32(cd, p + 20), us = u32(cd, p + 24), off = u32(cd, p + 42);
+      const nl = u16(cd, p + 28), xl = u16(cd, p + 30), cl = u16(cd, p + 32);
+      const name = td.decode(cd.subarray(p + 46, p + 46 + nl)).replace(/\\/g, '/');
+      for (let x = p + 46 + nl; x + 4 <= p + 46 + nl + xl; x += 4 + u16(cd, x + 2)) {
+        if (u16(cd, x) !== 1) continue;
+        let q = x + 4;
+        if (us === 0xFFFFFFFF) { us = u64(cd, q); q += 8; }
+        if (cs === 0xFFFFFFFF) { cs = u64(cd, q); q += 8; }
+        if (off === 0xFFFFFFFF) off = u64(cd, q);
+      }
+      if (!name.endsWith('/')) members.set(name, {method: u16(cd, p + 10), flags: u16(cd, p + 8), cs, us, off});
+      p += 46 + nl + xl + cl;
+    }
+    return {kind: 'zip', members};
+  }
+  async function zipRead(src, m) {
+    if (m.flags & 1) throw new Error('encrypted zip members are not supported');
+    const h = await src.read(m.off, 30);
+    if (u32(h, 0) !== 0x04034b50) throw new Error('damaged zip archive');
+    const data = await src.read(m.off + 30 + u16(h, 26) + u16(h, 28), m.cs);
+    if (m.method === 0) return data;
+    if (m.method === 8) return inflate(data);
+    throw new Error('zip compression method ' + m.method + ' is not supported here (use deflate or store)');
+  }
+  // 7z: header (usually itself LZMA-compressed) at the end, listing blocks ("folders") and files
+  class Rd {
+    constructor(b) { this.b = b; this.p = 0; }
+    byte() { return this.b[this.p++]; }
+    take(n) { const v = this.b.subarray(this.p, this.p + n); this.p += n; return v; }
+    num() {
+      const f = this.byte();
+      let m = 0x80, v = 0;
+      for (let i = 0; i < 8; i++) {
+        if (!(f & m)) return v + (f & (m - 1)) * 2 ** (8 * i);
+        v += this.byte() * 2 ** (8 * i);
+        m >>= 1;
+      }
+      return v;
+    }
+    bits(n) {
+      const o = [];
+      let m = 0, c = 0;
+      for (let i = 0; i < n; i++) { if (!m) { c = this.byte(); m = 0x80; } o.push(!!(c & m)); m >>= 1; }
+      return o;
+    }
+    defined(n) { return this.byte() ? new Array(n).fill(true) : this.bits(n); }
+  }
+  const bad7 = () => new Error('unexpected 7z header');
+  const skipCrc = (r, n) => r.defined(n).forEach(x => { if (x) r.p += 4; });
+  function folder7(r) {
+    const coders = [], n = r.num();
+    let nIn = 0, nOut = 0;
+    for (let i = 0; i < n; i++) {
+      const fl = r.byte(), id = Array.from(r.take(fl & 15), x => x.toString(16).padStart(2, '0')).join('');
+      let ni = 1, no = 1;
+      if (fl & 0x10) { ni = r.num(); no = r.num(); }
+      const props = fl & 0x20 ? r.take(r.num()) : new Uint8Array(0);
+      coders.push({id, in: nIn, nin: ni, out: nOut, nout: no, props});
+      nIn += ni; nOut += no;
+    }
+    const binds = [], packed = [];
+    for (let i = 0; i < nOut - 1; i++) binds.push([r.num(), r.num()]);
+    if (nIn - binds.length === 1) { for (let i = 0; i < nIn; i++) if (!binds.some(b => b[0] === i)) { packed.push(i); break; } }
+    else for (let i = 0; i < nIn - binds.length; i++) packed.push(r.num());
+    return {coders, binds, packed, nOut};
+  }
+  const mainOut = f => { for (let i = 0; i < f.nOut; i++) if (!f.binds.some(b => b[1] === i)) return i; };
+  function chain7(f, unpack) {
+    const no = new Error('this 7z compression method is not supported here (LZMA, LZMA2, Delta, Deflate are)');
+    if (f.packed.length !== 1) throw no;
+    const ch = [];
+    let out = mainOut(f);
+    for (;;) {
+      const c = f.coders.find(c => c.out === out);
+      if (c.nin !== 1 || c.nout !== 1) throw no;
+      ch.push({id: c.id, props: c.props, size: unpack[c.out]});
+      const b = f.binds.find(b => b[0] === c.in);
+      if (!b) return ch;
+      out = b[1];
+    }
+  }
+  function streams7(r) {
+    const s = {packPos: 0, packSizes: [], folders: [], unpack: [], nSub: null, subSizes: null, crc: []};
+    for (;;) {
+      const t = r.byte();
+      if (t === 0) return s;
+      if (t === 6) {
+        s.packPos = r.num();
+        const n = r.num();
+        for (let u; (u = r.byte()) !== 0;) {
+          if (u === 9) for (let i = 0; i < n; i++) s.packSizes.push(r.num());
+          else if (u === 10) skipCrc(r, n);
+          else throw bad7();
+        }
+      } else if (t === 7) {
+        if (r.byte() !== 0x0B) throw bad7();
+        const nf = r.num();
+        if (r.byte()) throw bad7();
+        for (let i = 0; i < nf; i++) s.folders.push(folder7(r));
+        if (r.byte() !== 0x0C) throw bad7();
+        for (const f of s.folders) { const u = []; for (let i = 0; i < f.nOut; i++) u.push(r.num()); s.unpack.push(u); }
+        for (let u; (u = r.byte()) !== 0;) {
+          if (u !== 10) throw bad7();
+          s.crc = r.defined(nf);
+          s.crc.forEach(x => { if (x) r.p += 4; });
+        }
+      } else if (t === 8) {
+        let nSub = s.folders.map(() => 1), u = r.byte();
+        if (u === 0x0D) { nSub = s.folders.map(() => r.num()); u = r.byte(); }
+        const sizes = [];
+        s.folders.forEach((f, i) => {
+          if (!nSub[i]) return;
+          const part = [];
+          if (u === 9) for (let k = 1; k < nSub[i]; k++) part.push(r.num());
+          part.push(s.unpack[i][mainOut(f)] - part.reduce((x, y) => x + y, 0));
+          sizes.push(part);
+        });
+        if (u === 9) u = r.byte();
+        for (; u !== 0; u = r.byte()) {
+          if (u !== 10) throw bad7();
+          let n = 0;
+          nSub.forEach((k, i) => { if (!(k === 1 && s.crc[i])) n += k; });
+          skipCrc(r, n);
+        }
+        s.nSub = nSub; s.subSizes = sizes;
+      } else throw bad7();
+    }
+  }
+  async function index7(src) {
+    const st = await src.read(0, 32);
+    if (st[0] !== 0x37 || st[1] !== 0x7A || st[2] !== 0xBC || st[3] !== 0xAF || st[4] !== 0x27 || st[5] !== 0x1C)
+      throw new Error('not a 7z archive');
+    let r = new Rd(await src.read(32 + u64(st, 12), u64(st, 20))), t = r.byte();
+    while (t === 0x17) {  // the header is itself compressed
+      const s = streams7(r);
+      r = new Rd(await decode7(await src.read(32 + s.packPos, s.packSizes[0]), chain7(s.folders[0], s.unpack[0])));
+      t = r.byte();
+    }
+    if (t !== 1) throw bad7();
+    let main = null, names = [], empty = [], nFiles = 0;
+    for (let t; (t = r.byte()) !== 0;) {
+      if (t === 2) { while (r.byte()) r.take(r.num()); }
+      else if (t === 3) streams7(r);
+      else if (t === 4) main = streams7(r);
+      else if (t === 5) {
+        nFiles = r.num();
+        for (let pt; (pt = r.byte()) !== 0;) {
+          const size = r.num(), end = r.p + size;
+          if (pt === 0x0E) empty = r.bits(nFiles);
+          else if (pt === 0x11) { r.byte(); names = new TextDecoder('utf-16le').decode(r.b.subarray(r.p, end)).split('\0'); }
+          r.p = end;
+        }
+      } else throw bad7();
+    }
+    const folders = [], members = new Map();
+    if (!main) return {kind: '7z', folders, members};
+    let off = 32 + main.packPos, psi = 0;
+    main.folders.forEach((f, i) => {
+      const sizes = main.packSizes.slice(psi, psi + f.packed.length);
+      folders.push({off, pack: sizes[0], chain: chain7(f, main.unpack[i]), total: main.unpack[i][mainOut(f)]});
+      off += sizes.reduce((x, y) => x + y, 0); psi += f.packed.length;
+    });
+    const nSub = main.nSub || main.folders.map(() => 1), subSizes = main.subSizes || folders.map(f => [f.total]);
+    const strm = [];
+    let si = 0;
+    nSub.forEach((k, fi) => {
+      if (!k) return;
+      let o = 0;
+      for (const sz of subSizes[si]) { strm.push([fi, o, sz]); o += sz; }
+      si++;
+    });
+    for (let i = 0, k = 0; i < nFiles; i++) {
+      if (empty[i]) continue;
+      members.set((names[i] || 'file' + i).replace(/\\/g, '/'), strm[k++]);
+    }
+    return {kind: '7z', folders, members};
+  }
+  let block = null;  // the last whole block decoded (solid archives)
+  async function read7(A, m) {
+    const [fi, o, size] = m, f = A.ix.folders[fi];
+    if (o === 0 && size === f.total) return decode7(await A.src.read(f.off, f.pack), f.chain);
+    if (!block || block.A !== A || block.fi !== fi) block = {A, fi, data: await decode7(await A.src.read(f.off, f.pack), f.chain)};
+    return block.data.subarray(o, o + size);
+  }
+  async function decode7(data, ch) {
+    for (let i = ch.length - 1; i >= 0; i--) {
+      const c = ch[i];
+      if (c.id === '00') continue;
+      if (c.id === '21') data = lzma2(data, c.size);
+      else if (c.id === '030101') data = lzma1(data, c.size, c.props[0]);
+      else if (c.id === '03') { const d = (c.props[0] || 0) + 1; for (let k = d; k < data.length; k++) data[k] += data[k - d]; }
+      else if (c.id === '040108') data = await inflate(data);
+      else throw new Error('this 7z compression method is not supported here (LZMA, LZMA2, Delta, Deflate are)');
+    }
+    return data;
+  }
+  // LZMA / LZMA2 decoder (after Igor Pavlov's public-domain LzmaSpec), into one output buffer
+  function lzmaDec(out) {
+    const IS_REP = 192, G0 = 204, G1 = 216, G2 = 228, REP0L = 240, SLOT = 432, SPEC = 688, ALIGN = 803,
+          LEN = 819, RLEN = 1333, LIT = 1847;
+    let lc = 0, lp = 0, pb = 0, probs = null, state = 0, r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+    let buf = null, bp = 0, range = 0, code = 0, op = 0, d0 = 0;
+    const bit = i => {
+      const v = probs[i], bound = (range >>> 11) * v;
+      let b;
+      if (code < bound) { probs[i] = v + ((2048 - v) >> 5); range = bound; b = 0; }
+      else { probs[i] = v - (v >> 5); code -= bound; range -= bound; b = 1; }
+      if (range < 16777216) { range *= 256; code = code * 256 + (buf[bp++] | 0); }
+      return b;
+    };
+    const tree = (base, n) => { let m = 1; for (let i = 0; i < n; i++) m = (m << 1) | bit(base + m); return m - (1 << n); };
+    const rtree = (base, n) => {
+      let m = 1, s = 0;
+      for (let i = 0; i < n; i++) { const b = bit(base + m); m = (m << 1) | b; s |= b << i; }
+      return s;
+    };
+    const direct = n => {
+      let s = 0;
+      for (let i = 0; i < n; i++) {
+        range = range >>> 1;
+        let b = 0;
+        if (code >= range) { code -= range; b = 1; }
+        s = s * 2 + b;
+        if (range < 16777216) { range *= 256; code = code * 256 + (buf[bp++] | 0); }
+      }
+      return s;
+    };
+    const len = (base, ps) => !bit(base) ? tree(base + 2 + ps * 8, 3)
+      : !bit(base + 1) ? 8 + tree(base + 130 + ps * 8, 3) : 16 + tree(base + 258, 8);
+    return {
+      op: () => op,
+      props(d) { lc = d % 9; d = (d / 9) | 0; lp = d % 5; pb = (d / 5) | 0; probs = new Uint16Array(LIT + (0x300 << (lc + lp))); },
+      reset() { probs.fill(1024); state = 0; r0 = r1 = r2 = r3 = 0; },
+      dictReset() { d0 = op; },
+      copy(b) { out.set(b.subarray(0, out.length - op), op); op = Math.min(out.length, op + b.length); },
+      chunk(inp, p, n) {
+        buf = inp; bp = p + 1; range = 0xFFFFFFFF; code = 0;
+        for (let i = 0; i < 4; i++) code = code * 256 + buf[bp++];
+        const end = Math.min(out.length, op + n), pbm = (1 << pb) - 1, lpm = (1 << lp) - 1;
+        while (op < end) {
+          const pos = op - d0, ps = pos & pbm;
+          if (!bit((state << 4) + ps)) {
+            const prev = op > d0 ? out[op - 1] : 0, base = LIT + 0x300 * (((pos & lpm) << lc) + (prev >> (8 - lc)));
+            let s = 1;
+            if (state >= 7) {
+              let mb = out[op - r0 - 1];
+              do {
+                const m = (mb >> 7) & 1;
+                mb <<= 1;
+                const b = bit(base + ((1 + m) << 8) + s);
+                s = (s << 1) | b;
+                if (m !== b) break;
+              } while (s < 0x100);
+            }
+            while (s < 0x100) s = (s << 1) | bit(base + s);
+            out[op++] = s - 0x100;
+            state = state < 4 ? 0 : state < 10 ? state - 3 : state - 6;
+            continue;
+          }
+          let L;
+          if (bit(IS_REP + state)) {
+            if (!bit(G0 + state)) {
+              if (!bit(REP0L + (state << 4) + ps)) { state = state < 7 ? 9 : 11; out[op] = out[op - r0 - 1]; op++; continue; }
+            } else {
+              let d;
+              if (!bit(G1 + state)) d = r1;
+              else { if (!bit(G2 + state)) d = r2; else { d = r3; r3 = r2; } r2 = r1; }
+              r1 = r0; r0 = d;
+            }
+            L = len(RLEN, ps); state = state < 7 ? 8 : 11;
+          } else {
+            r3 = r2; r2 = r1; r1 = r0;
+            L = len(LEN, ps); state = state < 7 ? 7 : 10;
+            const slot = tree(SLOT + (L < 3 ? L : 3) * 64, 6);
+            if (slot < 4) r0 = slot;
+            else {
+              const nd = (slot >> 1) - 1;
+              let d = ((2 | (slot & 1)) << nd) >>> 0;
+              if (slot < 14) d += rtree(SPEC + d - slot, nd);
+              else d += direct(nd - 4) * 16 + rtree(ALIGN, 4);
+              r0 = d;
+              if (r0 === 0xFFFFFFFF) return;  // end marker
+            }
+          }
+          if (r0 >= op - d0) throw new Error('damaged LZMA data');
+          L += 2;
+          for (let k = 0; k < L && op < end; k++) { out[op] = out[op - r0 - 1]; op++; }
+        }
+      },
+    };
+  }
+  function lzma1(inp, size, prop) {
+    const out = new Uint8Array(size), D = lzmaDec(out);
+    D.props(prop); D.reset(); D.chunk(inp, 0, size);
+    return out.subarray(0, D.op());
+  }
+  function lzma2(inp, size) {
+    const out = new Uint8Array(size), D = lzmaDec(out);
+    let p = 0;
+    while (p < inp.length && D.op() < size) {
+      const c = inp[p++];
+      if (c === 0) break;
+      if (c === 1 || c === 2) {  // stored chunk
+        const n = (inp[p] << 8 | inp[p + 1]) + 1;
+        p += 2;
+        if (c === 1) D.dictReset();
+        D.copy(inp.subarray(p, p + n));
+        p += n;
+        continue;
+      }
+      if (c < 0x80) throw new Error('damaged LZMA2 data');
+      const n = (c & 0x1F) * 65536 + (inp[p] << 8 | inp[p + 1]) + 1, pk = (inp[p + 2] << 8 | inp[p + 3]) + 1, mode = (c >> 5) & 3;
+      p += 4;
+      if (mode === 3) D.dictReset();
+      if (mode >= 2) D.props(inp[p++]);
+      if (mode >= 1) D.reset();
+      D.chunk(inp, p, n);
+      p += pk;
+    }
+    return out.subarray(0, D.op());
+  }
+  async function fromArchive(L, s) {
+    const A = await openArchive(L, s.arc);
+    if (!A) return null;
+    const m = member(A.ix, s.member);
+    if (!m) throw new Error('not in the archive: ' + s.member);
+    const data = A.ix.kind === 'zip' ? await zipRead(A.src, m) : await read7(A, m);
+    return new File([data], s.member.split('/').pop());
+  }
+  class NoAccess extends Error {}
+  async function openFile(i) {
+    const L = await loadList(), e = L.list[i];
+    if (!e) throw new Error('not in this page\'s list (rebuild the report)');
+    const sa = splitArc(L, e);
+    const f = sa ? await fromArchive(L, sa) : (await fromOriginal(L, e)) || (await fromFolders(L, e));
+    if (f) return f;
+    const root = L.rootPaths[e.root] || '', where = root ? root + '/' + e.rel : e.rel;
+    if (!folders.length) {
+      const err = new NoAccess('To draw spectrograms this page needs to read the recordings once: click "allow ' +
+        'folder\u2026" above the raster and choose ' + (root ? '"' + root + '"' : 'the recordings folder') +
+        ' (or a folder above it, e.g. the whole data folder). Browsers do not let a page opened from disk read ' +
+        'files by their path.');
+      err.url = sa ? null : originalURL(L, e);
+      throw err;
+    }
+    const err = new NoAccess('Not found: ' + where + ' (not there, nor in ' + folders.map(x => '"' + x.name + '"').join(', ') +
+      '). If the data moved, click "add folder\u2026" and choose where it is now.');
+    err.url = sa ? null : originalURL(L, e);
+    throw err;
+  }
+  window.cwOpenFile = openFile;  // for scripts and tests: recording number -> File
 
   // ---- audio: WAV read directly (no resampling), anything else through the browser's decoder
   const decoded = new Map();  // file number -> promise {x, sr, dur, file}; the last few only
@@ -471,9 +933,9 @@ SPEC_JS = r"""
     try {
       await loadList();
       await restore();
-      showFolder();
-      if (!folder) msg.textContent = ' Choose the folder with this bird\'s recordings (once).';
       on = cb.checked;
+      try { await audio(0); } catch (e) { if (!(e instanceof NoAccess)) throw e; }
+      showFolder();
     } catch (e) { problem(e); }
   });
 
@@ -490,7 +952,6 @@ SPEC_JS = r"""
   function say(html) { pop.innerHTML = '<div class="pt">' + html + '</div>'; pop.style.display = 'block'; place(); }
   function show(cd) {
     const t = ++tok; clearTimeout(timer);
-    if (!folder) return say('Choose the recordings folder (button above the raster).');
     timer = setTimeout(() => audio(cd[0]).then(au => {
       if (t !== tok) return;
       const bouts = fileBouts(cd[0]), [on, off] = span(cd, bouts, au);
@@ -517,12 +978,22 @@ SPEC_JS = r"""
   document.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
   async function open(cd) {
     hide();
-    if (!folder) { problem('Choose the recordings folder first.'); return; }
     close();
     modal.style.display = 'flex';
     body.innerHTML = '<p class="note">reading the recording&hellip;</p>';
     let au;
-    try { au = await audio(cd[0]); } catch (e) { body.innerHTML = '<p>' + esc(e.message) + '</p>'; return; }
+    try { au = await audio(cd[0]); } catch (e) {
+      body.innerHTML = '<p class="note">' + esc(e.message) + '</p>';
+      if (e.url) {  // playing is allowed even where reading is not
+        const el = document.createElement('audio');
+        el.controls = true; el.preload = 'auto'; el.src = e.url;
+        el.addEventListener('loadedmetadata', () => { if (cd[1] >= 0) el.currentTime = Math.max(0, cd[1] - 0.3); }, {once: true});
+        body.appendChild(el);
+        el.play().catch(() => {});
+      }
+      showFolder();
+      return;
+    }
     const bouts = fileBouts(cd[0]), [on, off] = span(cd, bouts, au), pps = 90, H = 140, M = 60, d = au.dur;
     let a = 0, b = d;
     if (d > M) { a = Math.floor(Math.min(Math.max(0, (on + off) / 2 - M / 2), d - M)); b = Math.min(d, a + M); }
@@ -550,9 +1021,13 @@ SPEC_JS = r"""
   document.querySelectorAll('.gallery .ex[data-fi]').forEach(ex => {
     const au = ex.querySelector('audio');
     au.addEventListener('error', () => {
-      if (!folder || au.dataset.cw) return;
+      if (au.dataset.cw) return;
       au.dataset.cw = '1';
-      openFile(+ex.dataset.fi).then(f => { au.src = URL.createObjectURL(f); au.play().catch(() => {}); }).catch(() => {});
+      openFile(+ex.dataset.fi).then(f => { au.src = URL.createObjectURL(f); au.play().catch(() => {}); }).catch(err => {
+        const n = document.createElement('div');
+        n.className = 'note'; n.textContent = err.message;
+        ex.appendChild(n);
+      });
     });
   });
 
@@ -981,7 +1456,13 @@ def write_recordings(reports_dir: Path, paths, roots) -> dict:
         n = len(os.path.commonprefix([prev, key]))
         lines.append(f"{n},{key[n:]}")
         prev = key
-    data = {"roots": [r.as_posix() for r in rp], "data": "\n".join(lines)}
+    rel_roots = []
+    for r in rp:  # the same folders relative to the reports (for a page served over http)
+        try:
+            rel_roots.append(Path(os.path.relpath(r, reports_dir)).as_posix())
+        except ValueError:  # another drive
+            rel_roots.append(None)
+    data = {"roots": [r.as_posix() for r in rp], "rel_roots": rel_roots, "data": "\n".join(lines)}
     (reports_dir / "recordings.js").write_text("window.CW_FILES = " + json.dumps(data) + ";\n", encoding="utf-8")
     return {path: i for i, (_, path) in enumerate(entries)}
 
@@ -1039,7 +1520,7 @@ def _score_plot(df: pd.DataFrame, b: pd.DataFrame, days: list, thr: float, fidx:
 SPEC_BAR = ('<div class="refbar" id="cwspec"><label><input type="checkbox"> Show spectrograms</label>'
             '<span class="note">pointer on a dot of the raster or score plot: its spectrogram; click: open and '
             'play it</span><span class="cwdir" hidden>&middot; recordings: <b class="cwname"></b> '
-            '<button type="button" class="cwpick">choose folder&hellip;</button></span>'
+            '<button type="button" class="cwpick">allow folder&hellip;</button></span>'
             '<span class="note msg"></span></div>')
 
 

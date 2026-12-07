@@ -59,14 +59,15 @@ def _window(duration: float, onset: float, offset: float) -> tuple[float, float]
 
 def spectrogram_image(path: str, a: float, b: float, pps: int = PX_PER_S, height: int = HEIGHT):
     """Greyscale spectrogram (PIL image, 0-FMAX Hz) of [a, b] seconds of the file, `pps` pixels per second."""
-    import soundfile as sf
     from PIL import Image
     from scipy.signal import spectrogram
 
-    info = sf.info(path)
-    sr = info.samplerate
-    a, b = max(0.0, a), min(float(info.duration), b)
-    x, _ = sf.read(path, start=int(a * sr), stop=max(int(a * sr) + 1, int(b * sr)), always_2d=True, dtype="float32")
+    from chirpwatcher import audio
+
+    info = audio.info(path)
+    sr = info["samplerate"]
+    a, b = max(0.0, a), min(float(info["duration"]), b)
+    x, _ = audio.read(path, start=int(a * sr), stop=max(int(a * sr) + 1, int(b * sr)), always_2d=True, dtype="float32")
     x = x.mean(axis=1)
     hop = max(32, int(sr / pps / 2))  # two frames per pixel, resized below
     nper = 512 if sr <= 50000 else 1024
@@ -117,13 +118,13 @@ def gallery(bouts: pd.DataFrame, reports_dir: Path, caption=None, all_bouts: pd.
     framed) and a player whose position is shown as a moving line; click to play from there.
     `all_bouts` holds the files' other bouts (default: only the given ones). `file_index` (path -> number
     in the page's recordings list) lets the page play a recording from a folder the user picked."""
-    import soundfile as sf
+    from chirpwatcher import audio
     by_file = {p: g.sort_values("onset") for p, g in (all_bouts if all_bouts is not None else bouts).groupby("path")}
     rows = []
     for r in bouts.itertuples():
         name = Path(r.path).name
         try:
-            dur = sf.info(r.path).duration
+            dur = audio.info(r.path)["duration"]
             a, b = _window(dur, float(r.onset), float(r.offset))
             png = _name(r.path, a)
             render(r.path, a, b, reports_dir / "examples" / png)
@@ -131,7 +132,11 @@ def gallery(bouts: pd.DataFrame, reports_dir: Path, caption=None, all_bouts: pd.
             rows.append(f'<div class="ex"><div class="note">{html.escape(name)}: '
                         f"cannot draw ({html.escape(type(err).__name__)})</div></div>")
             continue
+        from chirpwatcher import archives
         href = _href(r.path, reports_dir)
+        # A recording inside an archive has no link of its own: the page reads it from the archive.
+        link = (html.escape(name) if archives.split(r.path) is not None
+                else f'<a href="{href}">{html.escape(name)}</a>')
         head = caption(r) if caption else f"{r.time:%H:%M:%S}"   # caption() returns HTML
         w = int(round((b - a) * PX_PER_S))
         x0, x1 = (float(r.onset) - a) * PX_PER_S, (float(r.offset) - a) * PX_PER_S
@@ -148,7 +153,7 @@ def gallery(bouts: pd.DataFrame, reports_dir: Path, caption=None, all_bouts: pd.
             f'<div class="ex" data-a="{a:.3f}" data-on="{float(r.onset):.3f}" data-pps="{PX_PER_S}"'
             + (f' data-fi="{file_index[r.path]}"' if file_index and r.path in file_index else "") + '>'
             f'<div class="exh">{head} &middot; {which} in the file ({r.dur:.1f} s at {float(r.onset):.1f} s) &middot; '
-            f'score {r.score:.2f} &middot; <a href="{href}">{html.escape(name)}</a> ({dur:.0f} s)</div>'
+            f'score {r.score:.2f} &middot; {link} ({dur:.0f} s)</div>'
             f'<div class="exs"><div class="exw" style="width:{w}px">'
             f'<img src="examples/{png}" width="{w}" height="{HEIGHT}" alt="song spectrogram" loading="lazy" '
             f'title="0-{FMAX // 1000} kHz; click to play from here">'

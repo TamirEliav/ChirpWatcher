@@ -46,8 +46,12 @@ def purified_centroid(emb: np.ndarray, iterations: int = 3, keep_fraction: float
 def _audio_files(folders: list[str]) -> list[Path]:
     out: list[Path] = []
     for f in folders:
+        from chirpwatcher import archives
         p = Path(f)
-        out += [p] if p.is_file() else sorted(q for q in p.rglob("*") if q.suffix.lower() in (".wav", ".flac"))
+        if p.is_file() and not archives.is_archive(p):
+            out.append(p)
+        else:  # a folder, an archive, or a folder inside an archive
+            out += sorted(Path(v) for v, _, _ in archives.walk(p, (".wav", ".flac")))
     return out
 
 
@@ -60,7 +64,8 @@ def reference_centroid(cfg, model, folders: list[str]) -> tuple[np.ndarray, int]
     if not files:
         raise SystemExit(f"[song] no reference audio found in {folders}")
     rcfg = cfg["song"]["reference"]
-    key = hashlib.sha1(json.dumps([model.name] + [(str(f), f.stat().st_size, f.stat().st_mtime) for f in files])
+    from chirpwatcher import archives
+    key = hashlib.sha1(json.dumps([model.name] + [(str(f), *archives.stat(f)) for f in files])
                        .encode()).hexdigest()[:16]
     cache = cfg.output_dir / "models" / f"reference_{key}.npy"
     if cache.exists():

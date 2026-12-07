@@ -16,24 +16,16 @@ SKIP_SUFFIXES = (".tmp", ".part")
 
 
 # ---------------------------------------------------------------- tier 0 --
-def iter_audio_files(cfg) -> list[os.DirEntry]:
+def iter_audio_files(cfg) -> list[tuple[str, int, float]]:
+    """(path, size, mtime) of every recording under the roots. Recordings inside .7z/.zip
+    archives (an archive found under a root, or a root that is an archive) get the path
+    ``<archive>/<member>`` and are read in place, without extracting."""
+    from chirpwatcher import archives
     exts = tuple(e.lower() for e in cfg["watch"]["extensions"])
-    out: list[os.DirEntry] = []
-
-    def walk(d: str):
-        try:
-            with os.scandir(d) as it:
-                for e in it:
-                    if e.is_dir(follow_symlinks=False):
-                        if cfg["watch"]["recursive"]:
-                            walk(e.path)
-                    elif e.name.lower().endswith(exts) and not e.name.lower().endswith(SKIP_SUFFIXES):
-                        out.append(e)
-        except OSError as err:
-            print(f"[scan] cannot read {d}: {err}")
-
+    out: list[tuple[str, int, float]] = []
     for root in cfg["watch"]["roots"]:
-        walk(str(root))
+        out += archives.walk(root, exts, SKIP_SUFFIXES, recursive=cfg["watch"]["recursive"],
+                             expand=cfg["watch"].get("archives", True))
     return out
 
 
@@ -45,17 +37,23 @@ def discover(cfg, store: Store, parser: FilenameParser) -> int:
     grace = float(cfg["watch"].get("invalid_grace_seconds", 600))
     rows = []
     total = 0
-    for e in iter_audio_files(cfg):
-        try:
-            st = e.stat()
-        except OSError:
-            continue
-        if st.st_mtime > settle_before:
+    from chirpwatcher import archives
+    arc_settled: dict[str, bool] = {}
+    for epath, size, mtime in iter_audio_files(cfg):
+        sp = archives.split(epath)
+        if sp is not None:  # an archive still being written is skipped as a whole
+            a = str(sp[0])
+            if a not in arc_settled:
+                arc_settled[a] = os.stat(a).st_mtime <= settle_before
+            if not arc_settled[a]:
+                continue
+        elif mtime > settle_before:
             continue  # may still be written
-        path = os.path.normpath(e.path)
+        path = os.path.normpath(epath)
         prev = known.get(path)
-        if prev and prev[0] == st.st_size and abs(prev[1] - st.st_mtime) < 1e-3:
+        if prev and prev[0] == size and abs(prev[1] - mtime) < 1e-3:
             continue
+        st = os.stat_result((0, 0, 0, 0, 0, 0, size, mtime, mtime, mtime))
         row = {"path": path, "size": st.st_size, "mtime": st.st_mtime, "error": None,
                "source": None, "rec_time": None, "name_fmt": None,
                "duration": None, "samplerate": None, "channels": None}

@@ -120,6 +120,9 @@ birds:
 * **Species** names known to the GUI/CLI: zebra finch, bengalese finch, canary, nightingale,
   budgerigar, starling, house sparrow; anything else is used as a Perch class name.
 * The bird id inside a bird's data defaults to its folder name (`filenames.source: root`).
+* **Compressed recordings**: a bird's `root` may be a `.7z` or `.zip` archive, or a folder
+  holding archives; they are read in place, never extracted (see
+  [Recordings in archives](#recordings-in-archives)).
 * **Old single-bird configs** still work everywhere. To move them into a station (their
   results are kept, nothing is re-analysed):
 
@@ -128,6 +131,26 @@ birds:
   ```
 
   or open a config in the GUI and answer Yes to "convert into a station".
+
+## Recordings in archives
+
+Recordings can stay compressed. Point a bird's `root` at a `.7z` or `.zip` file (GUI:
+"Archive..." next to the folder), or at a folder that holds archives: every WAV inside is
+analysed as if the archive were a folder named like it (`bird_NG152.7z` → bird id
+`bird_NG152`). A recording's path is `<archive>/<path inside it>`, e.g.
+`D:/data/bird_NG152.7z/bird_NG152/day9/x.wav`; reports, song examples and the spectrogram
+pop-ups read it from the archive the same way.
+
+* **7z: compress non-solid** (7-Zip: "Solid Block size: Non-solid", or `-ms=off`). Each file is
+  then its own block, so one recording costs one seek and a few milliseconds of
+  decompression, even in a 15 GB archive. A solid archive works, but every read decompresses
+  its whole block up to that file (much slower).
+* Methods: LZMA, LZMA2, Delta (7-Zip's default for WAV), BCJ, Deflate, BZip2 and stored in
+  analysis; LZMA, LZMA2, Delta, Deflate and stored in the report pages. Zip: deflate or
+  stored. Encrypted archives are not supported.
+* An archive that is still being copied (modified within `watch.settle_seconds`) is skipped
+  until it is complete; a changed archive is re-listed and its new or changed files analysed.
+* `watch.archives: false` ignores archives found inside watched folders.
 
 ## Running on the fly
 
@@ -293,16 +316,22 @@ recordings.
 with the pointer on a dot of the raster or the song score plot, a pop-up shows that bout's
 (or file's) spectrogram; click the dot to open the whole file with a player, the bouts
 shaded and a line following the sound (click the spectrogram to play from there; Esc
-closes). The page does this by itself, no extra program: the first time, it asks for the
-bird's recordings folder (a page opened from disk may not read files by their path), then
-reads the WAV files it needs and draws them in the browser. Nothing is saved next to the
-reports except `recordings.js`, the list of plotted recordings (paths relative to the
-bird's recordings folder, under 1 MB).
+closes). The page does this by itself, no extra program: it reads the WAV files it needs
+and draws them in the browser. Nothing is saved next to the reports except
+`recordings.js`, the list of plotted recordings (paths relative to the bird's recordings
+folder, under 1 MB).
 
-* Chrome and Edge remember the folder for each bird (they may ask once per visit to allow
-  reading it again). Firefox and Safari ask for the folder on each visit.
-* Pick the bird's recordings folder, or any folder above or below it: when the data moved
-  (another drive, another PC), pick it where it is now.
+* It first reads the recordings where they were analysed. A page served by a web server
+  can do that directly; a page opened from disk usually may not read files by their path
+  (only play them), so it asks once: click "allow folder…" and choose the recordings
+  folder.
+* Chrome and Edge remember the allowed folders, shared by every bird's reports (they may ask
+  once per visit to allow reading again). Firefox and Safari ask on each visit.
+* Allow the bird's recordings folder, or any folder above or below it (e.g. the whole data
+  folder): when the data moved (another drive, another PC), allow it where it is now.
+* Recordings inside a `.7z` / `.zip` archive are read from the archive too: the page reads
+  the archive's file list once (about half a second for 50,000 files) and then only the
+  bytes of the recording under the pointer.
 
 ## Filenames
 

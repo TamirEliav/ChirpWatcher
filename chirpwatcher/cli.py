@@ -204,7 +204,8 @@ def _clip_embeddings(cfg, model, folder: Path):
     from chirpwatcher import audio
     from chirpwatcher.perch import SAMPLE_RATE, frame
     embs = []
-    files = sorted(p for p in folder.rglob("*") if p.suffix.lower() in (".wav", ".flac"))
+    from chirpwatcher import archives
+    files = sorted(Path(v) for v, _, _ in archives.walk(folder, (".wav", ".flac")))
     for p in files:
         x, sr = audio.load_mono(p, cfg["perch"]["channel"])
         wins, _ = frame(audio.resample(x, sr, SAMPLE_RATE), cfg["perch"]["window_seconds"],

@@ -18,8 +18,10 @@ CPU = os.cpu_count() or 4
 SECTIONS = [
     ("Folders", False, [
         ("watch.roots", "Folders to watch", "dirlist", None,
-         "Recording folders. Subfolders are included when 'Include subfolders' is on."),
+         "Recording folders (or .7z/.zip archives). Subfolders are included when 'Include subfolders' is on."),
         ("watch.recursive", "Include subfolders", "bool", None, ""),
+        ("watch.archives", "Read archives", "bool", None,
+         "Also analyse recordings inside .7z/.zip archives found in these folders, in place (never extracted)."),
         ("output_dir", "Output folder", "dir", None,
          "Database, HTML reports, logs and model caches go here. Relative paths are relative to the config file."),
     ]),
@@ -244,16 +246,26 @@ class PairField(Field):
 
 
 class DirField(Field):
-    def __init__(self, *_):
+    """A folder; with opts == "archive" also a .7z/.zip archive of recordings (read in place)."""
+    def __init__(self, opts=None, *_):
         super().__init__()
         self.w = QLineEdit(); b = QPushButton("Browse...")
         b.clicked.connect(self._browse); self.w.textChanged.connect(self.changed)
         lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.addWidget(self.w); lay.addWidget(b)
+        if opts == "archive":
+            a = QPushButton("Archive...")
+            a.setToolTip("A .7z or .zip of recordings, read in place (no need to extract it)")
+            a.clicked.connect(self._archive); lay.addWidget(a)
 
     def _browse(self):
         d = QFileDialog.getExistingDirectory(self, "Choose folder", self.w.text())
         if d:
             self.w.setText(d)
+
+    def _archive(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Choose archive", self.w.text(), "Archives (*.7z *.zip)")
+        if f:
+            self.w.setText(f)
 
     def get(self): return self.w.text().strip()
     def set(self, v): self.w.setText(str(v or ""))
@@ -264,15 +276,21 @@ class DirListField(Field):
         super().__init__()
         self.list = QListWidget(); self.list.setMaximumHeight(90)
         self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        add, rem = QPushButton("Add folder..."), QPushButton("Remove")
-        add.clicked.connect(self._add); rem.clicked.connect(self._remove)
-        btns = QVBoxLayout(); btns.addWidget(add); btns.addWidget(rem); btns.addStretch()
+        add, arc, rem = QPushButton("Add folder..."), QPushButton("Add archive..."), QPushButton("Remove")
+        arc.setToolTip("A .7z or .zip of recordings, read in place (no need to extract it)")
+        add.clicked.connect(self._add); arc.clicked.connect(self._add_archive); rem.clicked.connect(self._remove)
+        btns = QVBoxLayout(); btns.addWidget(add); btns.addWidget(arc); btns.addWidget(rem); btns.addStretch()
         lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.addWidget(self.list); lay.addLayout(btns)
 
     def _add(self):
         d = QFileDialog.getExistingDirectory(self, "Add folder")
         if d:
             self.list.addItem(d); self.changed.emit()
+
+    def _add_archive(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Add archive", "", "Archives (*.7z *.zip)")
+        if f:
+            self.list.addItem(f); self.changed.emit()
 
     def _remove(self):
         for it in self.list.selectedItems():

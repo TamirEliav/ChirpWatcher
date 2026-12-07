@@ -8,6 +8,7 @@ watch:
     - D:/data/birds/box1
   recursive: true
   extensions: [".wav"]
+  archives: true               # read recordings inside .7z/.zip archives in place (a root may be an archive)
   poll_seconds: 30             # watcher: look for new files this often
   settle_seconds: 5            # ignore files modified in the last N seconds (Chirp publishes
                                # finished files atomically, so this is only a safety margin)

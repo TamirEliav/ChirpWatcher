@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 import soundfile as sf
 
+from chirpwatcher import audio
 from chirpwatcher.rescore import load_embeddings
 from chirpwatcher.song import _unit, purified_centroid
 
@@ -131,9 +132,9 @@ def starter_reference(cfg, store, source: str | None = None, n_clips: int = 40, 
                 f.unlink()
         folder.mkdir(parents=True, exist_ok=True)
         for r in picks.itertuples():
-            info = sf.info(r.path)
-            a = int(round(r.start * info.samplerate))
-            x, sr = sf.read(r.path, start=a, stop=a + int(win_s * info.samplerate), always_2d=True)
+            sr = audio.info(r.path)["samplerate"]
+            a = int(round(r.start * sr))
+            x, sr = audio.read(r.path, start=a, stop=a + int(win_s * sr), always_2d=True)
             sf.write(folder / f"{r.sim:.3f}__{Path(r.path).stem}__{r.start:.0f}s.wav", x, sr)
         bird = getattr(cfg, "bird", None)
         step3 = (STEP3_STATION if bird else STEP3_CONFIG).format(source=src, folder=folder.as_posix(), bird=bird)

@@ -83,6 +83,15 @@ def _parse_regex(stem: str, pattern: re.Pattern, dt_format: str | None) -> tuple
     return t, {"prefix": g.get("source") or "", "suffix": "", "source": g.get("source")}
 
 
+def _label(name: str) -> str:
+    """A folder name as a source label; an archive (.7z/.zip) acts as a folder named without its suffix."""
+    low = name.lower()
+    for suf in (".7z", ".zip"):
+        if low.endswith(suf) and len(name) > len(suf):
+            return name[: -len(suf)]
+    return name
+
+
 class FilenameParser:
     def __init__(self, cfg: dict, roots: list[str] | None = None):
         self.fmt = cfg.get("format", "auto")
@@ -102,15 +111,15 @@ class FilenameParser:
             except ValueError:
                 continue
             # First folder below the watch root (e.g. the bird/box folder).
-            return rel.parts[0] if rel.parts else root.name
-        return parent.name
+            return _label(rel.parts[0] if rel.parts else root.name)
+        return _label(parent.name)
 
     def _root_source(self, path: Path) -> str:
         parent = path.parent.resolve()
         for root in self.roots:
             if parent == root or root in parent.parents:
-                return root.name
-        return parent.name
+                return _label(root.name)
+        return _label(parent.name)
 
     def parse(self, path: str | Path) -> ParsedName | None:
         path = Path(path)
@@ -133,7 +142,8 @@ class FilenameParser:
         if result is None:
             if not self.fallback_to_mtime:
                 return None
-            t = dt.datetime.fromtimestamp(path.stat().st_mtime)
+            from chirpwatcher import archives
+            t = dt.datetime.fromtimestamp(archives.stat(path)[1])
             src = self._root_source(path) if self.source_mode == "root" else self._folder_source(path)
             return ParsedName(t, src, "mtime")
 

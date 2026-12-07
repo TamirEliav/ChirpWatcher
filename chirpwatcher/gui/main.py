@@ -533,7 +533,7 @@ class FilenamesTab(QWidget):
     def __init__(self, cfg_fn):
         super().__init__()
         self.cfg_fn = cfg_fn
-        self.folder = make_field("dir", None)
+        self.folder = make_field("dir", "archive")
         self.n = QSpinBox()
         self.n.setRange(10, 5000)
         self.n.setValue(200)
@@ -567,8 +567,9 @@ class FilenamesTab(QWidget):
         from chirpwatcher.filenames import FilenameParser
         cfg = self.cfg_fn()
         folder = self.folder.get()
-        if not folder or not os.path.isdir(folder):
-            QMessageBox.warning(self, "Folder", "Choose an existing folder.")
+        from chirpwatcher import archives
+        if not folder or not (os.path.isdir(folder) or archives.is_archive(folder)):
+            QMessageBox.warning(self, "Folder", "Choose an existing folder (or a .7z / .zip archive).")
             return
         try:
             parser = FilenameParser(cfg["filenames"], cfg["watch"]["roots"] or [folder])
@@ -576,13 +577,9 @@ class FilenamesTab(QWidget):
             QMessageBox.warning(self, "Filename settings", str(e))
             return
         exts = tuple(e.lower() for e in cfg["watch"]["extensions"])
-        files = []
-        for root, _, names in os.walk(folder):
-            files += [os.path.join(root, n) for n in names if n.lower().endswith(exts)]
-            if not cfg["watch"]["recursive"]:
-                break
-        files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-        files = files[: self.n.value()]
+        found = list(archives.walk(folder, exts, recursive=cfg["watch"]["recursive"]))
+        found.sort(key=lambda f: f[2], reverse=True)
+        files = [f[0] for f in found[: self.n.value()]]
         self.table.setRowCount(0)
         fmts, sources, times, problems = {}, set(), [], 0
         QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -1050,7 +1047,7 @@ class AddBirdDialog(QDialog):
         self.template = template
         self.setWindowTitle("Duplicate bird" if template else "Add a bird")
         self.name = QLineEdit()
-        self.root = make_field("dir", None)
+        self.root = make_field("dir", "archive")
         self.species = make_field("editchoice", list(SPECIES))
         self.ref = make_field("dir", None)
         self.preview = _muted("Choose the folder its recorder writes to; the newest file names are checked here.")
@@ -1077,23 +1074,23 @@ class AddBirdDialog(QDialog):
 
     def _preview(self):
         from chirpwatcher.filenames import FilenameParser
+        from itertools import islice
+
+        from chirpwatcher import archives
         folder = self.root.get()
-        if not os.path.isdir(folder):
+        if not (os.path.isdir(folder) or archives.is_archive(folder)):
             self.preview.setText("Folder not found.")
             return
         cfg = self.win.station.base_config()
         exts = tuple(e.lower() for e in cfg["watch"]["extensions"])
-        files = []
-        for r, _, names in os.walk(folder):
-            files += [os.path.join(r, n) for n in names if n.lower().endswith(exts)]
-            if len(files) > 20000:
-                break
+        found = list(islice(archives.walk(folder, exts), 20000))
         if not self.name.text().strip():
-            self.name.setText(Path(folder).name)
-        if not files:
+            self.name.setText(Path(folder).stem if archives.is_archive(folder) else Path(folder).name)
+        if not found:
             self.preview.setText("No recordings in this folder yet (fine for a new bird).")
             return
-        files.sort(key=os.path.getmtime, reverse=True)
+        found.sort(key=lambda f: f[2], reverse=True)
+        files = [f[0] for f in found]
         parser = FilenameParser(cfg["filenames"], [folder])
         fmts, times = {}, []
         for p in files[:50]:

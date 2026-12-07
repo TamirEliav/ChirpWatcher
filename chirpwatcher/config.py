@@ -16,6 +16,7 @@ DEFAULTS: dict[str, Any] = {
         "roots": [],                 # folders to scan (recursively)
         "recursive": True,
         "extensions": [".wav"],
+        "archives": True,            # also read recordings inside .7z/.zip archives found under the roots
         "poll_seconds": 30,          # how often the watcher looks for new files
         "settle_seconds": 5,         # skip files modified more recently than this
         "invalid_grace_seconds": 600,  # unreadable files younger than this are retried, not flagged
