@@ -124,3 +124,39 @@ def test_requeue_files_without_embeddings(tmp_path):
 def test_wsl_path():
     from chirpwatcher.perch import to_wsl_path
     assert to_wsl_path("D:/data/x y/a.wav") == "/mnt/d/data/x y/a.wav"
+
+
+def test_reference_labels_keep_only_sure_windows(tmp_path):
+    from chirpwatcher.rescore import reference_labels
+    p = tmp_path / "config.yaml"
+    p.write_text(yaml.safe_dump({"watch": {"roots": [str(tmp_path)]}, "output_dir": "out"}))
+    cfg = load_config(p)
+    store = Store(cfg.db_path)
+    paths = ["/x/a.wav", "/x/b.wav", "/x/c.wav"]
+    store.upsert_meta([{"path": q, "source": "b", "rec_time": "2026-07-16 13:05:05", "name_fmt": "chirp",
+                        "size": 1, "mtime": 0, "duration": 10.0, "samplerate": 32000, "channels": 1,
+                        "error": None} for q in paths])
+    for q in paths:
+        store.save_t1(q, {"sound_sec": 1.0})
+        store.save_t2(q, {"t2_skipped": 0, "t2_model": "m", "n_windows": 2, "song_score_max": 0.9,
+                          "song_windows": 1, "song_sec": 1.0, "is_song": 1, "vocal_score_max": 0.9,
+                          "vocal_windows": 1}, [(0, 0.0, 0.9, 1.0, 0.9), (1, 5.0, 0.9, 1.0, 0.9)], [])
+    store.commit()
+    # The fake scorer's "reference score" is the first embedding value.
+    first = {"/x/a.wav": [0.9, 0.5], "/x/b.wav": [0.1, 0.2], "/x/c.wav": [0.8, 0.0]}
+    emb = np.array([[v, 1, 0, 0] for q in paths for v in first[q]], np.float32)
+    (cfg.output_dir / "embeddings").mkdir(parents=True)
+    np.savez_compressed(cfg.output_dir / "embeddings" / "1.npz", path=np.repeat(paths, 2),
+                        start=np.tile([0.0, 5.0], 3), embedding=emb.astype(np.float16), model="m")
+
+    class Fake:
+        def score(self, e, logits, sources):
+            assert set(sources) == {"b"}
+            return e[:, 0].astype(np.float32)
+
+    X, y, info = reference_labels(cfg, store, Fake(), song_above=0.7, not_song_below=0.3, n_not_song=2)
+    assert info == {"windows": 6, "song": 2, "not_song": 2, "song_files": 2}
+    assert y.tolist() == [1, 1, 0, 0]
+    assert np.allclose(sorted(X[:2, 0]), [0.8, 0.9], atol=1e-3)     # 0.5 is unsure: left out
+    assert all(v < 0.3 for v in X[2:, 0])                           # 2 of the 3 sure not-song
+    store.close()

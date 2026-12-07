@@ -85,3 +85,38 @@ def rescore(cfg, store) -> dict:
     store.rethreshold(scorer.threshold)
     return {"method": scorer.method, "threshold": scorer.threshold, "files": len(scored),
             "unscored": len(unscored), "no_embeddings": len(missing)}
+
+
+def reference_labels(cfg, store, scorer, song_above: float = 0.7, not_song_below: float = 0.3,
+                     n_not_song: int = 3000, seed: int = 0) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Song / not-song training examples from the bird's own windows, labelled by the reference.
+
+    A reference centroid ranks clear song high and most other sounds low, but one centroid
+    cannot draw a sharp line between short song phrases and calls. The windows it is sure
+    about (song >= `song_above`; a random sample of those < `not_song_below`) train a head
+    that can. Windows in between are left out.
+    """
+    emb = load_embeddings(cfg.output_dir)
+    rows = [(p, s) for p, s in store.con.execute(
+        "SELECT path, source FROM files WHERE t2_done=1 AND t2_skipped=0") if p in emb]
+    keys: list[tuple[str, int]] = []
+    scores: list[np.ndarray] = []
+    for i in range(0, len(rows), 2000):
+        chunk = rows[i:i + 2000]
+        e = np.concatenate([emb[p][1] for p, _ in chunk]).astype(np.float32)
+        srcs = [s for p, s in chunk for _ in range(len(emb[p][0]))]
+        scores.append(scorer.score(e, np.zeros((len(e), 1), np.float32), srcs))
+        keys += [(p, j) for p, _ in chunk for j in range(len(emb[p][0]))]
+    sc = np.concatenate(scores) if scores else np.zeros(0, np.float32)
+    pos = np.flatnonzero(sc >= song_above)
+    neg = np.flatnonzero(sc < not_song_below)
+    rng = np.random.default_rng(seed)
+    if len(neg) > n_not_song:
+        neg = np.sort(rng.choice(neg, n_not_song, replace=False))
+    pick = np.r_[pos, neg]
+    X = np.stack([emb[keys[k][0]][1][keys[k][1]] for k in pick]).astype(np.float32) if len(pick) else \
+        np.zeros((0, 1), np.float32)
+    y = np.r_[np.ones(len(pos)), np.zeros(len(neg))]
+    info = {"windows": int(np.isfinite(sc).sum()), "song": int(len(pos)), "not_song": int(len(neg)),
+            "song_files": len({keys[k][0] for k in pos})}
+    return X, y, info

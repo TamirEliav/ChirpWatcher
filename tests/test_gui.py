@@ -113,3 +113,17 @@ def test_open_old_config_as_is(app, tmp_path, monkeypatch):
     w.select_bird("config")
     assert w.bird_page.cfg().output_dir == tmp_path / "out"
     w.close()
+
+
+def test_new_station_asks_first(app, tmp_path, monkeypatch):
+    p = _write_station(tmp_path)
+    w = MainWindow(str(p))
+    asked = []
+    monkeypatch.setattr("chirpwatcher.gui.main.confirm", lambda *a, **k: asked.append(a[1]) or False)
+    w.new()
+    assert asked == ["New station?"] and w.station.names() == ["ZF1", "NG1"] and w.path
+    monkeypatch.setattr("chirpwatcher.gui.main.confirm", lambda *a, **k: True)
+    w.new()
+    assert w.station.names() == [] and w.path is None
+    assert len(load_station(p).birds) == 2  # the file on disk is untouched
+    w.close()

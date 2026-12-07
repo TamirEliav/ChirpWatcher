@@ -219,7 +219,11 @@ def cmd_train(args):
 
     Clips should be short (<= ~5 s) and contain only what their folder says;
     longer files are cut into 5 s windows that all inherit the folder label.
+    With --from-scores the bird's own stored windows are used as examples, labelled
+    by its song reference (sure song vs sure not-song); clip folders can be added.
     """
+    if not args.from_scores and not (args.song and args.not_song):
+        sys.exit("Give --song and --not-song folders, or --from-scores (or both).")
     st, birds = _setup(args)
     _, cfg = _one(st, birds, "train")
     import joblib
@@ -233,7 +237,31 @@ def cmd_train(args):
     with runtime.hold_bird(cfg.output_dir, "train"):
         model = shared_model(cfg["perch"]["model"], cfg["resources"]["device"], cfg["resources"].get("wsl"))
         X, y = [], []
-        for label, folders in ((1, args.song), (0, args.not_song)):
+        if args.from_scores:
+            from chirpwatcher.rescore import reference_labels
+            from chirpwatcher.song import SongScorer
+            ref = cfg["song"]["reference"]
+            if not (ref.get("default") or ref.get("by_source")):
+                sys.exit("--from-scores needs a song reference for this bird (its own song clips).")
+            method = cfg["song"]["method"]
+            cfg["song"]["method"] = "reference"
+            try:
+                scorer = SongScorer(cfg, model)
+            finally:
+                cfg["song"]["method"] = method
+            store, _ = _open(cfg)
+            e, lab, info = reference_labels(cfg, store, scorer, args.song_above, args.not_song_below,
+                                            args.max_not_song)
+            store.close()
+            print(f"[train] from the reference scores of {info['windows']:,} windows: "
+                  f"song {info['song']:,} windows (>= {args.song_above}, {info['song_files']:,} files), "
+                  f"not-song {info['not_song']:,} (random, < {args.not_song_below})")
+            if info["song"] < 20:
+                sys.exit(f"Only {info['song']} windows score >= {args.song_above} against the reference; "
+                         "lower --song-above or improve the reference first.")
+            X.append(e)
+            y.append(lab)
+        for label, folders in ((1, args.song or []), (0, args.not_song or [])):
             for f in folders:
                 e, nfiles = _clip_embeddings(cfg, model, Path(f))
                 print(f"[train] {'song' if label else 'not-song'}: {nfiles} files, {len(e)} windows from {f}")
@@ -463,9 +491,16 @@ def main(argv=None):
     p = add("rethreshold", cmd_rethreshold, "re-flag song files from stored scores (fast, no Perch)")
     p.add_argument("--threshold", type=float, default=None, help="default: config / method default")
     p.add_argument("--save", action="store_true", help="also store the threshold in the bird's station entry")
-    p = add("train", cmd_train, "train a song/not-song head from labelled folders (one bird)")
-    p.add_argument("--song", nargs="+", required=True)
-    p.add_argument("--not-song", nargs="+", required=True)
+    p = add("train", cmd_train, "train a song/not-song head from labelled folders and/or the bird's "
+                                "reference scores (one bird)")
+    p.add_argument("--song", nargs="+", default=None, help="folder(s) of song clips")
+    p.add_argument("--not-song", nargs="+", default=None, help="folder(s) of clips that are not song")
+    p.add_argument("--from-scores", action="store_true",
+                   help="use the bird's own analysed windows, labelled by its song reference (no clips needed)")
+    p.add_argument("--song-above", type=float, default=0.7, help="--from-scores: reference score counted as song")
+    p.add_argument("--not-song-below", type=float, default=0.3,
+                   help="--from-scores: reference score counted as not song")
+    p.add_argument("--max-not-song", type=int, default=3000, help="--from-scores: not-song windows to sample")
     p = add("sample", cmd_sample, "copy files to label, spread over the song-score range (one bird)")
     p.add_argument("--n", type=int, default=100)
     p.add_argument("--out", default="labels")

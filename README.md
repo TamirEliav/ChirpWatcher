@@ -162,7 +162,11 @@ Every analysed window gets two scores:
     such as calls between motifs, are dropped) and cached. Default threshold 0.5; try
     others instantly with `chirpwatcher rethreshold --bird NAME --threshold 0.55 --save`
     (reuses stored scores, no Perch run) and look at the "Max song score per file" plot.
-    For juveniles whose song is still changing, refresh the reference now and then.
+    For juveniles whose song is still changing, refresh the reference now and then. An
+    adult's song is a poor reference for a juvenile's plastic song (zebra finch ZF_26256 at
+    ~55 dph scored at most 0.7 against an adult, and calls nearly as high): seed the
+    juvenile's own with `starter-reference --like <adult song folder>` (below), check the
+    clips, and use those; its song then scored 0.6-0.93 and its calls stayed below 0.55.
   * **trained**: a small logistic-regression head on Perch embeddings.
 
   ```powershell
@@ -171,6 +175,22 @@ Every analysed window gets two scores:
   chirpwatcher train --bird ZF_26251 --song labels/song --not-song labels/not_song
   chirpwatcher rescore --bird ZF_26251   # re-score its files with the new head (no Perch run)
   ```
+
+  No time to label? If the bird has a reference, let the reference label the examples:
+
+  ```powershell
+  chirpwatcher train --bird NG_152 --from-scores   # GUI: the bird's Tools tab
+  chirpwatcher rescore --bird NG_152
+  ```
+
+  This takes the bird's own windows that the reference is sure about (score >= 0.7 = song,
+  a random 3000 below 0.3 = not song) and trains the head on them. One reference centroid
+  cannot separate short song phrases from calls well; the head can. On nightingale NG_152 it
+  raised the share of correctly classified borderline windows from 80% to 90% (song
+  files 190 -> 240, nearly all of the added ones real song). Tune with `--song-above`,
+  `--not-song-below`, `--max-not-song`; add `--song`/`--not-song` folders to mix in
+  hand-labelled clips. Once a head exists the bird uses it (`song.method: auto`); delete
+  `<bird output>/models/song_head.joblib` to go back to the reference.
   * **zero_shot**: the vocal score used as the song score. Not a song detector (for zebra and
     Bengalese finches it scores calls higher than song); only a fallback.
 

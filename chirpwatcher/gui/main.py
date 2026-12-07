@@ -109,6 +109,17 @@ def _table(headers: list[str]) -> QTableWidget:
     return t
 
 
+def confirm(parent, title: str, text: str, ok: str = "Continue") -> bool:
+    """'Are you sure?' for actions that change or delete data. Cancel is the default (Enter/Esc)."""
+    box = QMessageBox(QMessageBox.Warning, title, text, parent=parent)
+    yes = box.addButton(ok, QMessageBox.AcceptRole)
+    cancel = box.addButton(QMessageBox.Cancel)
+    box.setDefaultButton(cancel)
+    box.setEscapeButton(cancel)
+    box.exec_()
+    return box.clickedButton() is yes
+
+
 def _muted(text: str) -> QLabel:
     lab = QLabel(text)
     lab.setStyleSheet(f"color:{MUTED_C}")
@@ -297,7 +308,9 @@ class CommandPanel(QGroupBox):
         self.win.refresh_slow()
 
     def kill(self):
-        if self.proc:
+        if self.proc and confirm(self, "Stop this command?",
+                                 f"Stop '{getattr(self, 'cmd', 'the command')}' now? Work it has finished is kept; "
+                                 "the file it is on is redone next time.", ok="Stop it"):
             self.proc.kill()
 
 
@@ -486,7 +499,11 @@ class DefaultsPage(QWidget):
         b.setToolTip("Checks WSL and the NVIDIA GPU, installs TensorFlow for the GPU inside WSL if needed "
                      "(a few GB, several minutes, no admin rights), compares speed with the CPU and switches "
                      "Perch to the GPU. Output below.")
-        b.clicked.connect(lambda: win.commands.run(["setup-gpu"]))
+        b.clicked.connect(lambda: confirm(
+            self, "Set up the GPU?",
+            "Check WSL and the GPU, and if needed install TensorFlow for the GPU inside WSL (about 3 GB, "
+            "several minutes). If the test passes, the station's Device setting becomes 'wsl'.",
+            ok="Set up") and win.commands.run(["setup-gpu"]))
         gl.addWidget(b)
         gl.addWidget(_muted("Windows TensorFlow cannot use the GPU; with an NVIDIA GPU, Perch can run on it "
                             "through WSL2, usually 10-30x faster. One click: check, install, test, switch on."), 1)
@@ -728,7 +745,7 @@ class BirdPage(QWidget):
         f.addRow("Song threshold", self.f_thr)
         r = QHBoxLayout()
         for text, fn, tip in (
-                ("Re-score from stored embeddings", lambda: self.run(["rescore"]),
+                ("Re-score from stored embeddings", self.rescore,
                  "After changing the reference: fast, no Perch run. Saves first."),
                 ("Re-flag at this threshold", self.rethreshold,
                  "Uses stored scores (fast). Saves the threshold first.")):
@@ -804,6 +821,12 @@ class BirdPage(QWidget):
         b = QPushButton("Train from song / not_song")
         b.clicked.connect(self.train)
         ll.addWidget(b, 2, 1, 1, 2)
+        b = QPushButton("Train from the reference (no labelling)")
+        b.setToolTip("Learn song vs. calls/noise from this bird's own analysed windows: those its song "
+                     "reference is sure about (score >= 0.7 song, < 0.3 not song). Helps when short song "
+                     "phrases score too low or calls too high. Then re-score.")
+        b.clicked.connect(self.train_from_scores)
+        ll.addWidget(b, 3, 1, 1, 2)
         ll.setColumnStretch(3, 1)
         note = _muted("Commands run in the background. If the watcher is running it pauses this bird while "
                       "the command works (other birds continue), and picks up the result afterwards.")
@@ -930,8 +953,19 @@ class BirdPage(QWidget):
         p = cfg.output_dir / "reports" / f"{day}.html"
         open_path(p if p.exists() else cfg.output_dir / "reports" / "index.html")
 
+    def rescore(self):
+        if confirm(self, "Re-score?", f"Re-score every file of {self.name} with the current reference? "
+                   "Song scores, song flags and bouts are replaced (no Perch run; a few seconds to minutes). "
+                   "Reports change accordingly.", ok="Re-score"):
+            self.run(["rescore"])
+
     def rethreshold(self):
         thr = self.f_thr.get()
+        if not confirm(self, "Re-flag files?",
+                       f"Re-flag every file of {self.name} as song / not song at threshold "
+                       f"{'the method default' if thr is None else f'{thr:.3f}'}? Song files, bouts and song "
+                       "time change; the threshold is saved.", ok="Re-flag"):
+            return
         self.run(["rethreshold"] + ([] if thr is None else ["--threshold", f"{thr:.3f}"]))
 
     def _browse_like(self):
@@ -944,6 +978,12 @@ class BirdPage(QWidget):
         if self.like.text().strip():
             args += ["--like", self.like.text().strip()]
         if self.replace.isChecked():
+            base = self.cfg().output_dir / "starter_reference"
+            n = len(list(base.rglob("*.wav"))) if base.exists() else 0
+            if n and not confirm(self, "Replace starter clips?",
+                                 f"Delete the {n} existing clips in\n{base}\nand make new ones? Clips you "
+                                 "reviewed (or kept) there are lost.", ok="Delete and replace"):
+                return
             args.append("--replace")
         self.run(args)
 
@@ -986,7 +1026,20 @@ class BirdPage(QWidget):
         if not (d / "song").is_dir() or not (d / "not_song").is_dir():
             QMessageBox.warning(self, "Labels", f"Expected folders {d / 'song'} and {d / 'not_song'}.")
             return
+        head = self.cfg().head_path
+        if head.exists() and not confirm(self, "Replace the trained detector?",
+                                         f"{head} exists. Train a new one from {d} and replace it?",
+                                         ok="Replace"):
+            return
         self.run(["train", "--song", str(d / "song"), "--not-song", str(d / "not_song")])
+
+    def train_from_scores(self):
+        head = self.cfg().head_path
+        if head.exists() and not confirm(self, "Replace the trained detector?",
+                                         f"{head} exists. Train a new one from the reference scores "
+                                         "and replace it?", ok="Replace"):
+            return
+        self.run(["train", "--from-scores"])
 
 
 # ============================================================ add a bird ====
@@ -1338,8 +1391,16 @@ class MainWindow(QMainWindow):
 
     # ----------------------------------------------------------- file ops --
     def new(self, ask: bool = True):
-        if ask and not self._maybe_discard():
-            return
+        if ask:
+            if not self._maybe_discard():
+                return
+            if (self.path or self.station.birds) and not confirm(
+                    self, "New station?",
+                    "Start a new, empty station? This only clears the window: "
+                    + (f"{self.path} stays on disk and can be opened again with Open."
+                       if self.path else "the birds you added are not saved anywhere."),
+                    ok="New station"):
+                return
         self.path, self.station, self.dirty = None, Station(), False
         self._title()
         self._rebuild_list()
