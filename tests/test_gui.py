@@ -127,3 +127,40 @@ def test_new_station_asks_first(app, tmp_path, monkeypatch):
     assert w.station.names() == [] and w.path is None
     assert len(load_station(p).birds) == 2  # the file on disk is untouched
     w.close()
+
+
+def test_what_opens_on_start(app, tmp_path, monkeypatch):
+    from chirpwatcher.gui.main import startup_choice
+    here, other = tmp_path / "here", tmp_path / "other"
+    here.mkdir()
+    other.mkdir()
+    last = _write_station(other)
+    pick = other / "picked.yaml"
+    pick.write_text(last.read_text())
+    assert startup_choice("empty", str(pick), str(last), here) == (None, "")
+    assert startup_choice("last", None, str(last), here) == (str(last), "")
+    assert startup_choice("file", str(pick), str(last), here) == (str(pick), "")
+    p, note = startup_choice("file", str(here / "gone.yaml"), str(last), here)
+    assert p is None and "not there" in note
+    # station.yaml in the start folder; without one, the last station used (and a note saying so)
+    p, note = startup_choice("station", None, str(last), here)
+    assert p == str(last) and "No station.yaml" in note
+    own = _write_station(here)
+    assert startup_choice("station", None, str(last), here) == (str(own), "")
+    assert startup_choice(None, None, None, here) == (str(own), "")  # the default: station.yaml here
+    assert startup_choice("last", None, None, here)[0] is None
+    # the window follows the saved choice when no file is given, and a given file wins
+    prefs = {"start_mode": "file", "start_file": str(pick), "last_config": str(last)}
+    monkeypatch.setattr("chirpwatcher.gui.main.QSettings.value", lambda self, k, *a, **kw: prefs.get(k))
+    monkeypatch.chdir(here)
+    w = MainWindow(None)
+    assert w.path == str(pick.resolve()) and w.start_actions["file"].isChecked()
+    assert str(pick) in w.start_actions["file"].text()
+    w.close()
+    w = MainWindow(str(last))
+    assert w.path == str(last.resolve())
+    w.close()
+    prefs["start_mode"] = "empty"
+    w = MainWindow(None)
+    assert w.path is None and w.list.count() == 2  # overview and defaults only
+    w.close()

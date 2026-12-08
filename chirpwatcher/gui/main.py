@@ -19,11 +19,11 @@ from pathlib import Path
 
 from PyQt5.QtCore import QDate, QProcess, QProcessEnvironment, QSettings, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QTextCursor
-from PyQt5.QtWidgets import (QAction, QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
+from PyQt5.QtWidgets import (QAction, QActionGroup, QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
                              QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-                             QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
+                             QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
                              QPushButton, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTableWidget,
-                             QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
+                             QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 from chirpwatcher import runtime
 from chirpwatcher.config import DEFAULTS, _merge
@@ -36,6 +36,33 @@ NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 DETACHED = (0x00000008 | 0x00000200) if sys.platform == "win32" else 0  # DETACHED_PROCESS | NEW_PROCESS_GROUP
 
 OK_C, WARN_C, BAD_C, MUTED_C = "#2e8b57", "#d08a00", "#c0392b", "#777777"
+
+# What the GUI opens when started without a file (a file given on the command line always wins)
+START_MODES = ("empty", "station", "last", "file")
+START_DEFAULT = "station"
+
+
+def startup_choice(mode: str | None, start_file: str | None, last: str | None, cwd: str | os.PathLike):
+    """(station file to open or None for an empty station, a note when the choice could not be
+    followed). Modes: "empty"; "station" = station.yaml (else config.yaml) in the folder the GUI is
+    started from, else the last station used; "last" = the last station used; "file" = start_file."""
+    mode = mode if mode in START_MODES else START_DEFAULT
+    ok = lambda f: bool(f) and Path(f).is_file()
+    if mode == "empty":
+        return None, ""
+    if mode == "file":
+        if ok(start_file):
+            return str(start_file), ""
+        return None, f"The start file {start_file or '(none chosen)'} is not there; started with an empty station."
+    note = ""
+    if mode == "station":
+        for cand in ("station.yaml", "config.yaml"):
+            if (Path(cwd) / cand).is_file():
+                return str(Path(cwd) / cand), ""
+        note = f"No station.yaml in {cwd}; "
+    if ok(last):
+        return str(last), (note + "opened the last station used.") if note else ""
+    return None, (note or "No station used before; ") + "started with an empty station."
 SPARK = "▁▂▃▄▅▆▇█"
 
 
@@ -1423,18 +1450,39 @@ class MainWindow(QMainWindow):
                 a.setShortcut(key)
             a.triggered.connect(fn)
             tb.addAction(a)
+        self.start_btn = QToolButton()
+        self.start_btn.setText("On start")
+        self.start_btn.setPopupMode(QToolButton.InstantPopup)
+        self.start_menu = QMenu(self)
+        self.start_group = QActionGroup(self)
+        self.start_actions = {}
+        for mode in START_MODES:
+            a = self.start_menu.addAction(mode)
+            a.setCheckable(True)
+            a.setData(mode)
+            self.start_group.addAction(a)
+            self.start_actions[mode] = a
+        self.start_menu.aboutToShow.connect(self._start_menu_update)
+        self.start_group.triggered.connect(self._set_start_mode)
+        self.start_btn.setMenu(self.start_menu)
+        tb.addWidget(self.start_btn)
         self.path_lbl = QLabel()
         self.path_lbl.setStyleSheet(f"color:{MUTED_C}; margin-left:12px")
         tb.addWidget(self.path_lbl)
 
         self.resize(1250, 900)
-        last = self.prefs.value("last_config")
         if path and Path(path).exists():
             self.load(path)
-        elif not path and last and Path(last).exists():
-            self.load(last)
         else:
-            self.new(ask=False)
+            p, note = startup_choice(self.prefs.value("start_mode"), self.prefs.value("start_file"),
+                                     self.prefs.value("last_config"), os.getcwd())
+            if p:
+                self.load(p)
+            else:
+                self.new(ask=False)
+            if note:
+                self.statusBar().showMessage(note, 15000)
+        self._start_menu_update()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(2000)
@@ -1531,6 +1579,37 @@ class MainWindow(QMainWindow):
         name = self.path or "unsaved station"
         self.setWindowTitle(f"ChirpWatcher - {Path(name).name}{' *' if self.dirty else ''}")
         self.path_lbl.setText(str(name))
+
+    # ------------------------------------------------- what opens on start --
+    def _start_mode(self) -> str:
+        m = self.prefs.value("start_mode")
+        return m if m in START_MODES else START_DEFAULT
+
+    def _start_menu_update(self):
+        last, f, cwd = self.prefs.value("last_config"), self.prefs.value("start_file"), os.getcwd()
+        labels = {"empty": "An empty station",
+                  "station": f"station.yaml where it is started (now {cwd}), else the last used",
+                  "last": f"The last station used ({last or 'none yet'})",
+                  "file": f"This file: {f} (choose another...)" if f else "A specific file..."}
+        mode = self._start_mode()
+        for m, a in self.start_actions.items():
+            a.setText(labels[m])
+            a.setChecked(m == mode)
+        self.start_btn.setToolTip("What ChirpWatcher opens when started without a file:\n" + labels[mode]
+                                  + "\n(a file given on the command line, chirpwatcher gui -c FILE, always wins)")
+
+    def _set_start_mode(self, a):
+        mode = a.data()
+        if mode == "file":
+            cur = self.prefs.value("start_file") or self.path or ""
+            p, _ = QFileDialog.getOpenFileName(self, "Station to open on start", cur, "YAML (*.yaml *.yml)")
+            if not p:
+                self._start_menu_update()  # keep the previous choice
+                return
+            self.prefs.setValue("start_file", str(Path(p).resolve()))
+        self.prefs.setValue("start_mode", mode)
+        self._start_menu_update()
+        self.statusBar().showMessage("On start: " + self.start_actions[mode].text(), 8000)
 
     # ---------------------------------------------------------- birds ops --
     def add_bird(self, template: dict | None = None):

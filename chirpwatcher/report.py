@@ -3078,11 +3078,32 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
     f2 = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.07,
                        subplot_titles=("Share of each syllable type per day", "Duration per type (median)",
                                        "Mean frequency per type (median)"))
+    # The stack's order (bottom to top) can be switched: song order, the most common types overall at the
+    # bottom, or each day's most common at the bottom; unsorted always on top. Each bar starts at an explicit
+    # base (bars overlaid, not stacked by plotly), so only the bases change.
+    sh = per.pivot(index="day", columns="type", values="share").fillna(0.0)
+    real = [c for c in types if c >= 0]
+    tail = [-1] if -1 in types else []
+    overall = sorted(real, key=lambda c: (-cnt[c], c)) + tail
+    stacks = {"song": {d: types for d in sh.index}, "share": {d: overall for d in sh.index},
+              "day": {d: sorted(real, key=lambda c: (-sh.at[d, c] if c in sh.columns else 0, c)) + tail
+                      for d in sh.index}}
+
+    def bases(how: str, c: int, ds) -> list:
+        out = []
+        for d in ds:
+            o = stacks[how][d]
+            out.append(round(float(sum(sh.at[d, x] for x in o[:o.index(c)] if x in sh.columns)), 3))
+        return out
+    bar_ix, base_by = [], {k: [] for k in stacks}
     for c in types:
         g = per[per["type"] == c].sort_values("day")
         name, col = sy.type_name(c), _type_colour(c)
+        bar_ix.append(len(f2.data))
+        for k in stacks:
+            base_by[k].append(bases(k, c, g["day"]))
         f2.add_bar(x=_noon(g["day"]), y=g["share"], name=name, legendgroup=name, marker_color=col,
-                   width=0.7 * 86400000, row=1, col=1, textposition="none",
+                   base=base_by["song"][-1], width=0.7 * 86400000, row=1, col=1, textposition="none",
                    text=[f"{name}: {s:.0f}% ({n} of {tot[d]})" for d, s, n in zip(g["day"], g["share"], g["n"])],
                    hovertemplate="%{text}<extra></extra>")
         if c < 0:
@@ -3101,8 +3122,13 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
     f2.update_yaxes(title_text="% of syllables", range=[0, 100], row=1, col=1)
     f2.update_yaxes(title_text="ms", type="log", tickvals=[5, 10, 20, 50, 100, 200, 500, 1000], row=2, col=1)
     f2.update_yaxes(title_text="kHz", row=3, col=1)
-    f2.update_layout(height=820, barmode="stack", meta=dict(dayaxes=["xaxis", "xaxis2", "xaxis3"]),
-                     legend=dict(font=dict(size=11), traceorder="normal"))
+    order_btns = [dict(method="restyle", label=lab, args=[{"base": base_by[k]}, bar_ix])
+                  for lab, k in (("song order", "song"), ("by share", "share"), ("by share, each day", "day"))]
+    f2.update_layout(height=820, barmode="overlay", meta=dict(dayaxes=["xaxis", "xaxis2", "xaxis3"]),
+                     legend=dict(font=dict(size=11), traceorder="normal"),
+                     updatemenus=[dict(type="buttons", direction="right", x=0, y=1.0, xanchor="left",
+                                       yanchor="bottom", showactive=True, active=0, pad=dict(r=2, t=2, b=2),
+                                       font=dict(size=11), buttons=order_btns)])  # left: the plot's toolbar is right
     _add_events(f2, events, shift)
 
     # 3. table: one row per type with its average spectrogram

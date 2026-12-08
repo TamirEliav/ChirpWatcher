@@ -458,8 +458,10 @@ def cmd_development(args):
 
 def cmd_gui(args):
     from chirpwatcher.gui.main import main as gui_main
-    p = _path(args)
-    sys.exit(gui_main(p if Path(p).exists() else None))
+    # without -c, the GUI opens what its "On start" menu says (by default station.yaml here, else the last used)
+    if args.config and not Path(args.config).exists():
+        sys.exit(f"{args.config} not found")
+    sys.exit(gui_main(args.config or None))
 
 
 # ------------------------------------------------------------------ birds --

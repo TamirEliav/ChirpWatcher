@@ -40,6 +40,17 @@ chirpwatcher gui            # or chirpwatcher-gui (no console window)
 The GUI is a control panel for a station; it never shows analysis plots (those are the
 HTML reports, which it opens in your browser).
 
+**Which station it opens**: `chirpwatcher gui -c FILE` (or `chirpwatcher-gui FILE`) opens that
+file. Without one, the toolbar's **On start** menu decides, and is remembered:
+
+* *An empty station*;
+* *station.yaml where it is started* (the default): `station.yaml` (else `config.yaml`) in the
+  folder you start ChirpWatcher from, else the last station used;
+* *The last station used* (the last one opened or saved);
+* *A specific file*, chosen once.
+
+If the choice can't be followed (e.g. the file is gone), the status bar says what was opened instead.
+
 * **Top bar**: start/stop the one watcher that serves all birds, and open the station dashboard.
 * **Bird list** (left): a dot per bird (green = new files arriving, amber/red = none for a
   while, grey = off or no files), a tick to switch watching on/off, **Add...** (a small
@@ -479,6 +490,10 @@ off with `development.enabled: false`, GUI: Settings, *Song development*):
   the syllable map (colour by type, day or duration), the share of each type per day, each
   type's duration and mean frequency over the days, and a table with each type's average
   spectrogram.
+  * The share of each type per day is a stack per day; buttons set its order (bottom to top):
+    *song order*, *by share* (the most common types overall at the bottom, the same order every
+    day) or *by share, each day* (each day's most common at the bottom). Colours and letters
+    stay; unsorted is always on top.
   * Pointing at a dot shows the syllable zoomed in. Bars above and below the spectrogram
     (nothing is drawn over it) mark this syllable (thick, in its type's colour) and the
     bout's other syllables (thin, each in its own type's colour), with each one's type letter

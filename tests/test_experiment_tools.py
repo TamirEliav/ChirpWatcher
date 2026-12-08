@@ -297,6 +297,7 @@ def test_syllable_types_in_the_report(tmp_path):
     assert mean.shape[1:] == (sy.NF, sy.NT)
     idx = (write_reports(cfg, store) / "index.html").read_text(encoding="utf-8")
     assert 'id="syllables"' in idx and "Share of each syllable type per day" in idx and "data:image/png" in idx
+    assert '"label":"by share, each day"' in idx and '"barmode":"overlay"' in idx  # the stack's order can be switched
     assert 'id="syntax"' in idx and "Previous syllable: what comes before" in idx and 'id="syn-types"' in idx and 'id="cwgraph"' in idx and "cwGraph(" in idx and "window.CW_SYL" in idx
     assert 'id="cwmapgraph"' in idx and '"reps"' in idx and '"gaps"' in idx and "window.cwSpec" in idx  # hearing the graph
     assert "window.CW_SYLDAYS" in idx and '"dragmode":"lasso"' in idx and "plotly_selected" in idx  # a region of the map
