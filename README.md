@@ -495,6 +495,19 @@ off with `development.enabled: false`, GUI: Settings, *Song development*):
   * Beside the spectrogram, a small copy of the map shows the same way, dark up to the
     syllable playing, so you can hear the sequence and see it move through the syllable
     space; a box marks the playing syllable's letter. Click a dot on it to go to that syllable.
+  * **A region of the map**: choose *box select* or *lasso* (buttons at the top right of the
+    map) and draw around a region, e.g. a cluster, part of one, or the stray dots between
+    clusters. A panel opens at the bottom with:
+    * what the region holds: how many syllables, the share of each type, and the days they
+      come from (a small bar per day; hover a bar for its count and share of that day);
+    * a random pick of 40 of its syllables (*+ 40 more*, *↻ new pick*) as a gallery of
+      spectrograms side by side, at one time scale so lengths compare;
+    * *▶ play all*: the pick played one after another, with a gap you choose (0.1–2 s) and the
+      same speeds as the player; click a spectrogram to hear it, **space** plays / pauses,
+      **←** / **→** go back / on. The one chosen is shown larger with its bout's letters, the
+      pick is ringed on the map and the one playing has a blue ring.
+    * Double-click a spectrogram (or *open in its bout*) for the full player; *◀ back to the
+      region* returns to the same pick. Double-click the map to clear the region.
 * **Syntax** (the order of the syllables within bouts), looked at both ways: two transition
   matrices side by side, **next syllable** (for each syllable, how often each type comes
   next, or the bout ends) and **previous syllable** (for each syllable, how often each type

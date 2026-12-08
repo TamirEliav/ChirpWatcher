@@ -277,6 +277,7 @@ def test_syllable_types_in_the_report(tmp_path):
     idx = (write_reports(cfg, store) / "index.html").read_text(encoding="utf-8")
     assert 'id="syllables"' in idx and "Share of each syllable type per day" in idx and "data:image/png" in idx
     assert 'id="syntax"' in idx and "Previous syllable: what comes before" in idx and 'id="syn-types"' in idx and 'id="cwgraph"' in idx and "cwGraph(" in idx and "window.CW_SYL" in idx
+    assert "window.CW_SYLDAYS" in idx and '"dragmode":"lasso"' in idx and "plotly_selected" in idx  # a region of the map
     seq = sy.sequences(t)["seq"]
     assert sy.syntax_stats(sy.transition_counts(seq, int(t["type"].max()) + 1))["consistency"] > 0.85  # every C but the last of a bout goes on to A
     store.close()

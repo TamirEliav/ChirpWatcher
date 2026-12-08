@@ -397,6 +397,24 @@ SPEC_CSS = """
 #cwmodal .exl { position:absolute; top:0; cursor:pointer; border-radius:3px; z-index:2; }
 #cwmodal .exl:hover { background:rgba(30,136,229,.18); outline:1px solid rgba(30,136,229,.6); }
 #cwmodal .exc kbd, #cwmodal .note kbd { font-size:10px; border:1px solid var(--line); border-radius:3px; padding:0 3px; color:var(--muted); }
+#cwmodal .selrow { display:flex; gap:16px; align-items:flex-start; flex-wrap:wrap; margin-top:2px; }
+#cwmodal .selnow { flex:1; min-width:320px; }
+#cwmodal .selnow .seli { font-size:12px; color:var(--muted); margin-bottom:3px; }
+#cwmodal .selnow .seli button { font-size:11px; margin-left:6px; cursor:pointer; }
+#cwmodal .selnow canvas { max-width:100%; cursor:pointer; }
+#cwmodal .sels { flex:none; width:300px; font-size:12px; color:var(--muted); line-height:1.5; }
+#cwmodal .selt { display:inline-block; margin-right:10px; white-space:nowrap; }
+#cwmodal .selt span { font-size:11px; }
+#cwmodal .seld { display:block; margin-top:3px; }
+#cwmodal .selg { display:flex; flex-wrap:wrap; gap:5px; margin-top:8px; max-height:30vh; overflow:auto; padding:3px; }
+#cwmodal .selk { position:relative; height:64px; border:1px solid var(--line); border-top:3px solid var(--c);
+                 border-radius:3px; background:#fff; cursor:pointer; line-height:0; }
+#cwmodal .selk canvas { display:block; }
+#cwmodal .selk span { position:absolute; left:1px; top:1px; font:bold 10px/1 system-ui, sans-serif; color:#fff;
+                      background:var(--c); border-radius:2px; padding:1px 3px; }
+#cwmodal .selk.wait { background:repeating-linear-gradient(45deg, rgba(128,128,128,.08) 0 6px, transparent 6px 12px); }
+#cwmodal .selk.bad { background:rgba(209,73,91,.12); }
+#cwmodal .selk.on { outline:2px solid #1e88e5; outline-offset:1px; }
 #cwspec .msg { color:#d1495b; }
 #cwspec { position:sticky; top:0; z-index:10; }
 #cwspec .cwchip { display:inline-flex; align-items:center; border:1px solid var(--line); border-radius:10px;
@@ -1339,9 +1357,11 @@ SPEC_JS = r"""
   document.body.appendChild(modal);
   const body = modal.querySelector('.body');
   let url = null, keys = null, rate = 1;
+  let backTo = null, onClose = null;  // back to a selected region from a syllable opened from it; what closing it stops
   document.addEventListener('keydown', e => { if (keys && modal.style.display === 'flex') keys(e); });
   function close() {
     keys = null;
+    if (onClose) { const f = onClose; onClose = null; f(); }
     body.querySelectorAll('audio').forEach(a => a.pause());
     body.innerHTML = ''; modal.style.display = 'none';
     document.body.style.paddingBottom = '';
@@ -1354,9 +1374,10 @@ SPEC_JS = r"""
     const h = dock(), r = gd.getBoundingClientRect(), y = r.top + py, free = innerHeight - h;
     if (y < 50 || y > free - 30) window.scrollBy({top: y - free / 2, behavior: 'smooth'});
   }
-  modal.addEventListener('click', e => { if (e.target === modal) close(); });
-  modal.querySelector('.x').addEventListener('click', close);
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+  const closeAll = () => { backTo = null; close(); };
+  modal.addEventListener('click', e => { if (e.target === modal) closeAll(); });
+  modal.querySelector('.x').addEventListener('click', closeAll);
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeAll(); });
   async function open(cd) {
     hide();
     close();
@@ -1390,7 +1411,8 @@ SPEC_JS = r"""
     for (let t = Math.ceil(a / step) * step; t <= b + 1e-9; t += step)
       ticks += `<span style="left:${px(t)}px">${syl ? t.toFixed(1) : t}s</span>`;
     url = URL.createObjectURL(au.file);
-    const ctl = syl ? '<div class="exc"><button type="button" data-k="s">&#9654; syllable <kbd>S</kbd></button> ' +
+    const ctl = syl ? '<div class="exc">' + (backTo ? '<button type="button" data-k="back" title="back to the selected region">' +
+      '&#9664; back to the region</button> ' : '') + '<button type="button" data-k="s">&#9654; syllable <kbd>S</kbd></button> ' +
       '<button type="button" data-k="b">&#9654; whole bout <kbd>B</kbd></button> <label>speed <select>' +
       [1, 0.5, 0.25].map(v => `<option value="${v}"${v === rate ? ' selected' : ''}>${v === 1 ? '1&times;' : v === 0.5 ?
         '&frac12;&times; (an octave lower)' : '&frac14;&times; (two octaves lower)'}</option>`).join('') +
@@ -1506,6 +1528,8 @@ SPEC_JS = r"""
       reveal(gd, xa._offset + xa.l2p(p[0]), ya._offset + ya.l2p(p[1]));
     };
     ex.querySelector('[data-k=m]').addEventListener('click', showDot);
+    const bk = ex.querySelector('[data-k=back]');
+    if (bk) bk.addEventListener('click', () => backTo && backTo());
     setTimeout(showDot, 30);
     // Syllable: S plays just it (also on opening), B the whole bout; the player's own play button and
     // a click on the spectrogram play on from there, without stopping. After S the playhead goes back
@@ -1558,6 +1582,224 @@ SPEC_JS = r"""
     sylPlay();
   }
 
+  // ---- a region of the syllable map (box or lasso select): what it holds (types, days), a random
+  // pick of its syllables side by side, played one after another
+  const PICK = 40;
+  let gap = 0.5, actx = null, selState = null, selTok = 0;
+  const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+  const notOurs = z => !/^cw(sel|now|las)$/.test(z.name || '');
+  function lasShapes(S) {
+    const gd = S.gd, pick = S.order.slice(0, S.n);
+    if (!window.Plotly || !gd.layout || !pick.length) return;
+    const t0 = gd.data[pick[0].ti] || {}, xr = t0.xaxis || 'x', yr = t0.yaxis || 'y', now = pick[S.cur];
+    const c = (p, r, col, w, name) => ({type: 'circle', name, xref: xr, yref: yr, xsizemode: 'pixel', ysizemode: 'pixel',
+      xanchor: p.x, yanchor: p.y, x0: -r, x1: r, y0: -r, y1: r, line: {color: col, width: w}, layer: 'above'});
+    Plotly.relayout(gd, {shapes: (gd.layout.shapes || []).filter(notOurs).concat(
+      pick.map(p => c(p, 4.5, 'rgba(255,255,255,.9)', 2.5, 'cwlas')), pick.map(p => c(p, 4.5, '#222', 1, 'cwlas')),  // light and dark pages
+      now ? [c(now, 10, '#fff', 4, 'cwnow'), c(now, 10, '#1e88e5', 2.5, 'cwnow')] : [])});
+  }
+  // a syllable of the pick: half a second either side kept, for its spectrograms and its sound
+  async function selLoad(it) {
+    if (it.ctx) return it;
+    const au = await audio(it.cd[0]), a0 = Math.max(0, it.cd[1] - 0.5), b0 = Math.min(au.dur, it.cd[2] + 0.5);
+    it.ctx = au.x.slice(Math.floor(a0 * au.sr), Math.ceil(b0 * au.sr));
+    it.sr = au.sr; it.a0 = a0; it.b0 = b0; it.file = au.file.name;
+    return it;
+  }
+  function selTile(it, H) {  // just the syllable (40 ms either side), 300 px a second like the player
+    const pps = 300, c = spectrogram({x: it.ctx, sr: it.sr}, 0, it.b0 - it.a0, pps, H);
+    const x0 = Math.max(0, (it.cd[1] - 0.04 - it.a0) * pps), w = Math.round(Math.max(16, Math.min(c.width - x0, (it.cd[2] - it.cd[1] + 0.08) * pps)));
+    const t = document.createElement('canvas'); t.width = w; t.height = H;
+    t.getContext('2d').drawImage(c, x0, 0, w, H, 0, 0, w, H);
+    return t;
+  }
+  const textOf = it => { const t = it.gd.data[it.ti], a = t && t.text; return a && a[it.pi] ? String(a[it.pi]) : sylName(it.cd[6]); };
+  function onSelected(gd, ev) {
+    const pts = ((ev && ev.points) || []).map(p => ({cd: norm(p.customdata), gd, ti: p.curveNumber,
+      pi: p.pointNumber !== undefined ? p.pointNumber : p.pointIndex, x: +p.x, y: +p.y}))
+      .filter(p => p.cd && p.cd[3] === SYL && isFinite(p.x) && isFinite(p.y));
+    if (!pts.length) return;
+    showSel({gd, pts, order: shuffle(pts.slice()), n: Math.min(PICK, pts.length), cur: -1});
+  }
+  function selSummary(S) {
+    const tot = S.pts.length, by = new Map();
+    S.pts.forEach(p => by.set(p.cd[6], (by.get(p.cd[6]) || 0) + 1));
+    const chips = [...by].sort((u, v) => v[1] - u[1]).map(([ty, n]) =>
+      `<span class="selt" title="${ty < 0 ? 'not sorted into a type' : 'type ' + esc(sylName(ty))}"><b style="color:${sylColor(ty)}">&#9632; ` +
+      `${esc(sylName(ty))}</b> ${n.toLocaleString()} <span>(${Math.round(100 * n / tot)}%)</span></span>`).join('');
+    const D = window.CW_SYLDAYS || {days: [], n: []}, nd = D.days.length, per = new Array(nd).fill(0);
+    S.pts.forEach(p => { const d = Math.round(p.cd[7]); if (d >= 0 && d < nd) per[d]++; });
+    let days = '';
+    if (nd) {
+      const got = per.map((n, d) => n ? d : -1).filter(d => d >= 0);
+      let acc = 0, half = got[0];
+      for (const d of got) { acc += per[d]; if (acc >= tot / 2) { half = d; break; } }
+      days = got.length ? `<div>days: ${esc(D.days[got[0]])} &ndash; ${esc(D.days[got[got.length - 1]])}` +
+        (got.length > 2 ? `, half of them by ${esc(D.days[half])}` : '') + '</div><canvas class="seld"></canvas>' : '';
+    }
+    return {html: `<div>types:</div><div>${chips}</div>${days}`, per, D};
+  }
+  function drawDays(cv, per, D) {
+    const nd = per.length, W = 300, H = 44, B = 32, dpr = window.devicePixelRatio || 1, bw = W / Math.max(1, nd);
+    cv.width = W * dpr; cv.height = H * dpr; cv.style.width = W + 'px'; cv.style.height = H + 'px';
+    const g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const mx = Math.max(1, ...per);
+    g.fillStyle = 'rgba(128,128,128,.25)'; g.fillRect(0, B, W, 1);
+    g.fillStyle = '#1e88e5';
+    per.forEach((n, d) => { if (n) { const h = Math.max(1.5, (B - 2) * n / mx); g.fillRect(d * bw + .5, B - h, Math.max(1, bw - 1), h); } });
+    g.fillStyle = '#8a9097'; g.font = '10px system-ui, sans-serif'; g.textBaseline = 'top';
+    g.textAlign = 'left'; g.fillText(D.days[0] || '', 0, B + 3);
+    g.textAlign = 'right'; g.fillText(D.days[nd - 1] || '', W, B + 3);
+    cv.addEventListener('mousemove', ev => {
+      const d = Math.min(nd - 1, Math.max(0, Math.floor((ev.clientX - cv.getBoundingClientRect().left) / bw)));
+      cv.title = `${D.days[d]}: ${per[d]} of the region` + (D.n[d] ? ` (${(100 * per[d] / D.n[d]).toFixed(1)}% of that day's ${D.n[d]} syllables)` : '');
+    });
+  }
+  function showSel(S) {
+    hide(); close();
+    const my = ++selTok;
+    selState = S; backTo = () => showSel(S);
+    modal.style.display = 'flex';
+    const tot = S.pts.length, pick = S.order.slice(0, S.n), sum = selSummary(S);
+    const rates = [1, 0.5, 0.25].map(v => `<option value="${v}"${v === rate ? ' selected' : ''}>${v === 1 ? '1&times;' :
+      v === 0.5 ? '&frac12;&times;' : '&frac14;&times;'}</option>`).join('');
+    const gaps = [0.1, 0.25, 0.5, 1, 2].map(v => `<option value="${v}"${v === gap ? ' selected' : ''}>${v} s</option>`).join('');
+    body.innerHTML = `<div class="cwsel"><div class="exh"><b>${tot.toLocaleString()}</b> syllable${tot === 1 ? '' : 's'} in the region` +
+      (tot > pick.length ? ` &middot; ${pick.length} of them, picked at random` : ' &middot; in random order') + '</div>' +
+      (on ? '<div class="exc"><button type="button" data-k="p"></button><button type="button" data-k="prev" title="previous (&larr;)">&#9664;</button>' +
+        '<button type="button" data-k="next" title="next (&rarr;)">&#9654;&#9654;</button> ' +
+        `<label>gap <select data-k="gap">${gaps}</select></label> <label>speed <select data-k="rate">${rates}</select></label> ` +
+        '<button type="button" data-k="new" title="another random pick from the region">&#8635; new pick</button>' +
+        (tot > pick.length ? `<button type="button" data-k="more">+ ${Math.min(PICK, tot - pick.length)} more</button>` : '') +
+        '<button type="button" data-k="m" title="Scroll the page to the region on the syllable map">&#9678; show on the map</button>' +
+        ' <span class="note">click a spectrogram to hear it (double-click: open it in its bout); <kbd>space</kbd> play / pause, ' +
+        '<kbd>&larr;</kbd> <kbd>&rarr;</kbd> previous / next; the pick is ringed on the map, the one playing in blue</span></div>'
+        : '<p class="note">Tick &ldquo;Show spectrograms&rdquo; at the top of the page to see and hear these syllables.</p>') +
+      `<div class="selrow">${on ? '<div class="selnow"><div class="seli"></div><div class="selc"></div></div>' : ''}` +
+      `<div class="sels">${sum.html}</div></div>${on ? '<div class="selg"></div>' : ''}</div>`;
+    const root = body.querySelector('.cwsel'), dcv = root.querySelector('.seld');
+    if (dcv) drawDays(dcv, sum.per, sum.D);
+    lasShapes(S);
+    const centre = () => {
+      const fl = S.gd._fullLayout, t = S.gd.data[S.pts[0].ti] || {};
+      const xa = fl && fl[(t.xaxis || 'x').replace('x', 'xaxis')], ya = fl && fl[(t.yaxis || 'y').replace('y', 'yaxis')];
+      if (!xa || !ya) { dock(); return; }
+      const p = pick[S.cur] || {x: S.pts.reduce((m, q) => m + q.x, 0) / tot, y: S.pts.reduce((m, q) => m + q.y, 0) / tot};
+      reveal(S.gd, xa._offset + xa.l2p(p.x), ya._offset + ya.l2p(p.y));
+    };
+    let stopped = false, playing = false, src = null, timer = 0, ptok = 0, pb = null;
+    onClose = () => {
+      stopped = true; stop(); selState = null;
+      if (window.Plotly && S.gd.layout) Plotly.relayout(S.gd, {shapes: (S.gd.layout.shapes || []).filter(notOurs)});
+    };
+    setTimeout(centre, 30);
+    if (!on) { keys = null; return; }
+    pb = root.querySelector('[data-k=p]');
+    const now = root.querySelector('.selc'), info = root.querySelector('.seli'), gal = root.querySelector('.selg'), tiles = [];
+    const label = () => { pb.innerHTML = playing ? '&#10074;&#10074; pause <kbd>space</kbd>' : '&#9654; play all <kbd>space</kbd>'; };
+    label();
+    function stop() {
+      playing = false; clearTimeout(timer); ptok++;
+      if (src) { src.onended = null; try { src.stop(); } catch (e) {} src = null; }
+      if (pb) label();
+    }
+    const openIt = it => { backTo = () => showSel(S); open(it.cd); };
+    // the one chosen: its tile outlined, its spectrogram (and its bout's letters) above, blue on the map
+    async function choose(i) {
+      const it = pick[i];
+      if (!it) return null;
+      S.cur = i;
+      tiles.forEach((t, k) => t.classList.toggle('on', k === i));
+      if (tiles[i]) tiles[i].scrollIntoView({block: 'nearest', inline: 'nearest'});
+      lasShapes(S);
+      info.innerHTML = `<b>${i + 1}</b> of ${pick.length} &middot; ${esc(textOf(it))} ` +
+        '<button type="button" class="selo" title="its player, with its bout (back here from there)">open in its bout &#8599;</button>';
+      info.querySelector('.selo').addEventListener('click', () => openIt(it));
+      try { await selLoad(it); } catch (e) { now.innerHTML = '<p class="note">' + esc(e.message) + '</p>'; return null; }
+      if (stopped || S.cur !== i) return it;
+      info.firstChild && (info.querySelector('b').title = it.file);
+      const c = marked(spectrogram({x: it.ctx, sr: it.sr}, 0, it.b0 - it.a0, 300, 98), it.a0, 300, it.cd);
+      c.title = '0-12 kHz; click to hear it again';
+      c.addEventListener('click', () => play(i, playing));
+      now.innerHTML = ''; now.appendChild(c);
+      return it;
+    }
+    // play the i-th (and, while "play all" is on, the next ones after a gap)
+    async function play(i, chain) {
+      const t = ++ptok;
+      clearTimeout(timer);
+      if (src) { src.onended = null; try { src.stop(); } catch (e) {} src = null; }
+      if (i >= pick.length) { stop(); return; }
+      const it = await choose(i);
+      if (t !== ptok || stopped) return;
+      if (!it || !it.ctx) { if (chain && playing) timer = setTimeout(() => play(i + 1, true), 200); return; }
+      actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+      if (actx.state === 'suspended') await actx.resume();
+      if (t !== ptok || stopped) return;
+      const s0 = Math.max(0, Math.floor((it.cd[1] - 0.02 - it.a0) * it.sr)), s1 = Math.min(it.ctx.length, Math.ceil((it.cd[2] + 0.02 - it.a0) * it.sr));
+      const y = it.ctx.slice(s0, Math.max(s0 + 1, s1)), r = Math.min(y.length >> 1, Math.round(0.004 * it.sr));
+      for (let k = 0; k < r; k++) { const g = k / r; y[k] *= g; y[y.length - 1 - k] *= g; }  // no clicks at the ends
+      const buf = actx.createBuffer(1, y.length, it.sr); buf.copyToChannel(y, 0);
+      const s = actx.createBufferSource(); s.buffer = buf; s.playbackRate.value = rate; s.connect(actx.destination);
+      src = s;
+      s.onended = () => {
+        if (src !== s) return;
+        src = null;
+        if (chain && playing) timer = setTimeout(() => { if (playing && t === ptok) { if (i + 1 < pick.length) play(i + 1, true); else stop(); } }, gap * 1000);
+      };
+      s.start();
+    }
+    const playAll = () => {
+      if (playing) { stop(); return; }
+      playing = true; label();
+      play(S.cur < 0 || S.cur >= pick.length - 1 ? 0 : S.cur, true);
+    };
+    const step = d => { const j = S.cur + d; if (j >= 0 && j < pick.length) play(j, playing); };
+    pb.addEventListener('click', playAll);
+    root.querySelector('[data-k=prev]').addEventListener('click', () => step(-1));
+    root.querySelector('[data-k=next]').addEventListener('click', () => step(1));
+    root.querySelector('[data-k=gap]').addEventListener('change', e => { gap = +e.target.value; });
+    root.querySelector('[data-k=rate]').addEventListener('change', e => { rate = +e.target.value; });
+    root.querySelector('[data-k=new]').addEventListener('click', () => { S.order = shuffle(S.pts.slice()); S.cur = -1; showSel(S); });
+    const more = root.querySelector('[data-k=more]');
+    if (more) more.addEventListener('click', () => { S.n = Math.min(tot, S.n + PICK); showSel(S); });
+    root.querySelector('[data-k=m]').addEventListener('click', centre);
+    keys = e => {
+      if (e.target && /^(SELECT|INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
+      if (e.key === ' ' && !(e.target && e.target.tagName === 'BUTTON')) { e.preventDefault(); playAll(); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); step(1); }
+    };
+    // the gallery: a tile for each of the pick, filled in as the recordings are read (a file at a time)
+    pick.forEach((it, i) => {
+      const k = document.createElement('div'); k.className = 'selk wait';
+      k.style.setProperty('--c', sylColor(it.cd[6]));
+      k.style.width = Math.max(16, (it.cd[2] - it.cd[1] + 0.08) * 300).toFixed(0) + 'px';
+      k.title = textOf(it) + ': click to hear it, double-click to open it in its bout';
+      k.innerHTML = `<span>${esc(sylName(it.cd[6]))}</span>`;
+      k.addEventListener('click', () => play(i, playing));
+      k.addEventListener('dblclick', () => openIt(it));
+      tiles.push(k); gal.appendChild(k);
+    });
+    if (S.cur >= 0) choose(S.cur);
+    else info.innerHTML = 'click a spectrogram below, or &#9654; play all';
+    (async () => {
+      const todo = pick.map((it, i) => i).sort((p, q) => pick[p].cd[0] - pick[q].cd[0]);
+      for (const i of todo) {
+        if (stopped || my !== selTok) return;
+        const it = pick[i], k = tiles[i];
+        try {
+          await selLoad(it);
+          if (stopped || my !== selTok) return;
+          k.classList.remove('wait'); k.style.width = '';
+          k.insertBefore(it.tile || (it.tile = selTile(it, 64)), k.firstChild);
+        } catch (e) { k.classList.remove('wait'); k.classList.add('bad'); k.title = e.message; }
+        dock();
+        await new Promise(r => setTimeout(r, 0));
+      }
+    })();
+  }
+
   // ---- gallery examples whose relative link does not reach the recording: play from the folder
   document.querySelectorAll('.gallery .ex[data-fi]').forEach(ex => {
     const au = ex.querySelector('audio');
@@ -1579,7 +1821,9 @@ SPEC_JS = r"""
       const pt = ev => { const p = ev && ev.points && ev.points[0]; return p ? norm(p.customdata) : null; };
       gd.on('plotly_hover', ev => { const cd = on && pt(ev); if (cd) show(cd); });
       gd.on('plotly_unhover', () => { if (on) hide(); });
-      gd.on('plotly_click', ev => { const cd = on && pt(ev); if (cd) open(cd); });
+      gd.on('plotly_click', ev => { const cd = on && pt(ev); if (cd) { backTo = null; open(cd); } });
+      gd.on('plotly_selected', ev => onSelected(gd, ev));
+      gd.on('plotly_deselect', () => { if (selState && selState.gd === gd) closeAll(); });
     });
   }
   hook();
@@ -2724,7 +2968,10 @@ SYL_NOTE = ("A sample of song bouts ({bouts} from {ndays} days) cut into syllabl
             "grouped into <b>types</b>, lettered by how common they are. Early in development types are "
             "blurred and shift; as the song crystallises they sharpen into the few syllables of the motif. "
             "Hover a dot for its spectrogram (the syllable marked in its type&#39;s colour); click it to "
-            "hear the syllable, then its bout. Click a legend entry to hide a type. Built {built}; redone "
+            "hear the syllable, then its bout. Click a legend entry to hide a type. <b>A region</b>: choose "
+            "<i>box select</i> or <i>lasso</i> (top right of the map) and draw around it, to hear its syllables "
+            "one after another (a random pick), see them side by side and what types and days they come from "
+            "(double-click the map to clear it). Built {built}; redone "
             "with the report when a new day of song comes in, or now with <code>chirpwatcher development "
             "--syllables</code> (GUI: Tools &gt; Redo syllables now).")
 
@@ -2767,11 +3014,13 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
         g = g.iloc[rng.permutation(len(g))]  # random drawing order: no day hides another
         groups.append(g)
         idx = np.array([fidx.get(p, -1) for p in g["path"]], np.float64)
-        # [file, syllable on, off, 2 = syllable, bout on, off, type]: the page marks the syllable in its
-        # type's colour and plays the syllable or its bout
+        # [file, syllable on, off, 2 = syllable, bout on, off, type, day number]: the page marks the
+        # syllable in its type's colour and plays the syllable or its bout; a selected region is summed
+        # up by type and day
         cd = np.column_stack([idx, g["onset"].to_numpy(np.float64), g["offset"].to_numpy(np.float64),
                               np.full(len(g), 2.0), g["bout_on"].to_numpy(np.float64),
-                              g["bout_off"].to_numpy(np.float64), np.full(len(g), float(c))])
+                              g["bout_off"].to_numpy(np.float64), np.full(len(g), float(c)),
+                              g["dayi"].to_numpy(np.float64)])
         text = [f"{sy.type_name(c)} · {tm:%Y-%m-%d %H:%M:%S} · {ms:.0f} ms · {f / 1000:.1f} kHz"
                 for tm, ms, f in zip(g["time"], g["ms"], g["freq"])]
         fig.add_scattergl(x=g["x"].to_numpy(np.float32), y=g["y"].to_numpy(np.float32), mode="markers",
@@ -2792,10 +3041,15 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
                           {"coloraxis": dict(colorscale="Plasma", cmin=1, cmax=2.7, showscale=True,
                                              colorbar=dict(title="ms", thickness=12, tickvals=[1, 1.5, 2, 2.5],
                                                            ticktext=["10", "30", "100", "300"]))}])]
+    drag = [dict(method="relayout", label=lab, args=[{"dragmode": m}])
+            for lab, m in (("zoom", "zoom"), ("box select", "select"), ("lasso", "lasso"))]
     fig.update_layout(height=620, legend=dict(itemsizing="constant", font=dict(size=11)),
                       updatemenus=[dict(type="buttons", direction="right", x=0, y=1.01, xanchor="left",
                                         yanchor="bottom", showactive=True, active=0, pad=dict(r=2, t=2),
-                                        font=dict(size=11), buttons=buttons)],
+                                        font=dict(size=11), buttons=buttons),
+                                   dict(type="buttons", direction="right", x=1, y=1.01, xanchor="right",
+                                        yanchor="bottom", showactive=True, active=0, pad=dict(r=2, t=2),
+                                        font=dict(size=11), buttons=drag)],
                       coloraxis=dict(showscale=False, colorscale="Viridis"),
                       xaxis=dict(showticklabels=False, title="", zeroline=False),
                       yaxis=dict(showticklabels=False, title="", zeroline=False, scaleanchor="x"), dragmode="zoom")
@@ -2854,7 +3108,8 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
              f"<tbody>{''.join(rows)}</tbody></table></div>")
     sub = (f'<div class="sub">{len(t):,} syllables, {len([c for c in types if c >= 0])} types</div>')
     pal = {int(c): {"name": sy.type_name(c), "color": _type_colour(c)} for c in types}
-    script = f"<script>window.CW_SYL = {json.dumps(pal)};</script>"
+    sdays_js = {"days": [f"{d:%b %d}" for d in sdays], "n": [int(tot.get(d, 0)) for d in sdays]}
+    script = f"<script>window.CW_SYL = {json.dumps(pal)};window.CW_SYLDAYS = {json.dumps(sdays_js)};</script>"
     return (head + sub + note + _anchor("syl-map", "Syllable map", 2) + _fig_html(fig, top=60)
             + _anchor("syl-days", "Types per day", 2) + _fig_html(f2) + _anchor("syl-types", "Type table", 2) + table
             + _syntax_section(t, sdays, days, cfg, shift, events) + script)
