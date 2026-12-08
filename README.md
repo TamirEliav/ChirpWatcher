@@ -474,7 +474,8 @@ off with `development.enabled: false`, GUI: Settings, *Song development*):
 * The **day slider** on the sound map.
 * **Syllables**: a sample of bouts (`syllables.bouts_per_day` per day) is cut into syllables
   where the sound rises `threshold_db` above the bout's quiet; syllables that look alike
-  (spectrogram shape and length) are grouped into types A, B, ... (UMAP + HDBSCAN). Plots:
+  (spectrogram shape and length) are grouped into types (UMAP + HDBSCAN), lettered A, B, ... in
+  song order (A usually comes first in a bout; see Syntax). Plots:
   the syllable map (colour by type, day or duration), the share of each type per day, each
   type's duration and mean frequency over the days, and a table with each type's average
   spectrogram.
@@ -520,8 +521,25 @@ off with `development.enabled: false`, GUI: Settings, *Song development*):
     probabilities of all arrows into a weak and a strong group), *below a share of each
     syllable's strongest* transition, or when *not above chance* (P(next | syllable) compared
     with how common the next syllable is); also arrows seen fewer than *n* times. A day picker,
-    two layouts (*song flow*, from start on the left to end on the right, or *as on the
-    syllable map*), pointing at a syllable to see only its arrows, and dragging to move it.
+    two layouts (*song flow*: left to right in song order, from start to end, up or down so
+    that linked syllables sit close; or *as on the syllable map*), pointing at a syllable to
+    see only its arrows, and dragging to move it.
+  * **Song order** (the letters, the matrices and the song-flow layout): each type by where it
+    usually first appears in a bout, then tidied by moving single types a few places to wherever
+    fewer transitions go backwards. A repeated motif thus starts where the bird starts it, and
+    its repeat shows as one long arrow back.
+  * **Hear the graph** (with *Show spectrograms* on): pointing at a syllable shows its most
+    typical rendition (nearest the middle of its island on the map, of about the usual length);
+    click it to hear it, double-click to open it in its bout. *⚄ Generate a song* walks from
+    start to end, drawing each next syllable by how often it follows the last one (along the
+    arrows shown, so higher cut-offs give a more stereotyped song; ending is always allowed, as
+    often as the bird ends there) and plays the typical renditions with each pair's usual
+    silence between them; the step playing is drawn in blue. Or type a sequence (`A B C D`, or
+    `ABCD`), or click syllables with *clicks add to it*, and play it. Options: the bird's
+    silences or fixed ones, the most typical or varied renditions (one of 8), ½ or ¼ speed.
+  * *Show the main transitions on the map* (a checkbox above the syllable map, off by
+    default) draws the arrows the graph shows, with its cut-offs and day, between the middles
+    of the types' islands on the map.
   * A table per syllable type: its usual previous and next syllable, the entropy of each, and
     whether it is a **branch point** (next less certain than previous by half a bit or more)
     or a **meeting point** (the other way round).

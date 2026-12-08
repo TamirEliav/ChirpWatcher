@@ -231,6 +231,16 @@ def test_syntax_measures():
     t = pd.DataFrame({"bout": np.repeat(np.arange(10), 4), "onset": np.tile(np.arange(4.0), 10),
                       "type": np.tile([2, 0, 3, 1], 10), "day": np.repeat(DAYS[:2], 20)})
     assert sy.position_order(t) == [2, 0, 3, 1]              # the order of the song
+    # a repeated motif (intro 3, then 0 1 2 0 1 2 ..., 2 -> 0 its weakest link) starts where the bird starts it
+    seqs = [[3, 0, 1, 2, 0, 1, 2, 0, 1]] * 6
+    m = pd.DataFrame({"bout": np.repeat(np.arange(6), 9), "onset": np.tile(np.arange(9.0), 6),
+                      "type": np.concatenate(seqs), "day": DAYS[0]})
+    assert sy.position_order(m) == [3, 0, 1, 2]
+    # lettered in song order: intro = A; doing it again changes nothing
+    r, _ = sy.song_letters(m)
+    assert list(r["type"][:5]) == [0, 1, 2, 3, 1] and sy.song_letters(r)[0]["type"].equals(r["type"])
+    r2, mm = sy.song_letters(m.assign(type=np.where(np.arange(len(m)) == 4, -1, m["type"])), np.arange(4.0)[:, None])
+    assert r2["type"].iloc[4] == -1 and list(mm[:, 0]) == [3, 0, 1, 2]
     d, per = sy.day_syntax(t, 1)
     assert list(d["day"]) == DAYS[:2] and d["entropy"].eq(0).all() and d["change"].iloc[1] == 0
     assert d["entropy_prev"].eq(0).all() and d["change_prev"].iloc[1] == 0 and d["from_last_prev"].notna().all()
@@ -255,6 +265,17 @@ def test_previous_syllable():
     assert pos.shape == (6, 2) and pos.min() >= 0 and pos.max() <= 1
     assert pos[4, 0] == 0 and pos[5, 0] == 1 and pos[4, 0] < pos[0, 0] < pos[3, 0] < pos[5, 0]
     assert np.allclose(pos, sy.graph_layout(c, [0, 1, 2, 3]))
+    # the typical syllable of a type: near the middle of its island and of about its usual length
+    import pandas as pd
+    tt = pd.DataFrame({"type": [0, 0, 0, 0, 1, 1, 1, -1], "x": [0, 1, 0.1, 5, 9, 10, 11, 3], "y": 0.0,
+                       "dur": [0.05, 0.05, 0.2, 0.05, 0.1, 0.1, 0.1, 0.1], "bout": [0, 0, 0, 1, 1, 1, 2, 2],
+                       "onset": [0, 0.1, 0.4, 0, 0.2, 0.4, 0, 0.3]})
+    tt["offset"] = tt["onset"] + tt["dur"]
+    rp = sy.representatives(tt, n=2)
+    assert rp[0] == [1, 0] and rp[1][0] == 5 and -1 not in rp  # row 2 is too long, row 3 too far
+    # the usual silence between two types within a bout (bout 0: 0->0 gaps 0.05 and 0.25)
+    G, g0 = sy.transition_gaps(tt, 2, min_n=1)
+    assert np.isclose(G[0, 0], 0.15) and np.isclose(G[1, 1], 0.1) and np.isnan(G[1, 0]) and g0 > 0
 
 
 def test_syllable_types_in_the_report(tmp_path):
@@ -277,6 +298,7 @@ def test_syllable_types_in_the_report(tmp_path):
     idx = (write_reports(cfg, store) / "index.html").read_text(encoding="utf-8")
     assert 'id="syllables"' in idx and "Share of each syllable type per day" in idx and "data:image/png" in idx
     assert 'id="syntax"' in idx and "Previous syllable: what comes before" in idx and 'id="syn-types"' in idx and 'id="cwgraph"' in idx and "cwGraph(" in idx and "window.CW_SYL" in idx
+    assert 'id="cwmapgraph"' in idx and '"reps"' in idx and '"gaps"' in idx and "window.cwSpec" in idx  # hearing the graph
     assert "window.CW_SYLDAYS" in idx and '"dragmode":"lasso"' in idx and "plotly_selected" in idx  # a region of the map
     seq = sy.sequences(t)["seq"]
     assert sy.syntax_stats(sy.transition_counts(seq, int(t["type"].max()) + 1))["consistency"] > 0.85  # every C but the last of a bout goes on to A

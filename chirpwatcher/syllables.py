@@ -6,7 +6,8 @@ at most ``max_bouts`` in all) is cut into syllables: runs of band energy at leas
 syllables shorter than ``min_syllable_ms`` dropped. Each syllable is described by its
 spectrogram (stretched to a fixed size, so the shape counts and not the length) plus its
 duration; these are reduced (PCA), placed in 2-D (UMAP) and grouped into syllable types
-(HDBSCAN, the sound map's clustering). Types are lettered A, B, ... by size.
+(HDBSCAN, the sound map's clustering). Types are lettered A, B, ... in song order (see
+`position_order`), assigned when loaded, so A is the type that usually comes first in a bout.
 
 Syntax: the order of the types within each bout gives transition probabilities (what follows
 what), their entropy and consistency per day, how much they change from day to day, and the
@@ -323,6 +324,7 @@ def load(cfg) -> tuple[pd.DataFrame, np.ndarray, dict] | None:
     t["path"] = t["path"].astype(str)
     t["time"] = pd.to_datetime(t["time"].astype(str), format="ISO8601", errors="coerce")
     t["day"] = pd.to_datetime(t["day"].astype(str)).dt.date
+    t, mean = song_letters(t, mean)
     return t, mean, info
 
 
@@ -408,9 +410,9 @@ def type_syntax(c: np.ndarray) -> pd.DataFrame:
 
 def graph_layout(c: np.ndarray, order: list[int], iters: int = 400) -> np.ndarray:
     """Positions (k + 2) x 2 in [0, 1] for a transition graph: the k types, then start (k) and end
-    (k + 1). A force layout (strongly linked syllables close, all others pushed apart), started
-    on a circle in song order, with start held on the left and end on the right, so the song
-    reads left to right. Deterministic."""
+    (k + 1). Left to right in song `order` (start at 0, end at 1, the types evenly between), so
+    the song reads left to right; up and down by a force layout (strongly linked syllables close,
+    all others pushed apart), with start and end level with what they link to. Deterministic."""
     k = c.shape[0] - 1
     n = k + 2
     W = np.zeros((n, n))
@@ -423,30 +425,62 @@ def graph_layout(c: np.ndarray, order: list[int], iters: int = 400) -> np.ndarra
             if u != v:
                 W[u, v] += P[a if i < k else k, j]
     W = W + W.T
-    seq = [k] + [t for t in order if t < k] + [t for t in range(k) if t not in order] + [k + 1]
-    ang = np.linspace(0, 2 * np.pi, n, endpoint=False)
-    pos = np.zeros((n, 2))
-    pos[seq] = np.column_stack([np.cos(ang), np.sin(ang)]) * 0.8
+    seq = [t for t in order if t < k] + [t for t in range(k) if t not in order]
+    x = np.zeros(n)
+    x[seq] = (np.arange(len(seq)) + 1) / (len(seq) + 1)
+    x[k], x[k + 1] = 0.0, 1.0
+    X = x * 1.85                                       # the drawing is about 1.85 times wider than high
+    y = np.zeros(n)
+    y[seq] = 0.3 * np.sin(np.arange(len(seq)) * 2.4)   # a deterministic spread to start from
     kk = 1.0 / np.sqrt(n)
-    t = 0.2
+    step = 0.1
     for _ in range(iters):
-        d = pos[:, None, :] - pos[None, :, :]
-        dist = np.maximum(np.linalg.norm(d, axis=2), 1e-3)
-        f = (kk * kk / dist ** 2)[..., None] * d - (W * dist / kk)[..., None] * d * 0.5
+        dx, dy = X[:, None] - X[None, :], y[:, None] - y[None, :]
+        dist = np.maximum(np.hypot(dx, dy), 1e-3)
+        f = kk * kk / dist ** 2 * dy - W * dist / kk * dy * 0.5
         f[np.arange(n), np.arange(n)] = 0
         disp = f.sum(axis=1)
-        ln = np.maximum(np.linalg.norm(disp, axis=1, keepdims=True), 1e-9)
-        pos += disp / ln * np.minimum(ln, t)
-        pos -= pos.mean(axis=0)
-        xs = pos[:k, 0]                                # start and end held just outside the two sides
-        pos[k], pos[k + 1] = (xs.min() - 0.12, 0), (xs.max() + 0.12, 0)
-        t = max(0.002, t * 0.985)
-    v = pos[k + 1] - pos[k]                            # start -> end, turned to point right
-    a = -np.arctan2(v[1], v[0])
-    R = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
-    pos = pos @ R.T
-    pos -= pos.min(axis=0)
-    return pos / np.maximum(pos.max(axis=0), 1e-9)
+        y[:k] += np.clip(disp[:k], -step, step)
+        y -= y[:k].mean()
+        for e in (k, k + 1):                           # start and end: level with what they link to
+            w = W[e, :k]
+            y[e] = float((w * y[:k]).sum() / w.sum()) if w.sum() > 0 else 0.0
+        step = max(0.001, step * 0.985)
+    lo, hi = y.min(), y.max()
+    y = (y - lo) / (hi - lo) if hi - lo > 1e-9 else np.full(n, 0.5)
+    return np.column_stack([x, y])
+
+
+def representatives(t: pd.DataFrame, n: int = 8) -> dict[int, list[int]]:
+    """For each type, up to `n` of its syllables (row positions in `t`), the most typical first:
+    those nearest the middle of the type's island on the map, among the ones whose length is
+    near the type's usual length (within a quarter)."""
+    out = {}
+    for c, g in t[t["type"] >= 0].groupby("type"):
+        mx, my, md = g["x"].median(), g["y"].median(), g["dur"].median()
+        near = g[(g["dur"] - md).abs() <= 0.25 * md]
+        g = near if len(near) >= min(n, len(g)) else g
+        d = pd.Series(np.hypot(g["x"] - mx, g["y"] - my), index=g.index)
+        out[int(c)] = [int(t.index.get_loc(i)) for i in d.sort_values(kind="stable").index[:n]]
+    return out
+
+
+def transition_gaps(t: pd.DataFrame, k: int, min_n: int = 3) -> tuple[np.ndarray, float]:
+    """The usual silence (median, seconds) between a syllable of type a and the next one of type b
+    in the same bout: a k x k matrix (NaN where seen fewer than `min_n` times), and the median of all."""
+    u = t.sort_values(["bout", "onset"])
+    same = u["bout"].to_numpy()[1:] == u["bout"].to_numpy()[:-1]
+    a, b = u["type"].to_numpy()[:-1][same], u["type"].to_numpy()[1:][same]
+    gap = (u["onset"].to_numpy()[1:] - u["offset"].to_numpy()[:-1])[same]
+    ok = (a >= 0) & (b >= 0) & (gap >= 0)
+    G = np.full((k, k), np.nan)
+    if not ok.any():
+        return G, 0.03
+    df = pd.DataFrame({"a": a[ok], "b": b[ok], "g": gap[ok]})
+    for (i, j), g in df.groupby(["a", "b"])["g"]:
+        if len(g) >= min_n and i < k and j < k:
+            G[int(i), int(j)] = float(g.median())
+    return G, float(df["g"].median())
 
 
 def syntax_distance(c1: np.ndarray, c2: np.ndarray, min_n: int = 5) -> float:
@@ -468,29 +502,62 @@ def syntax_distance(c1: np.ndarray, c2: np.ndarray, min_n: int = 5) -> float:
     return float((w * js).sum() / w.sum())
 
 
-def position_order(t: pd.DataFrame) -> list[int]:
-    """Syllable types in song order, so a fixed song shows as a diagonal in the transition matrix:
-    from the bout start, follow the most common next syllable not placed yet; when there is none,
-    go on with the remaining type that usually comes earliest in a bout (median relative position)."""
-    u = t[t["type"] >= 0].sort_values(["bout", "onset"])
+def position_order(t: pd.DataFrame, window: int = 4) -> list[int]:
+    """Syllable types in song order, so a fixed song reads left to right (a diagonal in the
+    transition matrix): first by where each type usually first appears in a bout (median syllable
+    number, over the bouts that have it), then tidied by moving single types up to `window` places
+    to wherever fewer transitions go backwards. A repeated motif thus starts where the bird starts
+    it, not at its weakest link."""
+    u = t[t["type"] >= 0]
     if u.empty:
         return []
-    k = u.groupby("bout").cumcount()
-    n = u.groupby("bout")["type"].transform("size")
-    pos = np.where(n > 1, k / (n - 1).clip(lower=1), 0.5)
-    med = pd.Series(pos, index=u.index).groupby(u["type"]).median().sort_values(kind="stable")
+    a = t.sort_values(["bout", "onset"])
+    i = a.groupby("bout").cumcount().rename("i")
+    first = a.assign(i=i)[a["type"] >= 0].groupby(["bout", "type"])["i"].min().groupby("type").median()
+    order = [int(x) for x in first.sort_values(kind="stable").index]
     kk = int(t["type"].max()) + 1
     c = transition_counts(sequences(t)["seq"], kk)
-    left = [int(x) for x in med.index]
-    order, cur = [], kk
-    while left:
-        best = max(left, key=lambda j: (c[cur, j], -left.index(j)))
-        if c[cur, best] <= 0:
-            best = left[0]
-        order.append(best)
-        left.remove(best)
-        cur = best
-    return order
+    return _fewer_backward(order, c[:kk, :kk], window)
+
+
+def _fewer_backward(order: list[int], c: np.ndarray, window: int, passes: int = 50) -> list[int]:
+    """`order` improved by moving one type at a time (to at most `window` places from where it
+    started) to wherever the fewest transitions (counted) go backwards, until no move helps.
+    Repeats do not count. Deterministic."""
+    T = c.astype(float).copy()
+    np.fill_diagonal(T, 0)
+    cost = lambda o: float(np.tril(T[np.ix_(o, o)], -1).sum())  # row later than column = backwards
+    home = {x: i for i, x in enumerate(order)}
+    o, best = list(order), cost(order)
+    for _ in range(passes):
+        better = False
+        for x in list(o):
+            rest = [y for y in o if y != x]
+            for i in range(max(0, home[x] - window), min(len(o), home[x] + window + 1)):
+                cand = rest[:i] + [x] + rest[i:]
+                v = cost(cand)
+                if v < best - 1e-9:
+                    o, best, better = cand, v, True
+                    break
+        if not better:
+            break
+    return o
+
+
+def song_letters(t: pd.DataFrame, mean: np.ndarray | None = None):
+    """Types renumbered in song order (0 = A = usually first; -1 stays unsorted), and the mean
+    patches to match. Renumbering an already ordered table changes nothing."""
+    if not (t["type"] >= 0).any():
+        return t, mean
+    k = int(t["type"].max()) + 1
+    order = position_order(t)
+    old = order + [c for c in range(k) if c not in order]
+    lut = np.full(k + 1, -1, np.int32)          # the last entry: -1 (unsorted) stays -1
+    lut[old] = np.arange(k)
+    t = t.assign(type=lut[t["type"].to_numpy()])
+    if mean is not None and len(mean) == k:
+        mean = mean[old]
+    return t, mean
 
 
 def day_syntax(t: pd.DataFrame, target_days: int = 3) -> tuple[pd.DataFrame, dict]:

@@ -1814,6 +1814,23 @@ SPEC_JS = r"""
     });
   });
 
+  // for the syntax graph: a syllable's pop-up, its player, and its sound (just the syllable)
+  window.cwSpec = {
+    on: () => on,
+    show: cd => { const c = norm(cd); if (on && c) show(c); },
+    hide,
+    open: cd => { const c = norm(cd); if (on && c) { backTo = null; open(c); } },
+    clip: async cd => {
+      const c = norm(cd), au = await audio(c[0]);
+      const s0 = Math.max(0, Math.floor((c[1] - 0.01) * au.sr)), s1 = Math.min(au.x.length, Math.ceil((c[2] + 0.01) * au.sr));
+      const y = au.x.slice(s0, Math.max(s0 + 1, s1)), r = Math.min(y.length >> 1, Math.round(0.004 * au.sr));
+      for (let k = 0; k < r; k++) { const g = k / r; y[k] *= g; y[y.length - 1 - k] *= g; }
+      return {x: y, sr: au.sr};
+    },
+    ctx: () => actx || (actx = new (window.AudioContext || window.webkitAudioContext)()),
+    rate: () => rate,
+  };
+
   function hook() {
     document.querySelectorAll('.js-plotly-plot').forEach(gd => {
       if (gd._cw || !gd.on) return;
@@ -2965,7 +2982,7 @@ def development_section(cfg, store, days: list, shift: int, events=(), fidx=None
 
 SYL_NOTE = ("A sample of song bouts ({bouts} from {ndays} days) cut into syllables wherever the sound rises "
             "{thr:g} dB above the bout&#39;s quiet; syllables that look alike (spectrogram shape and length) are "
-            "grouped into <b>types</b>, lettered by how common they are. Early in development types are "
+            "grouped into <b>types</b>, lettered in song order (A usually comes first; see Syntax below). Early in development types are "
             "blurred and shift; as the song crystallises they sharpen into the few syllables of the motif. "
             "Hover a dot for its spectrogram (the syllable marked in its type&#39;s colour); click it to "
             "hear the syllable, then its bout. Click a legend entry to hide a type. <b>A region</b>: choose "
@@ -2999,7 +3016,7 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
     t["dayi"] = t["day"].map(dpos).astype(float)
     t["ms"] = t["dur"].astype(float) * 1000
     cnt = t["type"].value_counts()
-    types = sorted((c for c in cnt.index if c >= 0), key=lambda c: (-cnt[c], c)) + ([-1] if -1 in cnt.index else [])
+    types = sorted(c for c in cnt.index if c >= 0) + ([-1] if -1 in cnt.index else [])  # A, B, ...: song order
     rng = np.random.default_rng(0)
     note = '<p class="note">' + SYL_NOTE.format(bouts=meta.get("bouts", "?"), ndays=meta.get("days", "?"),
                                                  thr=float(meta.get("params", {}).get("threshold_db", 0)),
@@ -3110,9 +3127,12 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
     pal = {int(c): {"name": sy.type_name(c), "color": _type_colour(c)} for c in types}
     sdays_js = {"days": [f"{d:%b %d}" for d in sdays], "n": [int(tot.get(d, 0)) for d in sdays]}
     script = f"<script>window.CW_SYL = {json.dumps(pal)};window.CW_SYLDAYS = {json.dumps(sdays_js)};</script>"
-    return (head + sub + note + _anchor("syl-map", "Syllable map", 2) + _fig_html(fig, top=60)
+    mg = ('<label class="note" style="display:block;margin:2px 0 4px"><input type="checkbox" id="cwmapgraph"> '
+          'show the main transitions on the map (the arrows the syntax graph below shows, with its cut-offs; '
+          'from the middle of each type&#39;s island)</label>')
+    return (head + sub + note + mg + _anchor("syl-map", "Syllable map", 2) + _fig_html(fig, top=60)
             + _anchor("syl-days", "Types per day", 2) + _fig_html(f2) + _anchor("syl-types", "Type table", 2) + table
-            + _syntax_section(t, sdays, days, cfg, shift, events) + script)
+            + _syntax_section(t, sdays, days, cfg, shift, events, fidx, mean) + script)
 
 
 GRAPH_CSS = """
@@ -3127,6 +3147,18 @@ GRAPH_CSS = """
 .cwgraph .el { font:10px system-ui, sans-serif; fill:var(--muted); pointer-events:none; }
 .cwgraph svg.hl .ed:not(.on), .cwgraph svg.hl .el:not(.on) { opacity:.07; }
 .cwgraph svg.hl .nd:not(.on) { opacity:.35; }
+.cwgraph { position:relative; }
+.cwgraph .gsnd { border-top:1px solid var(--line); padding-top:6px; }
+.cwgraph .gsnd button { font-size:12px; cursor:pointer; }
+.cwgraph .gsnd input[data-g=seq] { font:12px ui-monospace, monospace; width:16em; }
+.cwgraph [data-g=ss] { color:var(--fg); }
+.cwgraph .gchips { display:flex; flex-wrap:wrap; gap:2px; padding:0 6px 4px; }
+.cwgraph .gchips span { font:600 11px/1.2 system-ui, sans-serif; color:#fff; border-radius:3px; padding:1px 4px; opacity:.8; }
+.cwgraph .gchips span.on { outline:2px solid #1e88e5; outline-offset:1px; opacity:1; }
+.cwgraph .gtip { position:absolute; display:none; z-index:5; pointer-events:none; background:var(--card); max-width:280px;
+                 border:1px solid var(--line); border-radius:6px; padding:4px 6px; font-size:11px; color:var(--muted);
+                 box-shadow:0 4px 14px rgba(0,0,0,.25); }
+.cwgraph .gtip img { display:block; height:56px; background:#fff; margin-bottom:3px; }
 """
 
 # The transition graph: nodes = syllable types (size = how common), arrows = transitions (width and
@@ -3138,7 +3170,7 @@ window.cwGraph = function (el, D) {
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
   const base = {};
   for (const lay of Object.keys(D.layouts)) base[lay] = D.layouts[lay].map(([x, y]) => [M + x * (W - 2 * M), M + y * (H - 2 * M)]);
-  let lay = 'flow', pos = base.flow.map(p => p.slice()), hl = -1;
+  let lay = 'flow', pos = base.flow.map(p => p.slice()), hl = -1, shownEdges = [], play = null, rad = () => 10;
   const st = () => ({dir: q('[data-g=dir]').value, cut: q('[data-g=cut]').value, p: +q('[data-g=p]').value,
                      n: +q('[data-g=n]').value, day: +q('[data-g=day]').value, lab: q('[data-g=lab]').checked});
   // Otsu's threshold: the cut that best splits the values into a weak and a strong group
@@ -3158,6 +3190,27 @@ window.cwGraph = function (el, D) {
   const keep = {fix: 10, rel: 30, lift: 20};  // the slider's value in each mode
   const mk = (tag, at, parent) => { const e = document.createElementNS(NS, tag); for (const k in at) e.setAttribute(k, at[k]); (parent || svg).appendChild(e); return e; };
   const name = i => i === K ? 'start' : i === K + 1 ? 'end' : D.names[i];
+  // an arrow from a to b: a curve bending to its right (so A->B and B->A do not overlap), or a loop
+  function geom(a, b, w) {
+    const [x1, y1] = pos[a], [x2, y2] = pos[b];
+    if (a === b) {
+      const r = rad(a);
+      return {d: `M${x1 - r * .5},${y1 - r * .85} C${x1 - r * 1.6},${y1 - r * 3} ${x1 + r * 1.6},${y1 - r * 3} ${x1 + r * .5},${y1 - r * .85}`,
+              ax: x1 + r * .5, ay: y1 - r * .85, ang: Math.atan2(r * 2.15, -r * 1.1), lx: x1, ly: y1 - r * 2.5};
+    }
+    const dx = x2 - x1, dy = y2 - y1, L = Math.hypot(dx, dy) || 1, bend = Math.min(60, .18 * L);
+    const cx = (x1 + x2) / 2 - dy / L * bend, cy = (y1 + y2) / 2 + dx / L * bend;
+    const tl = Math.hypot(x2 - cx, y2 - cy) || 1, rb = rad(b) + 2;
+    const ax = x2 - (x2 - cx) / tl * rb, ay = y2 - (y2 - cy) / tl * rb, ang = Math.atan2(y2 - cy, x2 - cx);
+    return {d: `M${x1},${y1} Q${cx},${cy} ${ax - Math.cos(ang) * (4 + w)},${ay - Math.sin(ang) * (4 + w)}`, ax, ay, ang,
+            lx: .25 * x1 + .5 * cx + .25 * x2, ly: .25 * y1 + .5 * cy + .25 * y2};
+  }
+  function arrow(g, G, col, w, op) {
+    mk('path', {d: G.d, fill: 'none', stroke: col, 'stroke-width': w, 'stroke-opacity': op, 'stroke-linecap': 'round'}, g);
+    const h = 6 + 1.6 * w, s = .45, {ax, ay, ang} = G;
+    mk('path', {d: `M${ax},${ay} L${ax - h * Math.cos(ang - s)},${ay - h * Math.sin(ang - s)} L${ax - h * Math.cos(ang + s)},${ay - h * Math.sin(ang + s)}Z`,
+                fill: col, 'fill-opacity': Math.min(1, op + .1)}, g);
+  }
   function draw() {
     const o = st(), C = D.mats[o.day];
     q('[data-g=no]').textContent = o.n;
@@ -3165,7 +3218,7 @@ window.cwGraph = function (el, D) {
     const rows = C.map(r => r.reduce((a, b) => a + b, 0)), cols = C[0].map((_, j) => C.reduce((a, r) => a + r[j], 0));
     const cnt = i => i === K ? rows[K] : i === K + 1 ? cols[K] : Math.max(rows[i], cols[i]);
     const nmax = Math.max(1, ...D.names.map((_, i) => cnt(i)));
-    const rad = i => i >= K ? 13 : (cnt(i) ? 9 + 15 * Math.sqrt(cnt(i) / nmax) : 6);
+    rad = i => i >= K ? 13 : (cnt(i) ? 9 + 15 * Math.sqrt(cnt(i) / nmax) : 6);
     const all = [], tot = rows.reduce((a, b) => a + b, 0) || 1;
     for (let i = 0; i <= K; i++) for (let j = 0; j <= K; j++) {
       const c = C[i][j]; if (!c || c < o.n) continue;
@@ -3195,67 +3248,245 @@ window.cwGraph = function (el, D) {
     q('[data-g=po]').textContent = say;
     q('[data-g=p]').disabled = o.cut === 'auto';
     edges.sort((x, y) => x.v - y.v);  // strongest on top
+    shownEdges = edges;
     const shown = new Set(); edges.forEach(e => { shown.add(e.a); shown.add(e.b); });
     for (const e of edges) {
-      const [x1, y1] = pos[e.a], [x2, y2] = pos[e.b], col = e.a === K ? '#8a9097' : D.colors[e.a];
-      const w = 1 + 7 * e.v, op = 0.25 + 0.7 * e.v, on = hl >= 0 && (e.a === hl || e.b === hl) ? ' on' : '';
-      const g = mk('g', {class: 'ed' + on});
-      let d, ax, ay, ang, lx, ly;
-      if (e.a === e.b) {  // a syllable repeated: a loop above it
-        const r = rad(e.a);
-        d = `M${x1 - r * .5},${y1 - r * .85} C${x1 - r * 1.6},${y1 - r * 3} ${x1 + r * 1.6},${y1 - r * 3} ${x1 + r * .5},${y1 - r * .85}`;
-        ax = x1 + r * .5; ay = y1 - r * .85; ang = Math.atan2(r * 2.15, -r * 1.1); lx = x1; ly = y1 - r * 2.5;
-      } else {  // a curve bending to its right, so A->B and B->A do not overlap
-        const dx = x2 - x1, dy = y2 - y1, L = Math.hypot(dx, dy) || 1, bend = Math.min(60, .18 * L);
-        const cx = (x1 + x2) / 2 - dy / L * bend, cy = (y1 + y2) / 2 + dx / L * bend;
-        const tl = Math.hypot(x2 - cx, y2 - cy) || 1, rb = rad(e.b) + 2;
-        ax = x2 - (x2 - cx) / tl * rb; ay = y2 - (y2 - cy) / tl * rb; ang = Math.atan2(y2 - cy, x2 - cx);
-        d = `M${x1},${y1} Q${cx},${cy} ${ax - Math.cos(ang) * (4 + w)},${ay - Math.sin(ang) * (4 + w)}`;
-        lx = .25 * x1 + .5 * cx + .25 * x2; ly = .25 * y1 + .5 * cy + .25 * y2;
-      }
-      mk('path', {d, fill: 'none', stroke: col, 'stroke-width': w, 'stroke-opacity': op, 'stroke-linecap': 'round'}, g);
-      const h = 6 + 1.6 * w, s = .45;
-      mk('path', {d: `M${ax},${ay} L${ax - h * Math.cos(ang - s)},${ay - h * Math.sin(ang - s)} L${ax - h * Math.cos(ang + s)},${ay - h * Math.sin(ang + s)}Z`,
-                  fill: col, 'fill-opacity': Math.min(1, op + .1)}, g);
+      const col = e.a === K ? '#8a9097' : D.colors[e.a], w = 1 + 7 * e.v, op = 0.25 + 0.7 * e.v;
+      const on = hl >= 0 && (e.a === hl || e.b === hl) ? ' on' : '', g = mk('g', {class: 'ed' + on}), G = geom(e.a, e.b, w);
+      arrow(g, G, col, w, op);
       mk('title', {}, g).textContent = `${name(e.a)} → ${name(e.b)}: ${e.c} times · ` +
         `${Math.round(100 * e.pn)}% of what follows ${name(e.a)} · ${Math.round(100 * e.pp)}% of what comes before ${name(e.b)}` +
         ` · ${e.lift.toFixed(1)}× chance`;
       if (o.lab && e.v >= .05) {
-        const t = mk('text', {x: lx, y: ly, 'text-anchor': 'middle', 'dominant-baseline': 'middle', class: 'el' + on});
+        const t = mk('text', {x: G.lx, y: G.ly, 'text-anchor': 'middle', 'dominant-baseline': 'middle', class: 'el' + on});
         t.textContent = Math.round(100 * e.v) + '%';
       }
     }
+    // the step playing: its arrow in blue (shown or not)
+    if (play && play.from >= 0 && play.i >= 0) arrow(mk('g', {class: 'ed on pl'}), geom(play.from, play.i, 3), '#1e88e5', 3, 1);
     for (let i = 0; i < K + 2; i++) {
       if (i < K && !cnt(i)) continue;
-      const [x, y] = pos[i], r = rad(i), term = i >= K, on = hl === i || (hl >= 0 && edges.some(e => (e.a === hl && e.b === i) || (e.b === hl && e.a === i)));
+      const [x, y] = pos[i], r = rad(i), term = i >= K, on = hl === i || (play && play.i === i) ||
+        (hl >= 0 && edges.some(e => (e.a === hl && e.b === i) || (e.b === hl && e.a === i)));
       const g = mk('g', {class: 'nd' + (term ? ' term' : '') + (on ? ' on' : ''), 'data-i': i});
       if (term) mk('rect', {x: x - 22, y: y - 11, width: 44, height: 22, rx: 11, fill: 'var(--card)', stroke: '#8a9097', 'stroke-width': 1.5}, g);
       else mk('circle', {cx: x, cy: y, r, fill: D.colors[i], stroke: shown.has(i) ? '#fff' : 'transparent', 'stroke-width': 1.5,
                          'fill-opacity': shown.has(i) ? 1 : .45}, g);
+      if (play && play.i === i) mk('circle', {cx: x, cy: y, r: (term ? 16 : r) + 4, fill: 'none', stroke: '#1e88e5', 'stroke-width': 3}, g);
       const t = mk('text', {x, y: y + .5, 'text-anchor': 'middle', 'dominant-baseline': 'middle'}, g);
       t.textContent = name(i);
-      mk('title', {}, g).textContent = term ? `${name(i)} of a bout (${cnt(i)} bouts)` : `syllable ${name(i)}: ${cnt(i)} times`;
+      if (term) mk('title', {}, g).textContent = `${name(i)} of a bout (${cnt(i)} bouts)`;
     }
     q('[data-g=info]').textContent = `${edges.length} of ${C.flat().filter(Boolean).length} transitions shown`;
+    overlay();
   }
-  // drag a node; point at one to see only its transitions
-  let drag = -1, moved = false;
+
+  // ---- the main transitions on the syllable map (a checkbox above the map): arrows between the
+  // middles of the types' islands, the same arrows the graph shows
+  const mcb = document.getElementById('cwmapgraph');
+  const mapGd = () => { const a = document.getElementById('syl-map'), f = a && a.nextElementSibling; return f && f.querySelector('.js-plotly-plot'); };
+  let drawn = '';
+  function overlay(force) {
+    const gd = mapGd();
+    if (!gd || !window.Plotly || !gd.layout) return;
+    const on = mcb && mcb.checked, P = D.cen;
+    const es = on ? shownEdges.filter(e => e.a < K && e.b < K && P[e.a] && P[e.b]) : [];
+    const sig = es.map(e => `${e.a}-${e.b}-${e.v.toFixed(3)}`).join();
+    if (sig === drawn && !force) return;
+    drawn = sig;
+    const sh = (gd.layout.shapes || []).filter(z => z.name !== 'cwgr');
+    if (es.length) {
+      const xs = P.filter(Boolean).map(p => p[0]), ys = P.filter(Boolean).map(p => p[1]);
+      const u = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys), 1e-6) / 100;
+      const S = (path, line, fill) => Object.assign({type: 'path', name: 'cwgr', xref: 'x', yref: 'y', layer: 'above', path, line},
+                                                    fill ? {fillcolor: fill} : {});
+      for (const e of es) {
+        const w = 1.2 + 5 * e.v, col = D.colors[e.a], [x1, y1] = P[e.a], [x2, y2] = P[e.b];
+        let d, tx, ty, ang;
+        if (e.a === e.b) {  // repeated: a loop above the island's middle
+          const r = 3 * u;
+          tx = x1 + r * .5; ty = y1 + r * .6; ang = Math.atan2(-2.4, -1.3);
+          d = `M${x1 - r * .5},${y1 + r * .6} C${x1 - r * 1.8},${y1 + r * 3} ${x1 + r * 1.8},${y1 + r * 3} `;
+        } else {
+          const dx = x2 - x1, dy = y2 - y1, L = Math.hypot(dx, dy) || 1, bend = .15 * L;
+          const cx = (x1 + x2) / 2 + dy / L * bend, cy = (y1 + y2) / 2 - dx / L * bend, tl = Math.hypot(x2 - cx, y2 - cy) || 1;
+          tx = x2 - (x2 - cx) / tl * 2.5 * u; ty = y2 - (y2 - cy) / tl * 2.5 * u; ang = Math.atan2(y2 - cy, x2 - cx);
+          d = `M${x1},${y1} Q${cx},${cy} `;
+        }
+        const h = (2.2 + 2.5 * e.v) * u, s = .45, ex = tx - Math.cos(ang) * h * .7, ey = ty - Math.sin(ang) * h * .7;
+        d += `${ex},${ey}`;
+        sh.push(S(d, {color: 'rgba(255,255,255,.7)', width: w + 2.5}), S(d, {color: col, width: w}));
+        sh.push(S(`M${tx},${ty} L${tx - h * Math.cos(ang - s)},${ty - h * Math.sin(ang - s)} L${tx - h * Math.cos(ang + s)},${ty - h * Math.sin(ang + s)}Z`,
+                  {color: 'rgba(255,255,255,.85)', width: 1}, col));
+      }
+      const used = new Set(); es.forEach(e => { used.add(e.a); used.add(e.b); });
+      used.forEach(i => sh.push({type: 'circle', name: 'cwgr', xref: 'x', yref: 'y', layer: 'above', xsizemode: 'pixel', ysizemode: 'pixel',
+        xanchor: P[i][0], yanchor: P[i][1], x0: -9, x1: 9, y0: -9, y1: 9, fillcolor: D.colors[i], line: {color: '#fff', width: 1.5},
+        label: {text: D.names[i], font: {color: '#fff', size: 10}, textposition: 'middle center'}}));
+    }
+    Plotly.relayout(gd, {shapes: sh});
+  }
+  if (mcb) mcb.addEventListener('change', () => overlay(true));
+
+  // ---- hearing the syllables: a node's typical rendition (pointing shows it, clicking plays it),
+  // and sequences of them: typed, built by clicking, or generated by a walk along the arrows
+  const S = () => window.cwSpec, tip = q('.gtip'), ss = q('[data-g=ss]'), seqIn = q('[data-g=seq]'), chips = q('[data-g=chips]');
+  const status = t => { ss.textContent = t; };
+  const repOf = i => { const r = D.reps[i] || []; return !r.length ? null : q('[data-g=ren]').value === 'vary' ? r[Math.floor(Math.random() * r.length)] : r[0]; };
+  function tipOn(i, ev) {
+    if (i < 0 || i >= K) { tipOff(); return; }
+    const sp = S();
+    status(`syllable ${D.names[i]}: ${D.n[i]} times · click: hear it` + (q('[data-g=cmp]').checked ? ' and add it to the sequence' : '') +
+           ' · double-click: open it in its bout');
+    if (sp && sp.on() && D.reps[i] && D.reps[i].length) { tip.style.display = 'none'; sp.show(D.reps[i][0]); return; }
+    tip.innerHTML = (D.img[i] ? `<img src="${D.img[i]}" alt="">` : '') + `<div>${D.names[i]}: average spectrogram. ` +
+      'Tick &ldquo;Show spectrograms&rdquo; at the top of the page to see and hear a real one.</div>';
+    tip.style.display = 'block'; tipMove(ev);
+  }
+  function tipMove(ev) {
+    if (tip.style.display !== 'block' || !ev) return;
+    const r = el.getBoundingClientRect();
+    tip.style.left = Math.min(r.width - tip.offsetWidth - 4, ev.clientX - r.left + 16) + 'px';
+    tip.style.top = (ev.clientY - r.top + 16) + 'px';
+  }
+  function tipOff() { tip.style.display = 'none'; const sp = S(); if (sp) sp.hide(); }
+  const idx = {}; D.names.forEach((n, i) => { idx[n] = i; });
+  const names = D.names.slice().sort((a, b) => b.length - a.length);
+  function parse(s) {
+    const out = [], bad = [];
+    for (const tok of s.toUpperCase().split(/[\s,;>\u2192-]+/).filter(Boolean)) {
+      if (idx[tok] !== undefined) { out.push(idx[tok]); continue; }
+      let r = tok;
+      while (r) {
+        const n = names.find(m => r.startsWith(m));
+        if (!n) { bad.push(r[0]); r = r.slice(1); continue; }
+        out.push(idx[n]); r = r.slice(n.length);
+      }
+    }
+    return {out, bad};
+  }
+  let seq = [];
+  function setSeq(s, write) {
+    seq = s;
+    if (write) seqIn.value = s.map(i => D.names[i]).join(' ');
+    chips.innerHTML = s.map((i, k) => `<span data-k="${k}" style="background:${D.colors[i]}">${D.names[i]}</span>`).join('');
+  }
+  seqIn.addEventListener('input', () => { const p = parse(seqIn.value); setSeq(p.out, false); status(p.bad.length ? 'not a type: ' + p.bad.join(' ') : ''); });
+  const chip = k => chips.querySelectorAll('span').forEach(c => c.classList.toggle('on', +c.dataset.k === k));
+  const gapOf = (a, b) => {
+    const m = q('[data-g=tim]').value;
+    if (m !== 'nat') return +m;
+    const g = a >= 0 && b >= 0 && D.gaps[a] ? D.gaps[a][b] : null;
+    return g === null || g === undefined ? D.gap0 : g;
+  };
+  // the recordings are read once; a clip is just the syllable
+  const clips = new Map();
+  const clipOf = cd => { const key = cd.slice(0, 3).join(','); if (!clips.has(key)) clips.set(key, S().clip(cd).catch(e => { clips.delete(key); throw e; })); return clips.get(key); };
+  let srcs = [], timers = [], ptok = 0;
+  const pbtn = q('[data-g=play]');
+  const playing = v => { pbtn.innerHTML = v ? '&#9632; stop' : '&#9654; play the sequence'; pbtn.dataset.on = v ? '1' : ''; };
+  function stopPlay() {
+    ptok++;
+    srcs.forEach(s => { try { s.stop(); } catch (e) {} }); srcs = [];
+    timers.forEach(clearTimeout); timers = [];
+    if (play) { play = null; draw(); }
+    chip(-1); playing(false);
+  }
+  async function playSeq(list, fromStart, oneOff) {
+    stopPlay();
+    const sp = S();
+    if (!sp || !sp.on()) { status('Tick \u201cShow spectrograms\u201d at the top of the page to hear the syllables.'); return; }
+    if (!list.length) { status('No sequence yet: type one, click syllables with \u201cclicks add\u201d on, or \u2684 generate one.'); return; }
+    const t = ++ptok;
+    if (!oneOff) playing(true);
+    const cds = list.map(repOf), got = [];
+    for (let k = 0; k < cds.length; k++) {
+      if (cds.length > 1) status(`reading the recordings: ${k + 1} of ${cds.length}\u2026`);
+      try { got.push(cds[k] ? await clipOf(cds[k]) : null); } catch (e) { status(e.message); got.push(null); }
+      if (t !== ptok) return;
+    }
+    const ctx = sp.ctx();
+    if (ctx.state === 'suspended') await ctx.resume();
+    if (t !== ptok) return;
+    const spd = +q('[data-g=spd]').value;
+    let at = ctx.currentTime + 0.08;
+    const t0 = at;
+    list.forEach((i, k) => {
+      if (k > 0) at += gapOf(list[k - 1], i) / spd;
+      const when = at, c = got[k];
+      if (c) {
+        const b = ctx.createBuffer(1, c.x.length, c.sr); b.copyToChannel(c.x, 0);
+        const s = ctx.createBufferSource(); s.buffer = b; s.playbackRate.value = spd; s.connect(ctx.destination);
+        s.start(when); srcs.push(s); at += c.x.length / c.sr / spd;
+      } else at += 0.1;
+      timers.push(setTimeout(() => {
+        if (t !== ptok) return;
+        play = {i, from: k ? list[k - 1] : (fromStart ? K : -1)}; draw(); if (!oneOff) chip(k);
+      }, Math.max(0, (when - ctx.currentTime) * 1000)));
+    });
+    if (fromStart) timers.push(setTimeout(() => { if (t === ptok) { play = {i: K + 1, from: list[list.length - 1]}; draw(); } }, (at - ctx.currentTime) * 1000 + 60));
+    timers.push(setTimeout(() => { if (t === ptok) { play = null; draw(); chip(-1); playing(false); } }, (at - ctx.currentTime) * 1000 + 450));
+    if (!oneOff) status(`${list.length} syllable${list.length === 1 ? '' : 's'}, ${(at - t0).toFixed(1)} s`);
+  }
+  // a song from the graph: from start, each next syllable drawn by how often it follows the last one
+  // (only along the arrows shown, unless chosen otherwise or there are none; ending is always allowed,
+  // as often as the bird ends there), until end or as long as the bird's longest bouts
+  function generate() {
+    const C = D.mats[st().day], only = q('[data-g=fol]').value === 'shown', out = [];
+    let cur = K;
+    for (let n = 0; n < D.maxlen; n++) {
+      let opts = [];
+      const add = test => { for (let j = 0; j <= K; j++) { const c = C[cur][j], b = j === K ? K + 1 : j; if (c && test(b)) opts.push([b, c]); } };
+      if (only) add(b => b === K + 1 || shownEdges.some(e => e.a === cur && e.b === b));
+      if (!opts.length) add(() => true);
+      if (!opts.length) break;
+      let r = Math.random() * opts.reduce((a, x) => a + x[1], 0), nx = opts[opts.length - 1][0];
+      for (const [b, c] of opts) { r -= c; if (r <= 0) { nx = b; break; } }
+      if (nx === K + 1) break;
+      out.push(nx); cur = nx;
+    }
+    return out;
+  }
+  pbtn.addEventListener('click', () => { if (pbtn.dataset.on) stopPlay(); else playSeq(seq, false); });
+  q('[data-g=gen]').addEventListener('click', () => { const s = generate(); setSeq(s, true); playSeq(s, true); });
+  q('[data-g=clr]').addEventListener('click', () => { stopPlay(); setSeq([], true); status(''); });
+  q('[data-g=bk]').addEventListener('click', () => { setSeq(seq.slice(0, -1), true); });
+  playing(false);
+
+  // ---- pointer: drag a node; point at one to see only its arrows (and its syllable); click to hear it
+  let drag = -1, moved = false, down = null, lastClick = {i: -1, t: 0};
   const at = ev => { const r = svg.getBoundingClientRect(); return [(ev.clientX - r.left) * W / r.width, (ev.clientY - r.top) * H / r.height]; };
   svg.addEventListener('pointerdown', ev => {
     const g = ev.target.closest('.nd'); if (!g) return;
-    drag = +g.dataset.i; moved = false; svg.setPointerCapture(ev.pointerId); ev.preventDefault();
+    drag = +g.dataset.i; moved = false; down = [ev.clientX, ev.clientY]; svg.setPointerCapture(ev.pointerId); ev.preventDefault();
   });
   svg.addEventListener('pointermove', ev => {
-    if (drag >= 0) { pos[drag] = at(ev); moved = true; draw(); return; }
+    if (drag >= 0) {
+      if (!moved && Math.hypot(ev.clientX - down[0], ev.clientY - down[1]) < 4) return;
+      if (!moved) tipOff();
+      pos[drag] = at(ev); moved = true; draw(); return;
+    }
     const g = ev.target.closest && ev.target.closest('.nd'), i = g ? +g.dataset.i : -1;
-    if (i !== hl) { hl = i; draw(); }
+    if (i !== hl) { hl = i; draw(); tipOn(i, ev); } else tipMove(ev);
   });
-  svg.addEventListener('pointerup', () => { drag = -1; });
-  svg.addEventListener('pointerleave', () => { if (drag < 0 && hl >= 0) { hl = -1; draw(); } });
+  svg.addEventListener('pointerup', () => {
+    const i = drag; drag = -1;
+    if (i < 0 || i >= K || moved) return;
+    const now = performance.now();
+    if (lastClick.i === i && now - lastClick.t < 350) {  // double-click: its player, with its bout
+      lastClick = {i: -1, t: 0}; const sp = S(), r = D.reps[i] || [];
+      if (sp && sp.on() && r.length) { stopPlay(); tipOff(); sp.open(r[0]); }
+      return;
+    }
+    lastClick = {i, t: now};
+    if (q('[data-g=cmp]').checked) setSeq(seq.concat([i]), true);
+    playSeq([i], false, true);
+  });
+  svg.addEventListener('pointerleave', () => { if (drag < 0 && hl >= 0) { hl = -1; draw(); } tipOff(); });
   let mode = 'fix';
   q('[data-g=p]').addEventListener('input', e => { keep[mode] = +e.target.value; });
   q('[data-g=cut]').addEventListener('input', e => { mode = e.target.value; if (keep[mode] !== undefined) q('[data-g=p]').value = keep[mode]; });
-  el.querySelectorAll('[data-g]').forEach(c => c.addEventListener('input', draw));
+  el.querySelectorAll('.gcut [data-g]').forEach(c => c.addEventListener('input', draw));
   q('[data-g=lay]').addEventListener('change', e => { lay = e.target.value; pos = base[lay].map(p => p.slice()); draw(); });
   q('[data-g=reset]').addEventListener('click', () => { pos = base[lay].map(p => p.slice()); draw(); });
   draw();
@@ -3283,7 +3514,8 @@ def _type_label(c: int) -> str:
     return f'<b style="color:{_type_colour(c)}">{sy.type_name(c)}</b>'
 
 
-def _syntax_graph(t: pd.DataFrame, total: np.ndarray, per: dict, sdays: list, order: list, k: int) -> str:
+def _syntax_graph(t: pd.DataFrame, total: np.ndarray, per: dict, sdays: list, order: list, k: int,
+                  fidx: dict | None = None, mean: np.ndarray | None = None) -> str:
     """The transition matrix as a directed graph, drawn in the page (GRAPH_JS) with cut-offs for
     weak or rare transitions, a day picker and two layouts: song flow, or each type at its place
     on the syllable map."""
@@ -3306,13 +3538,39 @@ def _syntax_graph(t: pd.DataFrame, total: np.ndarray, per: dict, sdays: list, or
         xy = np.clip(xy + (push[..., None] * d).sum(axis=1), 0.05, 0.95)
     umap = np.vstack([xy, [[0.0, 0.5], [1.0, 0.5]]])
     mats = [total.astype(int).tolist()] + [per[d].astype(int).tolist() for d in sdays]
+    # to hear them: each type's most typical syllables (as the map's dots: file, on, off, 2, bout on, off,
+    # type, day), the usual silence between two types, and each type's average spectrogram
+    fidx = fidx or {}
+    reps = []
+    rp = sy.representatives(t)
+    for c in range(k):
+        rows = []
+        for r in rp.get(c, []):
+            x = t.iloc[r]
+            f = fidx.get(x["path"], -1)
+            if f >= 0:
+                rows.append([f, round(float(x["onset"]), 4), round(float(x["offset"]), 4), 2, round(float(x["bout_on"]), 4),
+                             round(float(x["bout_off"]), 4), c, float(x.get("dayi", 0))])
+        reps.append(rows)
+    G, gap0 = sy.transition_gaps(t, k)
+    lens = t.groupby("bout").size()
+    maxlen = int(max(10, np.percentile(lens, 95))) if len(lens) else 40  # a generated song: no longer than this
+    gaps = [[None if np.isnan(v) else round(float(v), 4) for v in row] for row in G]
+    nn = u["type"].value_counts()
+    img = []
+    for c in range(k):
+        ms = float(u.loc[u["type"] == c, "dur"].median() * 1000) if c in nn.index else 50.0
+        img.append(sy.patch_png(mean[c], int(min(240, max(14, ms))), 56) if mean is not None and c < len(mean) else "")
+    cen_raw = [None if np.isnan(a).any() else [round(float(a[0]), 4), round(float(a[1]), 4)] for a in cen.to_numpy(dtype=float)]
     data = {"k": k, "names": [sy.type_name(c) for c in range(k)], "colors": [_type_colour(c) for c in range(k)],
-            "mats": mats, "layouts": {"flow": np.round(flow, 4).tolist(), "map": np.round(umap, 4).tolist()}}
+            "mats": mats, "layouts": {"flow": np.round(flow, 4).tolist(), "map": np.round(umap, 4).tolist()},
+            "n": [int(nn.get(c, 0)) for c in range(k)], "reps": reps, "gaps": gaps, "gap0": round(gap0, 4),
+            "img": img, "cen": cen_raw, "maxlen": maxlen}
     days = '<option value="0">all days</option>' + "".join(
         f'<option value="{i + 1}">{d:%b %d}</option>' for i, d in enumerate(sdays))
     gid = "cwgraph"
     top = int(max(5, min(200, np.percentile(total[total > 0], 90)))) if (total > 0).any() else 50
-    ctl = ('<div class="gctl">'
+    ctl = ('<div class="gctl gcut">'
            '<label>arrows show <select data-g="dir"><option value="next">P(next): share of what follows</option>'
            '<option value="prev">P(previous): share of what comes before</option></select></label>'
            '<label>hide arrows <select data-g="cut">'
@@ -3330,6 +3588,25 @@ def _syntax_graph(t: pd.DataFrame, total: np.ndarray, per: dict, sdays: list, or
            '<label><input type="checkbox" data-g="lab" checked> labels</label>'
            '<button type="button" data-g="reset">reset positions</button>'
            '<span data-g="info"></span></div>')
+    snd = ('<div class="gctl gsnd"><b>Hear it</b>'
+           '<button type="button" data-g="gen" title="a walk through the graph from start to end, each next syllable '
+           'drawn by how often it follows the last one">&#9860; generate a song</button>'
+           '<label>along <select data-g="fol"><option value="shown">the arrows shown</option>'
+           '<option value="all">all transitions</option></select></label>'
+           '<input type="text" data-g="seq" placeholder="or type a sequence, e.g. A B C D" spellcheck="false">'
+           '<button type="button" data-g="play"></button>'
+           '<button type="button" data-g="bk" title="remove the last syllable">&#9003;</button>'
+           '<button type="button" data-g="clr">clear</button>'
+           '<label title="clicking a syllable in the graph adds it to the end of the sequence">'
+           '<input type="checkbox" data-g="cmp"> clicks add to it</label>'
+           '<label>silences <select data-g="tim"><option value="nat">the bird&#39;s usual</option>'
+           '<option value="0.03">30 ms</option><option value="0.1">0.1 s</option><option value="0.3">0.3 s</option>'
+           '</select></label>'
+           '<label>renditions <select data-g="ren"><option value="typ">the most typical</option>'
+           '<option value="vary">varied (one of 8 typical)</option></select></label>'
+           '<label>speed <select data-g="spd"><option value="1">1&times;</option><option value="0.5">&frac12;&times;</option>'
+           '<option value="0.25">&frac14;&times;</option></select></label>'
+           '<span data-g="ss"></span></div><div class="gchips" data-g="chips"></div><div class="gtip"></div>')
     note = ('<p class="note">The transitions as a directed graph: a circle per syllable type (size = how '
             'common), an arrow per transition, as wide and strong as its probability. <i>P(next)</i> weighs '
             'each arrow by the share of what follows its syllable (the left matrix), <i>P(previous)</i> by '
@@ -3340,14 +3617,28 @@ def _syntax_graph(t: pd.DataFrame, total: np.ndarray, per: dict, sdays: list, or
             'arrow with the strongest from (or into) the same syllable, so every syllable keeps its main '
             'path; <i>not above chance</i> keeps arrows more common than if the next (previous) syllable '
             'were picked only by how common it is (slider: how many times more). Point at a syllable to see just its arrows; drag to move it. '
-            '<i>Song flow</i> places linked syllables together from start (left) to end (right); <i>as on the '
-            'syllable map</i> places each type where its syllables are on the map above.</p>')
-    return (f'<div class="fig cwgraph" id="{gid}"><style>{GRAPH_CSS}</style>{ctl}<svg></svg></div>{note}'
+            '<i>Song flow</i> places the syllables left to right in song order (by where each usually first '
+            'appears in a bout, tidied so that few transitions go backwards; also the order of the letters and '
+            'of the matrices), from start to end, and '
+            'up or down so that linked syllables sit close; <i>as on the '
+            'syllable map</i> places each type where its syllables are on the map above (tick <i>show the main '
+            'transitions</i> above the map to draw these arrows on the map itself). <b>Hear it</b> (with '
+            '&ldquo;Show spectrograms&rdquo; on): point at a syllable to see its most typical rendition (the one '
+            'nearest the middle of its island on the map, of about the usual length), click it to hear it, '
+            'double-click to open it in its bout. <i>Generate a song</i> walks from start to end, drawing each '
+            'next syllable by how often it follows the last (along the arrows shown, so raising the cut-offs '
+            'gives a more stereotyped song), and plays it with each pair&#39;s usual silence between them; or '
+            'type a sequence (or click syllables with <i>clicks add to it</i>) and play it. A generated song can '
+            'always end where the bird ends (as often as it does), and stops at the length of the bird&#39;s '
+            'longest bouts. The step playing is '
+            'drawn in blue.</p>')
+    return (f'<div class="fig cwgraph" id="{gid}"><style>{GRAPH_CSS}</style>{ctl}{snd}<svg></svg></div>{note}'
             f"<script>{GRAPH_JS}</script>"
             f"<script>cwGraph(document.getElementById('{gid}'), {json.dumps(data)});</script>")
 
 
-def _syntax_section(t: pd.DataFrame, sdays: list, days: list, cfg, shift: int, events=()) -> str:
+def _syntax_section(t: pd.DataFrame, sdays: list, days: list, cfg, shift: int, events=(), fidx=None,
+                    mean=None) -> str:
     """Syllable order: transition matrix (all days, or one day by slider), entropy, consistency and
     change of the syntax over the days, and the most common sequences."""
     from chirpwatcher import syllables as sy
@@ -3356,7 +3647,8 @@ def _syntax_section(t: pd.DataFrame, sdays: list, days: list, cfg, shift: int, e
     if st.empty or not (t["type"] >= 0).any():
         return ""
     k = int(t["type"].max()) + 1
-    order = sy.position_order(t)
+    present = set(int(c) for c in t["type"].unique())
+    order = [c for c in range(k) if c in present]  # the letters are in song order already (sy.song_letters)
     ri, ci = [k] + order, order + [k]
     rlab = ["start"] + [sy.type_name(c) for c in order]
     clab = [sy.type_name(c) for c in order] + ["end"]
@@ -3402,7 +3694,7 @@ def _syntax_section(t: pd.DataFrame, sdays: list, days: list, cfg, shift: int, e
     h.update_yaxes(title="syllable", autorange="reversed", type="category")
     h.update_annotations(yshift=28)
 
-    graph = _syntax_graph(t, total, per, sdays, order, k)
+    graph = _syntax_graph(t, total, per, sdays, order, k, fidx, mean)
 
     x = _noon(st["day"])
     f = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.08,
