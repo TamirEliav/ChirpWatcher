@@ -1,0 +1,234 @@
+"""Experiment tools: events, alerts, digest, exports, song so far, song development and syllables
+(no Perch needed)."""
+import datetime as dt
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import soundfile as sf
+import yaml
+
+from chirpwatcher.config import load_config
+from chirpwatcher.db import Store
+
+SR = 32000
+DAYS = [dt.date(2026, 7, 16) + dt.timedelta(days=k) for k in range(4)]
+
+
+def _cfg(tmp_path, **extra):
+    p = tmp_path / "config.yaml"
+    p.write_text(yaml.safe_dump({"watch": {"roots": [str(tmp_path / "data")]}, "output_dir": "out",
+                                 "song": {"threshold": 0.5}, **extra}))
+    return load_config(p)
+
+
+def _syllable(kind: str, rng) -> np.ndarray:
+    """Three clearly different syllables: a 3 kHz whistle, a harmonic stack and a fast upsweep."""
+    n = {"a": 0.06, "b": 0.12, "c": 0.03}[kind]
+    t = np.arange(int(n * SR)) / SR
+    if kind == "a":
+        y = np.sin(2 * np.pi * 3000 * t)
+    elif kind == "b":
+        y = sum(np.sin(2 * np.pi * 700 * h * t) / h for h in range(1, 7))
+    else:
+        y = np.sin(2 * np.pi * (5000 * t + 40000 * t ** 2))
+    env = np.hanning(len(t)) ** 0.3
+    return (0.3 * y * env * (1 + 0.05 * rng.standard_normal())).astype(np.float32)
+
+
+def _song(rng, motifs: int = 3) -> np.ndarray:
+    gap = np.zeros(int(0.04 * SR), np.float32)
+    parts = []
+    for _ in range(motifs):
+        for k in "abc":
+            parts += [_syllable(k, rng), gap]
+    return np.concatenate(parts)
+
+
+def _store(tmp_path, cfg):
+    """Four days, two recordings a day at 08:00 and 14:00, each with one song bout of three motifs."""
+    rng = np.random.default_rng(0)
+    (tmp_path / "data").mkdir(exist_ok=True)
+    store = Store(cfg.db_path)
+    for d in DAYS:
+        for hh in (8, 14):
+            x = (rng.standard_normal(SR * 6) * 1e-3).astype(np.float32)
+            s = _song(rng)
+            x[SR:SR + len(s)] += s
+            name = f"bird_{d:%Y%m%d}_{hh:02d}0000.wav"
+            wav = tmp_path / "data" / name
+            sf.write(wav, x, SR)
+            on, off = 1.0, 1.0 + len(s) / SR
+            store.upsert_meta([{"path": str(wav), "source": "bird", "rec_time": f"{d} {hh:02d}:00:00",
+                                "name_fmt": "chirp", "size": 1, "mtime": 0, "duration": 6.0, "samplerate": SR,
+                                "channels": 1, "error": None}])
+            store.save_t1(str(wav), {"sound_sec": off - on})
+            store.save_t2(str(wav), {"t2_skipped": 0, "t2_model": "perch_v2_cpu+ref", "n_windows": 2,
+                                     "song_score_max": 0.9, "song_windows": 1, "song_sec": off - on, "is_song": 1,
+                                     "vocal_score_max": 0.9, "vocal_windows": 1},
+                          [(0, 0.0, 0.9, off - on, 0.9), (1, 5.0, 0.1, 0.0, 0.1)], [(on, off, 0.9)])
+    store.commit()
+    return store
+
+
+# ------------------------------------------------------------------ events --
+def test_parse_events():
+    from chirpwatcher.report import parse_events
+    cfg = {"report": {"events": ["2026-07-18 tutor removed", "2026-07-17 09:30 - surgery",
+                                 {"date": "2026-07-20", "label": "back to cage"}, "not a date", "2026-13-45 x"]}}
+    ev = parse_events(cfg)
+    assert [(str(t), timed, lab) for t, timed, lab in ev] == [
+        ("2026-07-17 09:30:00", True, "surgery"), ("2026-07-18 00:00:00", False, "tutor removed"),
+        ("2026-07-20 00:00:00", False, "back to cage")]
+
+
+# ------------------------------------------------------------------ alerts --
+def test_alerts_check_and_alerter(tmp_path):
+    from chirpwatcher import alerts
+    cfg = _cfg(tmp_path, alerts={"no_files_minutes": 30, "no_song_by": "10:00", "low_song_percent": 40,
+                                 "error_files": 5})
+    now = dt.datetime(2026, 7, 16, 12, 0)
+    s = {"newest_mtime": now.timestamp() - 2 * 3600, "files_today": 10, "so_far": {"so_far": 0}, "usual": 600,
+         "errors_today": 7}
+    got = alerts.check_bird(cfg, s, None, now)
+    assert set(got) == {"no_files", "no_song", "low_song", "error_files"}
+    assert "2.0 h" in got["no_files"] or "120" in got["no_files"]
+    ok = {"newest_mtime": now.timestamp() - 60, "files_today": 10, "so_far": {"so_far": 500}, "usual": 600,
+          "errors_today": 0}
+    assert alerts.check_bird(cfg, ok, None, now) == {}
+    assert "error" in alerts.check_bird(cfg, ok, "disk full", now)
+    # outside the active hours only errors count
+    cfg["alerts"]["active_hours"] = [13, 20]
+    assert set(alerts.check_bird(cfg, s, None, now)) == {"error_files"}
+
+    a = alerts.Alerter(tmp_path)
+    assert a.update("ZF1", {"no_files": "no new recording"}, {}, now) == ["ALERT ZF1: no new recording"]
+    assert a.update("ZF1", {"no_files": "no new recording"}, {}, now) == []  # still on: not sent again
+    assert alerts.active(tmp_path) == {"ZF1": ["no new recording"]}
+    assert a.update("ZF1", {}, {}, now) == ["ok again ZF1: no new recording"]
+    assert len(alerts.log_lines(tmp_path, now.date())) == 2
+
+
+def test_alert_command_gets_title_and_message(tmp_path):
+    import sys
+    from chirpwatcher import alerts
+    out = tmp_path / "msg.txt"
+    cmd = (f'"{sys.executable}" -c "import os; open(r\'{out}\', \'w\').write('
+           f'os.environ[\'CHIRPWATCHER_TITLE\'] + \'|\' + os.environ[\'CHIRPWATCHER_MESSAGE\'])"')
+    assert alerts.notify({"command": cmd}, "ChirpWatcher: ZF1", "no song yet", wait=True) == ["command"]
+    assert out.read_text() == "ChirpWatcher: ZF1|no song yet"
+
+
+# ------------------------------------------------------ song so far, digest --
+def test_song_so_far_against_the_usual(tmp_path):
+    from chirpwatcher.station_report import song_so_far
+    cfg = _cfg(tmp_path)
+    store = Store(cfg.db_path)
+    today = dt.date(2026, 7, 20)
+    for k in range(0, 8):
+        d = today - dt.timedelta(days=k)
+        p = f"f{k}.wav"
+        store.upsert_meta([{"path": p, "source": "bird", "rec_time": f"{d} 08:00:00", "name_fmt": "chirp",
+                            "size": 1, "mtime": 0, "duration": 120.0, "samplerate": SR, "channels": 1, "error": None}])
+        store.save_t2(p, {"is_song": 1}, [], [(0.0, 30.0 if k == 0 else 60.0, 0.9)])
+        late = f"g{k}.wav"  # song later in the day does not count before then
+        store.upsert_meta([{"path": late, "source": "bird", "rec_time": f"{d} 16:00:00", "name_fmt": "chirp",
+                            "size": 1, "mtime": 0, "duration": 120.0, "samplerate": SR, "channels": 1, "error": None}])
+        store.save_t2(late, {"is_song": 1}, [], [(0.0, 100.0, 0.9)])
+    store.commit()
+    r = song_so_far(store.con, 0, now=dt.datetime(2026, 7, 20, 10, 0))
+    assert r["today"] == today and r["so_far"] == 30 and r["usual"] == 60 and r["n_usual"] == 7
+    assert r["curve_usual"][-1] == round(160 / 60, 2)
+    store.close()
+
+
+def test_digest(tmp_path):
+    from chirpwatcher import digest
+    cfg = _cfg(tmp_path)
+    store = _store(tmp_path, cfg)
+    store.close()
+    r = digest.bird_day(cfg, DAYS[-1])
+    assert r["files"] == 2 and r["bouts"] in (0, 2) and r["first"] == "08:00" and r["last"] == "14:00"
+    st = SimpleNamespace(birds=[{"name": "ZF1"}, {"name": "off", "enabled": False}],
+                         config_for=lambda b: cfg, root_dir=tmp_path)
+    text, page = digest.build(st, DAYS[-1])
+    assert text.startswith("ChirpWatcher digest") and "ZF1:" in text and "off" not in text
+    assert "<table>" in page and "ZF1" in page
+
+
+# ------------------------------------------------------------------ exports --
+def test_export_tables_and_clips(tmp_path):
+    from chirpwatcher import exports
+    cfg = _cfg(tmp_path)
+    store = _store(tmp_path, cfg)
+    df, bouts = exports.prepared(cfg, store)
+    days, bt = exports.tables(cfg, df, bouts)
+    assert len(days) == 4 and len(bt) == 8
+    paths = exports.write_tables(cfg, df, bouts, tmp_path / "tables")
+    assert {p.name for p in paths} == {"days.csv", "bouts.csv"}
+    idx = exports.export_clips(cfg, store, tmp_path / "clips", days=(DAYS[1], DAYS[2]), per_day=1, pad=0.2,
+                               progress=lambda *_: None)
+    clips = pd.read_csv(idx)
+    assert len(clips) == 2 and sorted(clips["day"]) == [str(DAYS[1]), str(DAYS[2])]
+    x, sr = sf.read(tmp_path / "clips" / clips["clip"][0])
+    assert sr == SR and abs(len(x) / sr - (clips["bout_duration_s"][0] + 0.4)) < 0.01
+    store.close()
+
+
+# ------------------------------------------------------- song development --
+def test_development_day_stats_converge():
+    from chirpwatcher import development as dv
+    rng = np.random.default_rng(0)
+    final = rng.standard_normal(64)
+    days, embs = [], []
+    for k, d in enumerate(DAYS):  # each day closer to the final song, and less variable
+        for _ in range(40):
+            embs.append(final * (k + 1) + rng.standard_normal(64) * (6 - k))
+            days.append(str(d))
+    s = {"day": np.array(days), "emb": np.array(embs, np.float16), "seen": {}}
+    cfg = _DictCfg(Path("does-not-exist"), {"development": {"target_days": 1, "tutor": []}})
+    t, what = dv.day_stats(cfg, s)
+    assert list(t["day"]) == DAYS and "last 1 day" in what
+    assert t["sim_med"].is_monotonic_increasing and t["spread_med"].is_monotonic_decreasing
+    assert t["change"].isna().iloc[0] and (t["change"].iloc[1:] > 0).all()
+
+
+class _DictCfg(dict):
+    def __init__(self, out, d):
+        super().__init__(d)
+        self.output_dir = out
+
+
+def test_syllable_segmentation():
+    from chirpwatcher import syllables as sy
+    rng = np.random.default_rng(1)
+    s = _song(rng, motifs=2)
+    x = np.concatenate([np.zeros(SR // 2, np.float32), s, np.zeros(SR // 2, np.float32)])
+    x += (rng.standard_normal(len(x)) * 1e-3).astype(np.float32)
+    sc = {"threshold_db": 12.0, "min_syllable_ms": 15, "min_gap_ms": 5}
+    got = sy.segment(x, SR, [500, 10000], sc, 0.5, 0.5 + len(s) / SR, 0.0)
+    assert len(got) == 6
+    ms = [round(g["dur"] * 1000) for g in got]
+    for want, m in zip([60, 120, 30] * 2, ms):
+        assert abs(m - want) <= 15, ms
+    assert got[0]["patch"].shape == (sy.NF, sy.NT)
+    assert got[1]["freq"] < got[0]["freq"] < got[2]["freq"]  # stack < whistle < upsweep
+
+
+def test_syllable_types_in_the_report(tmp_path):
+    from chirpwatcher import syllables as sy
+    from chirpwatcher.report import write_reports
+    cfg = _cfg(tmp_path, development={"enabled": True})
+    store = _store(tmp_path, cfg)
+    meta = sy.build(cfg, store, progress=lambda *_: None)
+    assert meta["syllables"] == 4 * 2 * 9 and meta["types"] >= 3
+    t, mean, _ = sy.load(cfg)
+    # the three kinds of syllable land in different types
+    t["kind"] = np.tile(list("abc"), len(t) // 3)
+    purity = t[t["type"] >= 0].groupby("type")["kind"].agg(lambda k: k.value_counts().iloc[0] / len(k))
+    assert purity.min() == 1.0
+    assert mean.shape[1:] == (sy.NF, sy.NT)
+    idx = (write_reports(cfg, store) / "index.html").read_text(encoding="utf-8")
+    assert 'id="syllables"' in idx and "Share of each syllable type per day" in idx and "data:image/png" in idx
+    store.close()

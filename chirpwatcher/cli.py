@@ -364,6 +364,98 @@ def cmd_benchmark(args):
           f"-> {5 / per:.0f}x real time ({3600 / 5 * per:.1f} s per hour of audio)")
 
 
+def cmd_export_tables(args):
+    """days.csv and bouts.csv (also written with every overview report, in reports/data)."""
+    st, birds = _setup(args)
+    from chirpwatcher.exports import prepared, write_tables
+    for b, cfg in birds:
+        store, _ = _open(cfg)
+        df, bouts = prepared(cfg, store)
+        folder = Path(args.out) / (cfg.bird or "bird") if args.out else cfg.output_dir / "reports" / "data"
+        for p in write_tables(cfg, df, bouts, folder):
+            print(f"[export] {_who(cfg)}{p}")
+        store.close()
+
+
+def cmd_export_clips(args):
+    """Song bouts cut to WAV files, spread over each day."""
+    import datetime as dt
+    st, birds = _setup(args)
+    b, cfg = _one(st, birds, "export-clips")
+    from chirpwatcher.exports import export_clips
+    days = None
+    if args.first or args.last:
+        days = (dt.date.fromisoformat(args.first) if args.first else dt.date.min,
+                dt.date.fromisoformat(args.last) if args.last else dt.date.max)
+    out = Path(args.out) if args.out else cfg.output_dir / "song_clips" / time.strftime("%Y%m%d_%H%M%S")
+    store, _ = _open(cfg)
+    export_clips(cfg, store, out, days=days, per_day=args.per_day, pad=args.pad, min_score=args.min_score,
+                 min_dur=args.min_duration)
+    store.close()
+
+
+def cmd_digest(args):
+    """Write the daily digest of a day (default: the last finished day); --send also sends it."""
+    import datetime as dt
+    st, _ = _setup(args, need_birds=False)
+    from chirpwatcher import digest
+    base = st.base_config()
+    day = dt.date.fromisoformat(args.day) if args.day else digest.due_day(base)
+    p = digest.write(st, day)
+    text = p.with_suffix(".txt").read_text(encoding="utf-8")
+    print(text)
+    print(f"[digest] {p}")
+    if args.send:
+        used = digest.send(base, day, text, p.read_text(encoding="utf-8"))
+        print(f"[digest] sent: {', '.join(used) if used else 'nothing configured (digest.email / digest.send)'}")
+
+
+def cmd_alerts(args):
+    """Show every bird's alerts now; --test sends a test message through the alert channels."""
+    st, birds = _setup(args)
+    from chirpwatcher import alerts
+    from chirpwatcher.station_report import bird_summary
+    for b, cfg in birds:
+        cur = alerts.check_bird(cfg, bird_summary(cfg))
+        print(f"{b['name']}: " + ("; ".join(cur.values()) if cur else "no alerts"))
+    if args.test:
+        used = alerts.notify(st.base_config().get("alerts") or {}, "ChirpWatcher test",
+                             "Test message from ChirpWatcher: alerts reach you.", wait=True)
+        print(f"[alerts] test sent via: {', '.join(used) if used else 'nothing configured (alerts.webhook_url / command)'}")
+
+
+def cmd_development(args):
+    """Song development: update the sample (and with --tutor embed the tutor song), then the reports."""
+    st, birds = _setup(args)
+    from chirpwatcher import development as dv
+    from chirpwatcher.report import write_reports
+    for b, cfg in birds:
+        if not cfg["development"].get("enabled"):
+            print(f"[development] {_who(cfg)}note: song development is off in the settings, so the next automatic "
+                  "report leaves this section out; switch it on (GUI: Settings > Song development, or "
+                  "development: enabled: true) to keep it")
+        cfg["development"]["enabled"] = True
+        store, _ = _open(cfg)
+        if args.tutor:
+            if not cfg["development"].get("tutor"):
+                print(f"[development] {_who(cfg)}no tutor folders set (development.tutor)")
+            else:
+                from chirpwatcher.perch import shared_model
+                model = shared_model(cfg["perch"]["model"], cfg["resources"]["device"], cfg["resources"].get("wsl"))
+                print(f"[development] {_who(cfg)}tutor song: {dv.compute_tutor(cfg, model)} files embedded")
+        s = dv.update_sample(cfg, store)
+        t, what = dv.day_stats(cfg, s)
+        print(f"[development] {_who(cfg)}{len(t)} days, similarity to {what}")
+        if len(t):
+            print(t.round(3).to_string(index=False))
+        if args.syllables:
+            from chirpwatcher import syllables
+            syllables.build(cfg, store)
+        if not args.no_report:
+            print(f"[report] {_who(cfg)}{write_reports(cfg, store) / 'index.html'}#development")
+        store.close()
+
+
 def cmd_gui(args):
     from chirpwatcher.gui.main import main as gui_main
     p = _path(args)
@@ -553,6 +645,26 @@ def main(argv=None):
     add("species", cmd_species, "show (and create) the species song libraries used by the birds")
     p = add("bouts", cmd_bouts, "recompute song time and song bouts from stored scores (no Perch run)")
     p.add_argument("--missing", action="store_true", help="only files that have no bouts yet")
+    p = add("export-tables", cmd_export_tables, "write days.csv and bouts.csv (also written with the reports)")
+    p.add_argument("--out", default=None, help="folder (default: the bird's reports/data)")
+    p = add("export-clips", cmd_export_clips, "cut song bouts to WAV files, spread over each day (one bird)")
+    p.add_argument("--first", default=None, metavar="YYYY-MM-DD", help="first day (default: all)")
+    p.add_argument("--last", default=None, metavar="YYYY-MM-DD", help="last day")
+    p.add_argument("--per-day", type=int, default=20, help="bouts per day, spread over the day")
+    p.add_argument("--pad", type=float, default=0.5, help="seconds kept before and after each bout")
+    p.add_argument("--min-score", type=float, default=None, help="only bouts scoring at least this")
+    p.add_argument("--min-duration", type=float, default=0.0, help="only bouts at least this long (s)")
+    p.add_argument("--out", default=None, help="folder (default: <bird output>/song_clips/<now>)")
+    p = add("digest", cmd_digest, "write the daily digest of every bird (default: the last finished day)",
+            birds=False)
+    p.add_argument("--day", default=None, metavar="YYYY-MM-DD")
+    p.add_argument("--send", action="store_true", help="also e-mail / send it as configured")
+    p = add("development", cmd_development, "song development analyses (similarity, variability, syllables)")
+    p.add_argument("--tutor", action="store_true", help="embed the tutor/adult song folders with Perch first")
+    p.add_argument("--syllables", action="store_true", help="also cut song into syllables and find syllable types")
+    p.add_argument("--no-report", action="store_true")
+    p = add("alerts", cmd_alerts, "show the birds' alerts now")
+    p.add_argument("--test", action="store_true", help="send a test message through the alert channels")
     add("gui", cmd_gui, "open the control panel (birds, settings, watcher, tools)", birds=False)
 
     add("birds", cmd_birds, "list the station's birds with today's status", birds=False)

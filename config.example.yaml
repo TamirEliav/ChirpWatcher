@@ -86,6 +86,36 @@ report:
   ref_date: null               # day 0 for "days since" (hatch date, first day in the box), YYYY-MM-DD;
                                # null = from Chirp's day folders (dph46, day_3, ...) if the files are in them
   day_label: null              # e.g. dph; null = from the folder names, else "day"
+  events: []                   # experiment events on the day axes: ["2026-07-18 tutor removed",
+                               #   "2026-07-21 09:30 surgery"]
+
+alerts:                        # checked by the watcher about once a minute
+  enabled: true
+  active_hours: [0, 24]        # e.g. [7, 21]: only alert while the lights are on (errors always)
+  no_files_minutes: null       # no new recording for this long (null = watch.stale_minutes)
+  no_song_by: null             # "10:00": no song yet by this time
+  low_song_percent: null       # e.g. 30: song so far below 30% of the usual by now
+  error_files: 20              # unreadable files in a day (0 = off)
+  webhook_url: null            # POST alerts here: ntfy topic, Slack/Teams/Discord webhook, ...
+  command: null                # or run this (env CHIRPWATCHER_TITLE, CHIRPWATCHER_MESSAGE)
+
+digest:                        # daily summary of every bird, <station output>/digests/<day>.html
+  enabled: true
+  send: false                  # also send it through the alert channels / e-mail
+  email: {to: [], from: null, smtp_host: null, smtp_port: 587, starttls: true, username: null,
+          password_env: CHIRPWATCHER_SMTP_PASSWORD}   # the password comes from this env variable
+
+development:                   # song development (advanced, optional)
+  enabled: false
+  per_day: 300                 # song windows per day in the sample
+  target_days: 3               # similarity to the song of the last N days (when no tutor song)
+  tutor: []                    # folders of tutor / adult song: similarity to it instead
+  syllables:                   # chirpwatcher development --syllables
+    bouts_per_day: 30
+    max_bouts: 2000
+    min_syllable_ms: 15
+    min_gap_ms: 5
+    threshold_db: 12.0         # syllable = band energy this far above the bout's quietest 10%
 
 map:                           # sound map: 5 s windows placed by similarity (UMAP of Perch embeddings)
   enabled: true                # build it with the overview report; rebuilt as the data grows

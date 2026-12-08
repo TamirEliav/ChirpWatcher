@@ -187,3 +187,26 @@ def test_recordings_list_is_front_coded_and_relative(tmp_path):
             assert r == "-1" and rel == "elsewhere/a.wav"
     assert sorted(idx.values()) == list(range(len(paths)))
     assert len(d["data"]) < sum(len(p) for p in paths) / 2   # shared prefixes stored once
+
+
+def test_cumulative_song_by_time_of_day():
+    import json, re
+    import pandas as pd
+    from chirpwatcher.report import _cumulative, _tod
+    days = pd.date_range("2026-07-01", periods=20, freq="D")
+    rec = pd.Series([d + pd.Timedelta(hours=h) for d in days for h in range(8, 19)])
+    d = pd.DataFrame({"day": rec.dt.date, "tod_ts": _tod(rec, 0), "duration": 60.0})
+    bt = pd.Series([d + pd.Timedelta(hours=9, minutes=k) for i, d in enumerate(days) for k in range(i)])
+    b = pd.DataFrame({"day": bt.dt.date, "tod_ts": _tod(bt, 0), "dur": 30.0})
+    h = _cumulative(d, b, sorted(d["day"].unique()), 0)
+    m = re.search(r"Plotly.newPlot\(\s*\"[^\"]+\",\s*", h)
+    dec = json.JSONDecoder()
+    data, k = dec.raw_decode(h, m.end())
+    layout, _ = dec.raw_decode(h, h.index("{", k))
+    assert len(data) == 3 + 20                       # typical-day band (3 traces) + one line per day
+    last = [v for v in data[-1]["y"] if v is not None]
+    assert last[0] == 0 and abs(last[-1] - 19 * 0.5) < 1e-6   # 19 bouts of 30 s by the end of the day
+    assert [t.get("visible", True) for t in data[3:]].count("legendonly") == 20 - 8
+    spans = [b["label"] for b in layout["updatemenus"][1]["buttons"]]
+    assert spans == ["last 8 days", "last 15 days", "all days"]
+    assert "Jul 20" in layout["annotations"][0]["text"] and "higher than 7 of 7" in layout["annotations"][0]["text"]

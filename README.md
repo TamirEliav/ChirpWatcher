@@ -46,8 +46,9 @@ HTML reports, which it opens in your browser).
   wizard: folder with a live filename check, species, optional reference song folder),
   **Duplicate...** (same settings, new folder) and **Remove** (keeps the data).
 * **Station overview**: what the watcher is doing, backlog, CPU/memory, free disk, one row
-  per bird (song today, first/last song, files today, time since the newest file, waiting,
-  errors, a 7-day song sparkline), and the watcher log. Double-click a bird to open it.
+  per bird (song today, first/last song, song so far against the usual by now, files today,
+  time since the newest file, waiting, errors, active alerts, a 7-day song sparkline), and
+  the watcher log; buttons for the daily digest and a test alert. Double-click a bird to open it.
 * **Station defaults**: every setting, with help tooltips (advanced ones hidden), used by
   all birds unless they override it. Settings marked "(all birds)" (CPU threads, priority,
   device, Perch model, poll interval) cannot differ between birds.
@@ -59,7 +60,8 @@ HTML reports, which it opens in your browser).
   * *Song reference*: what the bird is scored against now (its own songs, the species
     library, or Perch's species score), reference folders, threshold, re-score / re-flag,
     the species library, the starter-clip steps, and **Choose clips…** (below).
-  * *Tools*: analyse now, rewrite reports, re-run Perch, rebuild the sound map, label/train.
+  * *Tools*: analyse now, rewrite reports, re-run Perch, rebuild the sound map, label/train;
+    export tables and song clips; song development (update plots, tutor similarity, syllables).
 
 **Choose clips…** (Song reference tab) is where song examples are picked, without another
 program. On the right, a list of clips, each with its spectrogram and a tick box: click a
@@ -93,6 +95,11 @@ chirpwatcher bouts --bird ZF_26251       # re-cut song bouts (after changing son
 chirpwatcher starter-reference --bird NG_152   # clips to review for a bird without reference songs
 chirpwatcher map --bird NG_152           # rebuild the sound map now (it also rebuilds itself as data grows)
 chirpwatcher species                     # the species song libraries and how many songs each has
+chirpwatcher export-tables               # days.csv + bouts.csv per bird (also written with the reports)
+chirpwatcher export-clips --bird ZF_26251 --first 2026-07-01 --last 2026-07-10 --per-day 20
+chirpwatcher digest --send               # yesterday's summary of every bird (written each day anyway)
+chirpwatcher alerts --test               # current alerts; --test sends a test message
+chirpwatcher development --tutor --syllables   # song development: tutor similarity, syllable types
 chirpwatcher setup-gpu                   # run Perch on the NVIDIA GPU (through WSL2): check, install, test
 chirpwatcher benchmark                   # how fast is Perch on this PC?
 ```
@@ -317,13 +324,22 @@ the same by hand).
 
 * **Overview** (`reports/index.html`): daily totals (recorded hours, song time, bouts,
   song files); a day x time-of-day **heatmap** (buttons switch between song time, bouts,
-  song files, files and recorded time, and the bin size between 5 and 60 minutes); a
+  song files, files and recorded time, and the bin size between 5 and 60 minutes); **song
+  so far** by time of day, one line per day (song time, bouts or recorded hours; the latest
+  day in red, earlier days in blues, a grey band for the middle 50% of the 7 days before,
+  and a line above the plot saying how the latest day compares by now; hover lists every
+  day at that time; buttons show the last 8, 15, 31 or all days); a
   **raster** with one dot per bout (size = bout length) or per song file, time of day going
   up and dots spread sideways by density so busy hours are readable; a **song score** plot
   (score against date and time, one dot per bout or per file, song and not song, with the
   threshold line: shows near misses and how the detector behaves over the days; zoomed in
-  to under three days its axis shows the time of day); and one spectrogram example per day
-  (the best-scored bout), each with a player.
+  to under three days its axis shows the time of day); **bout lengths** per day (box = middle
+  50%, whiskers 5-95%, a line through the medians; linear or log axis); **first and last
+  song** of each day (grey bar = recorded, pink band = the middle 90% of the day's song,
+  triangles = first and last bout); and one spectrogram example per day (the best-scored
+  bout), each with a player. **Experiment events** (below) are drawn on every day axis.
+* **Tables** (`reports/data/days.csv`, `bouts.csv`): rewritten with every overview, for
+  your own statistics (see [Experiment tools](#experiment-tools)).
 * **Sound map** (in the overview, below the song score plot): the bird's analysed 5 s
   windows (with sound) as dots placed by how they sound to Perch (UMAP of the embeddings):
   song, each call type and noise form separate islands. Colour by song score, song/not
@@ -334,7 +350,9 @@ the same by hand).
   in `<bird output>/models/embedding_map.npz` and rebuilt with the overview report when the
   windows with sound have grown by 25% (about 15 s for 15,000 windows), or with
   `chirpwatcher map`. Scores are not part of the cache, so re-scoring recolours it without
-  a rebuild. `map.enabled: false` turns it off.
+  a rebuild. `map.enabled: false` turns it off. With song development on, a **day slider**
+  under the map shows one day's windows in red over the earlier days in grey (later days
+  hidden); ▶ play steps through the days, so the song island can be seen forming.
 * **Per day** (`reports/YYYY-MM-DD.html`): song time, bouts and files through the day
   (bin size buttons), max song score per file, eight spectrogram examples spread over the
   day, and the files with the most song.
@@ -384,6 +402,78 @@ folder, under 1 MB).
   bytes of the recording under the pointer. For such a bird the bar also has
   "allow archive…": choose the `.7z` / `.zip` itself (or use "allow folder…" with the
   folder that holds it).
+
+## Experiment tools
+
+**Experiment events.** List what happened when, and every day plot of the bird draws it as a
+labelled dotted line (GUI: the bird's Settings, *Experiment events*, one per line):
+
+```yaml
+report:
+  events:
+    - 2026-07-18 tutor removed
+    - 2026-07-21 09:30 surgery        # with a time of day
+```
+
+**Today at a glance.** The station page (and the GUI's station table) has a card per bird:
+song so far today against the *usual by now* (the median of the 7 days before at the same
+time of day: green at 70% or more, amber from 35%, red below), first song, newest file,
+alerts, and a plot of every bird's song so far against its usual curve plus the last 30
+days side by side.
+
+**Alerts.** The watcher checks every bird about once a minute and reports when something
+starts and when it is over (to its log, `alerts.log` in the station output folder, the GUI
+and the station page; and to your phone if a channel is set):
+
+```yaml
+alerts:
+  active_hours: [7, 21]          # lights on; outside it only errors count
+  no_files_minutes: 30           # no new recording for this long (default: watch.stale_minutes)
+  no_song_by: "10:00"            # no song yet by then (with recordings coming in)
+  low_song_percent: 30           # song so far under 30% of the usual by now
+  error_files: 20                # unreadable files in a day
+  webhook_url: https://ntfy.sh/<your-private-topic>   # or a Slack / Teams / Discord webhook
+  command: null                  # or any command; gets CHIRPWATCHER_TITLE and CHIRPWATCHER_MESSAGE
+```
+
+`chirpwatcher alerts --test` (GUI: *Send test alert*) checks the channel.
+
+**Daily digest.** When a day ends the watcher writes `digests/<day>.html` and `.txt` in the
+station output folder: per bird song minutes, bouts, change from the day before and from the
+7-day median, first/last song, files, hours recorded, errors, and the day's alerts. With
+`digest.send: true` it is also sent through the alert channels and/or e-mailed
+(`digest.email`: `to`, `from`, `smtp_host`, `smtp_port`, `username`; the password is read
+from the environment variable named by `password_env`, never from the file).
+
+**Tables and clips.** `reports/data/days.csv` (per day: day number, files, recorded hours,
+song files, song minutes, bouts, median/mean bout length, first/last song, the times by which
+5% and 95% of the day's song was done, recording start/end, errors) and `bouts.csv` (every
+bout: day, day number, start time, duration, score, file, file time, onset/offset in the file)
+are rewritten with every overview. `chirpwatcher export-clips` (GUI: Tools, *Export song clips…*) cuts song bouts to
+WAV files, N per day spread over the day, with padding, optional minimum score/length and a
+`clips.csv` index; it reads from archives too.
+
+**Song development (advanced, off by default).** Switch on with `development.enabled: true`
+(GUI: Settings, *Song development*). The overview then gets a *Song development* section:
+
+* **Similarity to the target song**, per day (median and middle 50% of a sample of up to
+  `per_day` song windows; cosine similarity of Perch embeddings). The target is the
+  tutor/adult song when `development.tutor` lists folders of it (embed them once with
+  `chirpwatcher development --tutor`), else the bird's own song of its last `target_days`
+  days. It rises to a plateau as the song settles.
+* **Variability within the day** (distance of each window from the day's average: falls as
+  the song becomes stereotyped) and **change from the day before**.
+* The **day slider** on the sound map.
+* **Syllables** (`chirpwatcher development --syllables`, GUI: Tools, *Syllables*): a sample of
+  bouts (`syllables.bouts_per_day` per day) is cut into syllables where the sound rises
+  `threshold_db` above the bout's quiet; syllables that look alike (spectrogram shape and
+  length) are grouped into types A, B, ... (UMAP + HDBSCAN). Plots: the syllable map (colour
+  by type, day or duration; hover a dot for its spectrogram), the share of each type per
+  day, each type's duration and mean frequency over the days, and a table with each type's
+  average spectrogram. Saved in `<bird output>/models/syllables.npz`; rerun to update.
+
+The sample is updated incrementally from the stored embeddings (seconds), so it costs little
+once switched on.
 
 ## Filenames
 

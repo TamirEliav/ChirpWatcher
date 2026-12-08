@@ -92,6 +92,10 @@ class Watcher:
         self.status = runtime.Status(self.out)
         self.poll = float(self.base["watch"]["poll_seconds"])
         self.last_index = 0.0
+        from chirpwatcher.alerts import Alerter
+        self.alerter = Alerter(self.out)
+        self.last_alerts = 0.0
+        self.digest_checked = None
 
     # ------------------------------------------------------------ config --
     def sync(self, first: bool = False):
@@ -244,6 +248,47 @@ class Watcher:
             print(f"[watch] station page failed: {type(err).__name__}: {err}")
         self.last_index = time.time()
 
+    def check_alerts(self, force: bool = False):
+        """Every bird's alerts (about once a minute): new ones are logged and sent, cleared ones too."""
+        if not force and time.time() - self.last_alerts < 60:
+            return
+        self.last_alerts = time.time()
+        from chirpwatcher.alerts import check_bird
+        from chirpwatcher.station_report import bird_summary
+        names = set()
+        for b in self.station.birds:
+            name = b["name"]
+            names.add(name)
+            try:
+                cfg = self.station.config_for(b)
+                cur = {}
+                if b.get("enabled", True):
+                    run = self.runs.get(name)
+                    cur = check_bird(cfg, bird_summary(cfg), run.error if run else "could not start (see log)")
+                self.alerter.update(name, cur, self.base.get("alerts"))
+            except Exception as err:
+                print(f"[alerts] {name}: check failed: {type(err).__name__}: {err}")
+        self.alerter.keep_only(names)
+
+    def daily_digest(self):
+        """Once a day ends: write (and send) its digest."""
+        if not (self.base.get("digest") or {}).get("enabled", True):
+            return
+        from chirpwatcher import digest
+        day = digest.due_day(self.base)
+        if self.digest_checked == day:
+            return
+        self.digest_checked = day
+        if (self.out / "digests" / f"{day}.html").exists():
+            return
+        try:
+            p = digest.write(self.station, day)
+            text = (p.with_suffix(".txt")).read_text(encoding="utf-8")
+            used = digest.send(self.base, day, text, p.read_text(encoding="utf-8"))
+            print(f"[digest] {p}" + (f" (sent: {', '.join(used)})" if used else ""))
+        except Exception as err:
+            print(f"[digest] failed: {type(err).__name__}: {err}")
+
     def publish(self, **fields):
         birds = {}
         for b in self.station.birds:
@@ -295,6 +340,8 @@ class Watcher:
                             self.discover(r)
                 for r in self.runs.values():
                     self.reports(r)
+                self.check_alerts()
+                self.daily_digest()
                 self.station_index()
                 self.publish(state="idle", current=None, bird=None, chunk_progress=None)
                 t_wake = time.time() + self.poll

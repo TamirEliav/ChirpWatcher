@@ -83,11 +83,59 @@ SECTIONS = [
         ("report.day_start_hour", "Day starts at hour", "int", (0, 23),
          "e.g. 6 to count 00:00-05:59 as the previous day."),
         ("report.top_n_files", "Top song files listed", "int", (0, 1000), ""),
+        ("report.events", "Experiment events", "lines", None,
+         "One per line: date, optional time, label. Drawn as labelled lines on the report's day axes.\n"
+         "e.g.  2026-09-22 tutor on\n       2026-09-25 14:30 surgery"),
         ("map.enabled", "Sound map", "bool", None,
          "Build a map of the bird's sounds (similar windows close together; UMAP of Perch embeddings) "
          "with the overview report, and rebuild it as data grows."),
         ("map.max_points", "Windows on the map", "int", (500, 100000),
          "A sample spread evenly over the days. More = slower to build (about 30 s for 15000)."),
+    ]),
+    ("Song development (advanced)", True, [
+        ("development.enabled", "Song development analyses", "bool", None,
+         "Adds a Song development section to the overview: day-by-day similarity to the final (or tutor) song, "
+         "song variability, change from the day before, and (after Tools > Syllables) syllable types per day."),
+        ("development.per_day", "Song windows per day", "int", (20, 5000), "Sample size per day."),
+        ("development.target_days", "Compare with the last N days", "int", (1, 30),
+         "Without a tutor: similarity to the bird's song of its last N days."),
+        ("development.tutor", "Tutor / adult song", "dirlist", None,
+         "Folders of the tutor's (or an adult's) song: similarity to it instead. Embedded once with "
+         "Tools > Compute tutor similarity."),
+        ("development.syllables.bouts_per_day", "Syllables: bouts per day", "int", (1, 1000), ""),
+        ("development.syllables.max_bouts", "Syllables: at most bouts", "int", (50, 100000), ""),
+        ("development.syllables.min_syllable_ms", "Syllables: shortest (ms)", "float", (1, 500, 1), ""),
+        ("development.syllables.min_gap_ms", "Syllables: shortest gap (ms)", "float", (0, 200, 1), ""),
+        ("development.syllables.threshold_db", "Syllables: dB above the quiet", "float", (1, 60, 0.5), ""),
+    ]),
+    ("Alerts", False, [
+        ("alerts.enabled", "Alerts", "bool", None,
+         "The watcher warns when a bird stops being recorded, sings far less than usual, or fails. Alerts show "
+         "on the station page and here, and go to alerts.log in the output folder."),
+        ("alerts.active_hours", "Only between hours", "pair", (0, 24),
+         "e.g. 7 and 21 for lights on: no alerts at night."),
+        ("alerts.no_files_minutes", "No new recording for (min)", "optfloat", (1, 10000, 5, 60),
+         "Unchecked: the station's stale time (60 min)."),
+        ("alerts.no_song_by", "No song yet by (HH:MM)", "str", None, "e.g. 10:00. Empty = off."),
+        ("alerts.low_song_percent", "Song below % of usual by now", "optfloat", (1, 100, 5, 30),
+         "Song so far today below this share of the bird's usual by the same time (median of the 7 days "
+         "before; only when that usual is at least 5 min)."),
+        ("alerts.error_files", "Unreadable files per day", "int", (0, 100000), "0 = off."),
+        ("alerts.webhook_url", "Send to web address", "str", None,
+         "Each alert is POSTed here: an ntfy.sh topic (phone notifications), a Slack/Teams/Discord incoming "
+         "webhook, a healthchecks.io URL... Empty = off."),
+        ("alerts.command", "Or run command", "str", None,
+         "Run with the message in the environment variables CHIRPWATCHER_TITLE and CHIRPWATCHER_MESSAGE."),
+        ("digest.enabled", "Daily digest", "bool", None,
+         "When a day ends, write a one-page summary of every bird (digests folder in the output folder)."),
+        ("digest.send", "Send the digest with the alerts", "bool", None,
+         "Also send the digest text to the web address / command above."),
+        ("digest.email.to", "E-mail the digest to", "strlist", None, "Comma-separated addresses. Empty = off."),
+        ("digest.email.smtp_host", "SMTP server", "str", None, "e.g. smtp.gmail.com (port and login below)."),
+        ("digest.email.smtp_port", "SMTP port", "int", (1, 65535), ""),
+        ("digest.email.username", "SMTP user name", "str", None,
+         "The password is read from the environment variable named below (never stored in the settings)."),
+        ("digest.email.password_env", "Password environment variable", "str", None, ""),
     ]),
     ("Perch model", True, [
         ("perch.enabled", "Run Perch", "bool", None, "Off = only file counts and signal features."),
@@ -224,6 +272,21 @@ class StrListField(StrField):
 
     def get(self): return [s.strip() for s in self.w.text().split(",") if s.strip()]
     def set(self, v): self.w.setText(", ".join(v or []))
+
+
+class LinesField(Field):
+    """One item per line."""
+
+    def __init__(self, *_):
+        super().__init__()
+        from PyQt5.QtWidgets import QPlainTextEdit
+        self.w = QPlainTextEdit()
+        self.w.setFixedHeight(90)
+        self.w.textChanged.connect(self.changed)
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.addWidget(self.w)
+
+    def get(self): return [s.strip() for s in self.w.toPlainText().splitlines() if s.strip()]
+    def set(self, v): self.w.setPlainText("\n".join(str(x) for x in (v or [])))
 
 
 class ChoiceField(Field):
@@ -364,7 +427,7 @@ class SourceMapField(Field):
 
 KINDS = {"bool": BoolField, "int": IntField, "float": FloatField, "optfloat": OptFloatField, "str": StrField,
          "optdate": OptDateField,
-         "strlist": StrListField, "choice": ChoiceField, "editchoice": lambda o: ChoiceField(o, editable=True),
+         "strlist": StrListField, "lines": LinesField, "choice": ChoiceField, "editchoice": lambda o: ChoiceField(o, editable=True),
          "pair": PairField, "dir": DirField, "dirlist": DirListField, "sourcemap": SourceMapField}
 
 

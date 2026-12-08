@@ -30,12 +30,14 @@ def _day_start(shift: int, days_back: int = 0) -> dt.datetime:
     return dt.datetime.combine(now.date() - dt.timedelta(days=days_back), dt.time()) + dt.timedelta(hours=shift)
 
 
-def bird_summary(cfg, n_days: int = 7) -> dict:
-    """Today's numbers and the last n_days of song for one bird (read-only)."""
+def bird_summary(cfg, n_days: int = 7, curves: bool = False) -> dict:
+    """Today's numbers and the last n_days of song for one bird (read-only). Also today's song so far
+    against the usual by now (`curves`: with the curves for a plot)."""
     db = cfg.db_path
     shift = int(cfg["report"]["day_start_hour"])
     out = {"files_today": 0, "song_sec_today": 0.0, "first_song": None, "last_song": None, "errors_today": 0,
-           "pending": 0, "newest_mtime": None, "newest_rec": None, "days": [], "day_rows": [], "total_files": 0}
+           "pending": 0, "newest_mtime": None, "newest_rec": None, "days": [], "day_rows": [], "total_files": 0,
+           "usual": None, "usual_color": MUTED_C, "usual_text": "no usual yet", "so_far": None}
     start = _day_start(shift, n_days - 1)
     today = _day_start(shift).date()
     out["days"] = [(today - dt.timedelta(days=i), 0.0) for i in range(n_days - 1, -1, -1)]
@@ -57,7 +59,11 @@ def bird_summary(cfg, n_days: int = 7) -> dict:
                                              "ELSE 0 END"), args).fetchall()
         except sqlite3.OperationalError:  # database from before bouts (not opened by this version yet)
             rows = con.execute(q.format(song="COALESCE(song_sec, 0)"), args).fetchall()
+        sf = song_so_far(con, shift)
         con.close()
+        out["so_far"] = sf if curves else {k: v for k, v in sf.items() if not k.startswith(("curve", "grid"))}
+        out["usual"] = sf["usual"]
+        out["usual_color"], out["usual_text"] = usual_level(sf["so_far"], sf["usual"])
     except sqlite3.Error:
         return out
     per = {dt.date.fromisoformat(d): (n, s, fs, ls, e) for d, n, s, fs, ls, e in rows if d}
@@ -68,6 +74,75 @@ def bird_summary(cfg, n_days: int = 7) -> dict:
         n, s, fs, ls, e = per[today]
         out.update(files_today=n, song_sec_today=float(s or 0), first_song=fs, last_song=ls, errors_today=e or 0)
     return out
+
+
+USUAL_DAYS = 7          # "usual by now" = median of this many days before today at the same time of day
+
+
+def _song_times(con, shift: int, start: dt.datetime) -> dict:
+    """Song bouts since `start`, per day: (seconds since the day start at each bout's end, durations)."""
+    import numpy as np
+    try:
+        rows = con.execute("SELECT f.rec_time, b.onset, b.offset FROM bouts b JOIN files f ON f.path = b.path "
+                           "WHERE f.is_song = 1 AND f.rec_time >= ?", (start.isoformat(sep=" "),)).fetchall()
+    except sqlite3.Error:
+        return {}
+    out: dict = {}
+    for rt, on, off in rows:
+        try:
+            t = dt.datetime.fromisoformat(str(rt)) + dt.timedelta(seconds=float(off))
+        except (TypeError, ValueError):
+            continue
+        t0 = t - dt.timedelta(hours=shift)
+        out.setdefault(t0.date(), []).append(((t0 - dt.datetime.combine(t0.date(), dt.time())).total_seconds(),
+                                             float(off) - float(on)))
+    return {d: (np.array([a for a, _ in v]), np.array([b for _, b in v])) for d, v in out.items()}
+
+
+def usual_level(today: float, usual: float | None) -> tuple[str, str]:
+    """(colour, words) for song so far today against the usual by now."""
+    if usual is None:
+        return MUTED_C, "no usual yet"
+    if usual < 60:          # usually (almost) no song by this time of day
+        return OK_C, "usually quiet by now"
+    r = today / usual
+    return (OK_C if r >= 0.7 else WARN_C if r >= 0.35 else BAD_C), f"{100 * r:.0f}% of usual"
+
+
+def song_so_far(con, shift: int, now: dt.datetime | None = None, n_days: int = USUAL_DAYS) -> dict:
+    """Today's song so far, the usual by now (median of the n_days before at the same time of day),
+    and both as curves on a 5-minute grid (minutes) for the station page."""
+    import numpy as np
+    now = now or dt.datetime.now()
+    t0 = now - dt.timedelta(hours=shift)
+    today = t0.date()
+    now_s = (t0 - dt.datetime.combine(today, dt.time())).total_seconds()
+    start = dt.datetime.combine(today - dt.timedelta(days=n_days), dt.time()) + dt.timedelta(hours=shift)
+    per = _song_times(con, shift, start)
+    try:
+        rec_days = {dt.date.fromisoformat(d) for (d,) in con.execute(
+            "SELECT DISTINCT date(rec_time, ?) FROM files WHERE rec_time >= ?",
+            (f"-{shift} hours", start.isoformat(sep=" "))).fetchall() if d}
+    except sqlite3.Error:
+        rec_days = set()
+    grid = np.arange(0, 86400 + 1, 300.0)
+
+    def cum(day, upto):
+        if day not in per:
+            return np.zeros(len(upto))
+        e, w = per[day]
+        o = np.argsort(e)
+        c = np.concatenate([[0.0], np.cumsum(w[o])])
+        return c[np.searchsorted(e[o], upto, side="right")]
+    prev = [today - dt.timedelta(days=k) for k in range(1, n_days + 1)]
+    prev = [d for d in prev if d in rec_days]
+    so_far = float(cum(today, np.array([now_s]))[0])
+    usual = float(np.median([cum(d, np.array([now_s]))[0] for d in prev])) if len(prev) >= 3 else None
+    g_now = grid[grid <= now_s]
+    curve_usual = (np.median([cum(d, grid) for d in prev], axis=0) / 60).round(2).tolist() if len(prev) >= 3 else []
+    return {"today": today, "so_far": so_far, "usual": usual, "n_usual": len(prev),
+            "grid_min": (grid / 60).tolist(), "curve_today": (cum(today, g_now) / 60).round(2).tolist(),
+            "curve_usual": curve_usual}
 
 
 def _spark(days: list[tuple[dt.date, float]]) -> str:
@@ -98,16 +173,103 @@ def _age(ts: float | None) -> tuple[str, float]:
     return t + " ago", a
 
 
+STATION_CSS = """
+.dot { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:8px; }
+td { vertical-align:middle; }
+.bcards { display:grid; grid-template-columns:repeat(auto-fill, minmax(250px, 1fr)); gap:10px; margin:12px 0; }
+.bcard { background:var(--card); border:1px solid var(--line); border-left-width:5px; border-radius:8px;
+         padding:9px 12px; }
+.bcard .big { font-size:24px; font-weight:700; margin:4px 0 0; }
+.bcard .bar { height:6px; border-radius:3px; background:rgba(128,128,128,.2); margin:5px 0 6px; overflow:hidden; }
+.bcard .bar span { display:block; height:100%; }
+.bcard .al { color:#c0392b; font-size:12px; margin-top:4px; }
+"""
+
+
+def _bird_colors(n: int) -> list:
+    from chirpwatcher.report import CLUSTER_COLORS
+    return [CLUSTER_COLORS[i % len(CLUSTER_COLORS)] for i in range(n)]
+
+
+def _card(name: str, link: str, species: str, s: dict, dot: str, age_txt: str, enabled: bool,
+          alerts: list[str]) -> str:
+    sf = s.get("so_far") or {}
+    so_far = (sf.get("so_far") or 0) / 60
+    usual = s.get("usual")
+    pct = 0 if not usual else min(100.0, 100 * so_far * 60 / usual)
+    col = s.get("usual_color", MUTED_C) if enabled else MUTED_C
+    usual_txt = (f"{html.escape(s.get('usual_text', ''))} (usual by now {usual / 60:.1f} min)" if usual is not None
+                 else "not enough days for a usual yet")
+    al = "".join(f'<div class="al">&#9888; {html.escape(a)}</div>' for a in alerts)
+    return (f'<div class="bcard" style="border-left-color:{dot}">'
+            f'<div><span class="dot" style="background:{dot}"></span><a href="{link}"><b>{html.escape(name)}</b></a>'
+            f' <span class="note">{html.escape(species)}</span></div>'
+            f'<div class="big">{so_far:.1f} <span class="note">min song today</span></div>'
+            f'<div style="color:{col}; font-size:13px">{usual_txt}</div>'
+            f'<div class="bar"><span style="width:{pct:.0f}%; background:{col}"></span></div>'
+            f'<div class="note">newest file {age_txt} &middot; {s["files_today"]:,} files today &middot; '
+            f'{s["errors_today"]} errors</div>{al}</div>')
+
+
+def _station_figs(birds: list[tuple[str, dict, int]]) -> str:
+    """Birds side by side: song per day (last 30 days), and song so far today with each bird's usual."""
+    import pandas as pd
+    import plotly.graph_objects as go
+    from chirpwatcher.report import TOD0, _fig_html
+    if not birds:
+        return ""
+    colors = _bird_colors(len(birds))
+    f1 = go.Figure()
+    for (name, s, _), c in zip(birds, colors):
+        days = s["days"]
+        f1.add_scatter(x=[str(d) for d, _ in days], y=[round(v / 60, 2) for _, v in days], mode="lines+markers",
+                       name=name, line=dict(color=c, width=2), marker=dict(size=5),
+                       hovertemplate=name + " · %{x|%b %d}: %{y:.1f} min<extra></extra>")
+    f1.update_layout(title=dict(text="Song per day, last 30 days (minutes)", y=0.97), height=360,
+                     xaxis=dict(type="date", tickformat="%b %d"), yaxis=dict(rangemode="tozero", title="min song"),
+                     legend=dict(orientation="h", y=-0.15))
+    f2 = go.Figure()
+    for (name, s, shift), c in zip(birds, colors):
+        sf = s.get("so_far") or {}
+        grid = sf.get("grid_min") or []
+        x = [(TOD0 + pd.Timedelta(hours=shift) + pd.Timedelta(minutes=m)).strftime("%Y-%m-%d %H:%M") for m in grid]
+        if sf.get("curve_usual"):
+            f2.add_scatter(x=x, y=sf["curve_usual"], mode="lines", name=f"{name}: usual", legendgroup=name,
+                           line=dict(color=c, width=1.2, dash="dot"),
+                           hovertemplate=name + " usual by %{x|%H:%M}: %{y:.1f} min<extra></extra>")
+        ct = sf.get("curve_today") or []
+        if ct:
+            f2.add_scatter(x=x[:len(ct)], y=ct, mode="lines", name=f"{name}: today", legendgroup=name,
+                           line=dict(color=c, width=2.6),
+                           hovertemplate=name + " today by %{x|%H:%M}: %{y:.1f} min<extra></extra>")
+    f2.update_layout(title=dict(text="Song so far today (solid) against each bird's usual (dotted: median of the "
+                                     "7 days before)", y=0.97), height=380,
+                     xaxis=dict(type="date", tickformat="%H:%M", title="time of day",
+                                range=[TOD0, TOD0 + pd.Timedelta(days=1)]),
+                     yaxis=dict(rangemode="tozero", title="min song"), legend=dict(orientation="h", y=-0.2))
+    return "<h2>Birds side by side</h2>" + _fig_html(f2, top=50) + _fig_html(f1, top=50)
+
+
+def _plotly_js(out_dir: Path):
+    js = out_dir / "plotly.min.js"
+    if not js.exists():
+        from plotly.offline import get_plotlyjs
+        js.write_text(get_plotlyjs(), encoding="utf-8")
+
+
 def write_station_index(station: Station) -> Path:
     out_dir = station.root_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     st = runtime.read_status(out_dir)
     running = runtime.running_watcher(out_dir) is not None
     live = st.get("birds") or {}
-    rows = []
+    rows, cards, side = [], [], []
+    from chirpwatcher import alerts as alerts_mod
+    active = alerts_mod.active(out_dir)
     for b in station.birds:
         cfg = station.config_for(b)
-        s = bird_summary(cfg)
+        s = bird_summary(cfg, n_days=30, curves=True)
+        shift = int(cfg["report"]["day_start_hour"])
         stale = float(cfg["watch"].get("stale_minutes", 60)) * 60
         age_txt, age = _age(s["newest_mtime"])
         enabled = b.get("enabled", True)
@@ -138,14 +300,20 @@ def write_station_index(station: Station) -> Path:
             f'<td style="color:{dot if enabled else MUTED_C}">{age_txt}</td>'
             f'<td>{s["pending"]:,}</td>'
             f'<td{" style=color:" + BAD_C if s["errors_today"] else ""}>{s["errors_today"]}</td>'
-            f'<td>{_spark(s["days"])}</td>'
+            f'<td>{_spark(s["days"][-7:])}</td>'
             f'<td class="l">{"<a href=" + chr(34) + _href(day_page, out_dir) + chr(34) + ">today</a>" if day_page.exists() else ""}</td>'
             "</tr>")
+        cards.append(_card(b["name"], link, str(species), s, dot, age_txt, enabled, active.get(b["name"], [])))
+        if enabled:
+            side.append((b["name"], s, shift))
     when = f"{dt.datetime.now():%Y-%m-%d %H:%M}"
     watcher = (f'<span style="color:{OK_C}">&#9679; watcher running</span>' if running
                else f'<span style="color:{MUTED_C}">&#9675; watcher not running</span>')
     body = f"""<h1>ChirpWatcher &middot; {len(station.birds)} birds</h1>
 <div class="sub">{watcher} &middot; updated {when} &middot; reloads every 5 min</div>
+<div class="bcards">{''.join(cards)}</div>
+<p class="note">Bar: song so far today against the bird's usual by this time of day (median of the 7 days before):
+green = at least 70%, amber = 35-70%, red = less. &#9888; = an active alert (see Settings &gt; Alerts).</p>
 <div class="tbl"><table>
 <tr><th class="l">Bird</th><th class="l">Watcher</th><th>Song today</th><th>First song</th><th>Last song</th>
 <th>Files today</th><th>Newest file</th><th>Waiting</th><th>Errors today</th><th>Song, last 7 days</th><th></th></tr>
@@ -153,18 +321,18 @@ def write_station_index(station: Station) -> Path:
 </table></div>
 <p class="note">Song today = summed song bouts since the day start (as in the reports). Dot: green = a new file within
 each bird's stale time (watch.stale_minutes), amber = within 3x, red = longer or an error, grey = disabled.
-Click a bird for its reports.</p>"""
+Click a bird for its reports.</p>
+{_station_figs(side)}"""
     page = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="300">
 <title>ChirpWatcher station</title>
-<style>{CSS}
-.dot {{ display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:8px; }}
-td {{ vertical-align:middle; }}
-</style></head>
+<script src="plotly.min.js"></script>
+<style>{CSS}{STATION_CSS}</style></head>
 <body><main>{body}</main></body></html>"""
     path = station.index_path
+    _plotly_js(path.parent)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(page, encoding="utf-8")
     os.replace(tmp, path)

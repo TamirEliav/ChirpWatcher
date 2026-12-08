@@ -174,7 +174,14 @@ DAYS_JS = r"""
     return [vals, txt];
   }
   function relabel(gd, r) {
-    const L = gd.layout, axes = L && L.meta && L.meta.dayaxes;
+    const L = gd.layout;
+    if (L && L.meta && L.meta.daytraces) {
+      const idx = [], names = [];
+      gd.data.forEach((t, i) => { if (/^\d{4}-\d\d-\d\d$/.test(t.meta || '')) {
+        idx.push(i); names.push(dayTxt(t.meta, r).replace('<br>', ' \u00b7 ')); } });
+      if (idx.length) Plotly.restyle(gd, {name: names}, idx);
+    }
+    const axes = L && L.meta && L.meta.dayaxes;
     if (!axes) return;
     const timeAx = L.meta.timeaxes || [], upd = {};
     gd._cwDays = gd._cwDays || {};
@@ -1434,7 +1441,7 @@ def daily_page(df_day: pd.DataFrame, bouts_day: pd.DataFrame, day: dt.date, days
 
 
 # --------------------------------------------------------------- overview --
-def _heatmap(d: pd.DataFrame, b: pd.DataFrame, days: list, shift: int, title: str) -> str:
+def _heatmap(d: pd.DataFrame, b: pd.DataFrame, days: list, shift: int, title: str, events=()) -> str:
     """Day (x) by time of day (y, upwards), metric and bin size switchable in the page."""
     x0, x1 = _day_range(days)
     y0, y1 = _tod_range(shift)
@@ -1481,7 +1488,317 @@ def _heatmap(d: pd.DataFrame, b: pd.DataFrame, days: list, shift: int, title: st
                       xaxis=_day_axis(x0, x1, len(days)), meta=dict(dayaxes=["xaxis"]),
                       yaxis=dict(type="date", range=[y0, y1], tickformat="%H:%M", dtick=7200000,
                                  title="time of day"))
+    _add_events(fig, events, shift)
     return _fig_html(fig, top=95)
+
+
+CUM_STEP_MIN = 5        # cumulative curves are sampled every 5 min
+CUM_TYPICAL_DAYS = 7    # the "typical day" band: the days just before the latest one
+
+
+def _cum_colors(n: int) -> list:
+    """Old days pale blue-grey to recent days deep blue (the latest day gets the accent colour)."""
+    from plotly.colors import sample_colorscale
+    if n <= 0:
+        return []
+    return sample_colorscale([[0, "#c5d3e3"], [0.5, "#6f93bd"], [1, "#1f3f78"]],
+                             [i / max(1, n - 1) for i in range(n)])
+
+
+def _cumulative(d: pd.DataFrame, b: pd.DataFrame, days: list, shift: int) -> str:
+    """Song accumulated over the day, one line per day: how much has the bird sung by this time,
+    compared with the days before. The line of a day runs while it was recorded."""
+    step = CUM_STEP_MIN * 60
+    grid = np.arange(0, 86400 + 1, step)                        # seconds since the day starts
+    xs = [TOD0 + pd.Timedelta(hours=shift) + pd.Timedelta(seconds=int(g)) for g in grid]
+    x_str = [t.strftime("%Y-%m-%d %H:%M") for t in xs]
+
+    def since_start(tod: pd.Series) -> np.ndarray:
+        return (tod - TOD0).dt.total_seconds().to_numpy() - shift * 3600
+
+    f_start = since_start(d["tod_ts"])
+    f_end = f_start + d["duration"].to_numpy(float)
+    b_end = since_start(b["tod_ts"]) + b["dur"].to_numpy(float)
+    metrics = [("song time", "min of song", b_end, b["dur"].to_numpy(float) / 60, b["day"].to_numpy()),
+               ("song bouts", "song bouts", b_end, np.ones(len(b)), b["day"].to_numpy()),
+               ("recorded", "h recorded", f_end, d["duration"].to_numpy(float) / 3600, d["day"].to_numpy())]
+    f_day = d["day"].to_numpy()
+
+    curves = {m[0]: [] for m in metrics}       # per metric: one array per day (NaN where not recorded)
+    for day in days:
+        on = f_day == day
+        if not on.any():
+            for m in metrics:
+                curves[m[0]].append(np.full(len(grid), np.nan))
+            continue
+        lo = np.floor(f_start[on].min() / step) * step
+        hi = np.ceil(min(f_end[on].max(), 86400) / step) * step
+        cover = (grid >= lo) & (grid <= hi)
+        for name, _, t, w, dd in metrics:
+            sel = dd == day
+            order = np.argsort(t[sel])
+            cum = np.concatenate([[0.0], np.cumsum(w[sel][order])])
+            y = cum[np.searchsorted(t[sel][order], grid, side="right")]
+            curves[name].append(np.where(cover, y, np.nan))
+
+    n = len(days)
+    latest = n - 1
+    prev = list(range(max(0, latest - CUM_TYPICAL_DAYS), latest))
+    band = len(prev) >= 3
+    colors = _cum_colors(n - 1) + [SONG_C]
+    labels = [f"{pd.Timestamp(day):%b %d}" for day in days]
+
+    def r(a):
+        return [None if not np.isfinite(v) else round(float(v), 3) for v in a]
+
+    def band_of(name):
+        """Median and middle 50% of the typical days at each time (where at least 3 were recorded)."""
+        if not band:
+            return None
+        a = np.array([curves[name][i] for i in prev])
+        ok = np.isfinite(a).sum(axis=0) >= 3
+        with np.errstate(all="ignore"):
+            q = np.nanpercentile(np.where(ok, a, 0), [25, 50, 75], axis=0)
+        return [np.where(ok, v, np.nan) for v in q]
+
+    def summary(name, unit):
+        """Where the latest day stands now against the typical days at the same time of day."""
+        y = curves[name][latest]
+        k = np.flatnonzero(np.isfinite(y))
+        if not len(k):
+            return ""
+        k = k[-1]
+        when = xs[k].strftime("%H:%M")
+        txt = f"<b>{labels[latest]}</b> by {when}: <b>{y[k]:.3g}</b> {unit}"
+        if band:
+            at = np.array([curves[name][i][k] for i in prev])
+            at = at[np.isfinite(at)]
+            if len(at) >= 3:
+                rank = int((at < y[k]).sum())
+                txt += (f" · the {len(prev)} days before, by {when}: median {np.median(at):.3g} "
+                        f"(range {at.min():.3g}–{at.max():.3g}); higher than {rank} of {len(at)}")
+        return txt
+
+    fig = go.Figure()
+    first = metrics[0][0]
+    bq = band_of(first)
+    n_band = 0
+    if bq is not None:
+        name = f"middle 50% of the {len(prev)} days before"
+        fig.add_scatter(x=x_str, y=r(bq[0]), mode="lines", line=dict(width=0), hoverinfo="skip",
+                        showlegend=False, legendgroup="typ")
+        fig.add_scatter(x=x_str, y=r(bq[2]), mode="lines", line=dict(width=0), fill="tonexty",
+                        fillcolor="rgba(128,128,128,0.22)", name=name, legendgroup="typ", hoverinfo="skip",
+                        legendrank=2000)
+        fig.add_scatter(x=x_str, y=r(bq[1]), mode="lines", line=dict(color="#8a9097", width=2, dash="dash"),
+                        name=f"median of the {len(prev)} days before", legendgroup="typ", legendrank=2001,
+                        hovertemplate="median of the days before: %{y:.3~g}<extra></extra>")
+        n_band = 3
+    for i, day in enumerate(days):
+        y = curves[first][i]
+        last = i == latest
+        k = np.flatnonzero(np.isfinite(y))
+        size = np.zeros(len(grid))
+        if last and len(k):
+            size[k[-1]] = 9
+        fig.add_scatter(x=x_str, y=r(y), mode="lines+markers" if last else "lines", name=labels[i],
+                        meta=str(day), legendrank=1000 - i,
+                        line=dict(color=colors[i], width=3.2 if last else 1.6, shape="linear"),
+                        marker=dict(size=size.tolist(), color=colors[i]) if last else None,
+                        opacity=1 if last else 0.85,
+                        visible=True if i >= n - CUM_TYPICAL_DAYS - 1 else "legendonly",
+                        hovertemplate="%{fullData.name}: %{y:.3~g}<extra></extra>")
+    traces = n_band + n
+
+    def ann(text):
+        return [dict(text=text, xref="paper", yref="paper", x=0, y=1.0, xanchor="left", yanchor="bottom",
+                     showarrow=False, align="left", font=dict(size=12))] if text else []
+
+    metric_btns = []
+    for name, unit, *_ in metrics:
+        ys = []
+        q = band_of(name)
+        if q is not None:
+            ys += [r(q[0]), r(q[2]), r(q[1])]
+        ys += [r(c) for c in curves[name]]
+        metric_btns.append(dict(label=name, method="update",
+                                args=[{"y": ys}, {"yaxis.title.text": unit, "annotations": ann(summary(name, unit))}]))
+
+    def vis(k):
+        """Days shown: the last k (others stay in the legend: click to add them)."""
+        return [True] * n_band + [True if i >= n - k else "legendonly" for i in range(n)]
+    spans = [(f"last {k} days", k) for k in (CUM_TYPICAL_DAYS + 1, 15, 31) if k < n] + [("all days", n)]
+    span_btns = [dict(label=lab, method="restyle", args=[{"visible": vis(k)}, list(range(traces))]) for lab, k in spans]
+
+    menus = [dict(type="buttons", direction="right", x=0, y=1.10, xanchor="left", yanchor="bottom", showactive=True,
+                  active=0, pad=dict(r=2, t=2), font=dict(size=11), buttons=metric_btns),
+             dict(type="buttons", direction="right", x=1, y=1.10, xanchor="right", yanchor="bottom", showactive=True,
+                  active=0, pad=dict(r=2, t=2), font=dict(size=11), buttons=span_btns)]
+    fig.update_layout(
+        title=dict(text="Song so far, by time of day (one line per day: the latest in red, earlier days "
+                        "in blues, darker = more recent)", y=0.985),
+        height=560, updatemenus=menus, annotations=ann(summary(first, metrics[0][1])),
+        hovermode="x unified", meta=dict(daytraces=True),
+        legend=dict(font=dict(size=11), itemclick="toggle", itemdoubleclick="toggleothers"),
+        xaxis=dict(type="date", title="time of day", hoverformat="%H:%M", **_tod_axis(TOD0 + pd.Timedelta(hours=shift))),
+        yaxis=dict(title=metrics[0][1], rangemode="tozero"))
+    return _fig_html(fig, top=120)
+
+
+# ------------------------------------------------------- experiment events --
+EVENT_C = "#7b5cd6"
+
+
+def parse_events(cfg) -> list[tuple[pd.Timestamp, bool, str]]:
+    """report.events: 'YYYY-MM-DD [HH:MM] label' strings (or {date, time, label}) ->
+    sorted (time, has a time of day, label)."""
+    out = []
+    for e in cfg["report"].get("events") or []:
+        if isinstance(e, dict):
+            when = str(e.get("date", "")).strip()
+            if e.get("time"):
+                when += " " + str(e["time"]).strip()
+            label = str(e.get("label") or "")
+        else:
+            m = re.match(r"\s*(\d{4}-\d\d-\d\d)(?:[ T](\d{1,2}:\d\d))?\s*[-:–]?\s*(.*)$", str(e))
+            if not m:
+                continue
+            when, label = m[1] + (" " + m[2] if m[2] else ""), m[3].strip()
+        try:
+            t = pd.Timestamp(when)
+        except (ValueError, TypeError):
+            continue
+        if pd.isna(t):
+            continue
+        out.append((t, " " in when, label))
+    return sorted(out, key=lambda x: x[0])
+
+
+def _add_events(fig: go.Figure, events, shift: int, real: bool = False):
+    """Experiment events as labelled vertical lines across the figure. On a day axis day d's column
+    runs from d 00:00 to d+1 00:00 (its hours counted from day_start_hour); `real`: the x axis is
+    wall-clock time."""
+    for t, timed, label in events:
+        if real:
+            x = t if timed else t + pd.Timedelta(hours=shift)
+        else:
+            x = t - pd.Timedelta(hours=shift) if timed else t
+        fig.add_shape(type="line", xref="x", yref="paper", x0=x, x1=x, y0=0, y1=1, layer="above",
+                      line=dict(color=EVENT_C, width=1.5, dash="dot"))
+        if label:
+            fig.add_annotation(x=x, xref="x", yref="paper", y=1, yanchor="top", xanchor="left", showarrow=False,
+                               text=html.escape(label), font=dict(size=11, color=EVENT_C),
+                               bgcolor="rgba(128,128,128,0.15)")
+
+
+# ------------------------------------------------------------- day summaries --
+def _noon(days) -> list:
+    return [pd.Timestamp(d) + pd.Timedelta(hours=12) for d in days]
+
+
+def _bout_lengths(b: pd.DataFrame, days: list, events=(), shift: int = 0) -> str:
+    """Song bout durations per day: box = middle 50%, whiskers = 5-95%, line = median."""
+    if b.empty:
+        return ""
+    g = b.groupby("day")["dur"]
+    q = g.quantile([0.05, 0.25, 0.5, 0.75, 0.95]).unstack()
+    n, mean = g.size(), g.mean()
+    x = _noon(q.index)
+    x0, x1 = _day_range(days)
+    fig = go.Figure()
+    fig.add_box(x=x, q1=q[0.25], median=q[0.5], q3=q[0.75], lowerfence=q[0.05], upperfence=q[0.95], mean=mean,
+                name="bout duration", width=0.6 * 86400000, marker_color=SONG_C, line=dict(color=SONG_C, width=1.2),
+                fillcolor="rgba(209,73,91,0.22)", hoverinfo="skip", showlegend=False)
+    fig.add_scatter(x=x, y=q[0.5], mode="lines+markers", line=dict(color=SONG_C, width=1.5), marker=dict(size=5),
+                    showlegend=False,
+                    text=[f"{pd.Timestamp(d):%Y-%m-%d}: median {m:.2f} s · mean {a:.2f} s · middle 50% "
+                          f"{lo:.2f}–{hi:.2f} s · {k:,} bouts"
+                          for d, m, a, lo, hi, k in zip(q.index, q[0.5], mean, q[0.25], q[0.75], n)],
+                    hovertemplate="%{text}<extra></extra>")
+    menus = [dict(type="buttons", direction="right", x=1, y=1.02, xanchor="right", yanchor="bottom",
+                  showactive=True, active=0, pad=dict(r=2, t=2), font=dict(size=11),
+                  buttons=[dict(label="linear", method="relayout", args=[{"yaxis.type": "linear"}]),
+                           dict(label="log", method="relayout", args=[{"yaxis.type": "log"}])])]
+    fig.update_layout(title=dict(text="Song bout duration per day (box: middle 50%, whiskers: 5–95%, "
+                                      "line: median)", y=0.985),
+                      height=380, updatemenus=menus, xaxis=_day_axis(x0, x1, len(days)), meta=dict(dayaxes=["xaxis"]),
+                      yaxis=dict(title="bout duration (s)", rangemode="tozero"))
+    _add_events(fig, events, shift)
+    return _fig_html(fig, top=80)
+
+
+def _song_quantile_times(t_end: np.ndarray, w: np.ndarray, qs) -> list:
+    """Times by which the fractions qs of the day's song were done."""
+    o = np.argsort(t_end)
+    c = np.cumsum(w[o])
+    if not len(c) or c[-1] <= 0:
+        return [None] * len(qs)
+    return [t_end[o][min(len(c) - 1, int(np.searchsorted(c, q * c[-1])))] for q in qs]
+
+
+def day_spans(d: pd.DataFrame, b: pd.DataFrame, days: list, shift: int) -> pd.DataFrame:
+    """Per day (seconds since the day start): recording start/end, first/last song, and the times by
+    which 5% and 95% of the day's song time were done."""
+    def since(tod):
+        return (tod - TOD0).dt.total_seconds().to_numpy() - shift * 3600
+    fs, fe = since(d["tod_ts"]), since(d["tod_ts"]) + d["duration"].to_numpy(float)
+    bs = since(b["tod_ts"]) if len(b) else np.array([])
+    be = bs + (b["dur"].to_numpy(float) if len(b) else 0)
+    fday, bday = d["day"].to_numpy(), b["day"].to_numpy() if len(b) else np.array([])
+    rows = []
+    for day in days:
+        on, sb = fday == day, bday == day
+        r = dict(day=day, rec_start=fs[on].min() if on.any() else np.nan,
+                 rec_end=min(fe[on].max(), 86400.0) if on.any() else np.nan,
+                 first=bs[sb].min() if sb.any() else np.nan, last=be[sb].max() if sb.any() else np.nan,
+                 q05=np.nan, q95=np.nan)
+        if sb.any():
+            r["q05"], r["q95"] = _song_quantile_times(be[sb], b["dur"].to_numpy(float)[sb], (0.05, 0.95))
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+
+def _song_span(d: pd.DataFrame, b: pd.DataFrame, days: list, shift: int, events=()) -> str:
+    """First and last song of each day, the middle 90% of the day's singing, and the recorded hours."""
+    s = day_spans(d, b, days, shift)
+    if s["first"].isna().all():
+        return ""
+    x0, x1 = _day_range(days)
+    y0, _ = _tod_range(shift)
+    t = lambda v: y0 + pd.to_timedelta(v, unit="s")  # noqa: E731
+    xs = _noon(s["day"])
+    fmt = lambda v: "-" if not np.isfinite(v) else (y0 + pd.Timedelta(seconds=float(v))).strftime("%H:%M")  # noqa: E731
+
+    def segments(a, b_):
+        x, y = [], []
+        for xi, lo, hi in zip(xs, a, b_):
+            if np.isfinite(lo) and np.isfinite(hi):
+                x += [xi, xi, None]
+                y += [t(lo), t(hi), None]
+        return x, y
+    fig = go.Figure()
+    x, y = segments(s["rec_start"], s["rec_end"])
+    fig.add_scatter(x=x, y=y, mode="lines", line=dict(color="rgba(128,128,128,0.35)", width=14), name="recorded",
+                    hoverinfo="skip")
+    x, y = segments(s["q05"], s["q95"])
+    fig.add_scatter(x=x, y=y, mode="lines", line=dict(color="rgba(209,73,91,0.55)", width=7),
+                    name="middle 90% of the song time", hoverinfo="skip")
+    info = [f"{pd.Timestamp(r.day):%Y-%m-%d}: first song {fmt(r.first)}, last {fmt(r.last)} · 90% of the song "
+            f"between {fmt(r.q05)} and {fmt(r.q95)} · recorded {fmt(r.rec_start)}–{fmt(r.rec_end)}"
+            for r in s.itertuples()]
+    for col, name, sym, c in (("first", "first song", "triangle-up", "#2a9d8f"),
+                              ("last", "last song", "triangle-down", "#e07a2f")):
+        ok = s[col].notna().to_numpy()
+        fig.add_scatter(x=[xi for xi, o in zip(xs, ok) if o], y=t(s.loc[ok, col]), mode="lines+markers", name=name,
+                        line=dict(color=c, width=1, dash="dot"), marker=dict(symbol=sym, size=9, color=c),
+                        text=[i for i, o in zip(info, ok) if o], hovertemplate="%{text}<extra></extra>")
+    y0r, y1r = _tod_range(shift)
+    fig.update_layout(title=dict(text="When the bird sang: first and last song of each day", y=0.985), height=480,
+                      xaxis=_day_axis(x0, x1, len(days)), meta=dict(dayaxes=["xaxis"]),
+                      legend=dict(orientation="h", y=1.02, x=1, xanchor="right", yanchor="bottom", font=dict(size=11)),
+                      yaxis=dict(type="date", range=[y0r, y1r], tickformat="%H:%M", dtick=7200000, title="time of day"))
+    _add_events(fig, events, shift)
+    return _fig_html(fig, top=80)
 
 
 def _tod_axis(t0) -> dict:
@@ -1504,7 +1821,7 @@ def _day_axis(x0, x1, n_days: int) -> dict:
                 ticktext=[t.strftime("%b %d") for t in noons], title="day")
 
 
-def _raster(song: pd.DataFrame, b: pd.DataFrame, days: list, shift: int, fidx: dict) -> str:
+def _raster(song: pd.DataFrame, b: pd.DataFrame, days: list, shift: int, fidx: dict, events=()) -> str:
     """One dot per song bout (or per song file), spread sideways by density; time goes up."""
     rng = np.random.default_rng(0)
     x0, x1 = _day_range(days)
@@ -1537,6 +1854,7 @@ def _raster(song: pd.DataFrame, b: pd.DataFrame, days: list, shift: int, fidx: d
                       xaxis=_day_axis(x0, x1, len(days)), meta=dict(dayaxes=["xaxis"]),
                       yaxis=dict(type="date", range=[y0, y1], tickformat="%H:%M", dtick=7200000,
                                  title="time of day"))
+    _add_events(fig, events, shift)
     return _fig_html(fig, top=95)
 
 
@@ -1600,7 +1918,8 @@ def _score_files(df: pd.DataFrame):
     return files, song, other, cut
 
 
-def _score_plot(df: pd.DataFrame, b: pd.DataFrame, days: list, thr: float, fidx: dict) -> str:
+def _score_plot(df: pd.DataFrame, b: pd.DataFrame, days: list, thr: float, fidx: dict, events=(),
+                shift: int = 0) -> str:
     """Song score against date and time: one dot per bout, or per analysed file (song and not)."""
     files, song, other, cut = _score_files(df)
     x0, x1 = _day_range(days)
@@ -1630,6 +1949,7 @@ def _score_plot(df: pd.DataFrame, b: pd.DataFrame, days: list, thr: float, fidx:
                       yaxis=dict(range=[lo - 0.02, hi + 0.02], title="song score"),
                       shapes=[dict(type="line", xref="paper", x0=0, x1=1, y0=thr, y1=thr,
                                    line=dict(color=SONG_C, width=1, dash="dash"))])
+    _add_events(fig, events, shift, real=True)
     return _fig_html(fig, top=95)
 
 
@@ -1649,12 +1969,15 @@ def _overview_paths(df: pd.DataFrame, bouts: pd.DataFrame) -> set:
 
 
 def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, reports_dir: Path,
-                  ref: dict | None = None, fidx: dict | None = None, m: pd.DataFrame | None = None) -> str:
+                  ref: dict | None = None, fidx: dict | None = None, m: pd.DataFrame | None = None,
+                  dev: str = "") -> str:
     sources = sorted(df["source"].astype(str).unique())
     song = df[df["status"] == "song"]
     days = sorted(df["day"].unique())
     shift = int(cfg["report"]["day_start_hour"])
-    nav = _station_link(cfg) + ('<a href="#map">Sound map</a>' if m is not None else "")
+    events = parse_events(cfg)
+    nav = (_station_link(cfg) + ('<a href="#map">Sound map</a>' if m is not None else "")
+           + ('<a href="#development">Song development</a>' if dev else ""))
     parts = [f"<nav>{nav}</nav>" if nav else "", f"<h1>{_title_name(cfg)}ChirpWatcher overview</h1>",
              f'<div class="sub">{days[0]} &ndash; {days[-1]} &middot; {len(days)} days &middot; '
              f"{html.escape(', '.join(sources))} &middot; generated {dt.datetime.now():%Y-%m-%d %H:%M} "
@@ -1690,20 +2013,25 @@ def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, r
     fig.update_traces(xhoverformat="%Y-%m-%d")
     fig.update_layout(height=660, meta=dict(dayaxes=["xaxis", "xaxis2", "xaxis3"]))
     fig.update_yaxes(rangemode="tozero")
+    _add_events(fig, events, shift)
     parts.append(_fig_html(fig))
+    parts.append(_bout_lengths(bouts, days, events, shift))
+    parts.append(_song_span(df, bouts, days, shift, events))
 
     for src in sources:
         d = df[df["source"].astype(str) == src]
         bs = bouts[bouts["source"].astype(str) == src]
-        parts.append(_heatmap(d, bs, days, shift, f"{src}: activity by day and time of day"))
+        parts.append(_heatmap(d, bs, days, shift, f"{src}: activity by day and time of day", events))
+    parts.append(_cumulative(df, bouts, days, shift))
     ex = best_per_day(bouts, 60)
     if fidx is None:
         fidx = write_recordings(reports_dir, sorted(_overview_paths(df, bouts)), cfg["watch"]["roots"])
     parts.append(SPEC_BAR.format(where="the raster, score plot" + (" or sound map" if m is not None else "")))
-    parts.append(_raster(song, bouts, days, shift, fidx))
-    parts.append(_score_plot(df, bouts, days, _threshold(cfg, df), fidx))
+    parts.append(_raster(song, bouts, days, shift, fidx, events))
+    parts.append(_score_plot(df, bouts, days, _threshold(cfg, df), fidx, events, shift))
     if m is not None:
         parts.append(map_section(m, cfg, _threshold(cfg, df), fidx))
+    parts.append(dev)
 
     if len(ex):
         parts.append("<h2>Song examples, one per day</h2>"
@@ -1726,12 +2054,85 @@ def _cluster_name(c: int) -> str:
     return f"cluster {c + 1}" if c >= 0 else "between clusters"
 
 
+# Day slider under the sound map: one day's windows highlighted, earlier days faint, later ones
+# almost hidden; play steps through the days (the song island forming and moving).
+MAPDAY_JS = r"""
+(function () {
+  const bar = document.getElementById('cwmapday');
+  if (!bar) return;
+  const gd = bar.previousElementSibling.querySelector('.js-plotly-plot');
+  const rng = bar.querySelector('input[type=range]'), lab = bar.querySelector('.lab'),
+        play = bar.querySelector('button'), DAYS = JSON.parse(bar.dataset.days);
+  let saved = null, timer = 0, busy = false;
+  // plotly keeps numeric arrays sent in binary as {dtype, bdata, shape, _inputArray}
+  const plain = v => v && v._inputArray ? v._inputArray : v;
+  const dayCol = t => {
+    const cd = plain(t.customdata);
+    if (!cd || !cd.length) return [];
+    if (typeof cd[0] === 'object') return Array.from(cd, r => r[4]);  // one row per point
+    const m = +String(t.customdata.shape).split(',')[1];             // flat, row after row
+    return Array.from({length: cd.length / m}, (_, i) => cd[i * m + 4]);
+  };
+  const ref = () => { try { const s = JSON.parse(localStorage.getItem('chirpwatcher.ref.' + CW_REF.key) || '{}');
+    return {date: s.date || CW_REF.date, label: s.label || CW_REF.label}; } catch (e) { return CW_REF; } };
+  const label = k => {
+    if (k < 0) return 'all days';
+    const r = ref(), d = DAYS[k];
+    const n = r.date ? Math.round((Date.parse(d) - Date.parse(r.date)) / 864e5) : null;
+    return d + (n !== null ? ' (' + r.label + ' ' + n + ')' : '');
+  };
+  function apply(k) {
+    lab.textContent = label(k);
+    if (!gd || !gd.data) return;
+    if (k < 0) {
+      if (!saved) return;
+      busy = true;
+      Plotly.update(gd, {'marker.color': saved.color, 'marker.size': saved.size},
+                    {'coloraxis.showscale': saved.scale}).finally(() => { busy = false; });
+      saved = null;
+      return;
+    }
+    if (!saved) saved = {color: gd.data.map(t => plain(t.marker.color)), size: gd.data.map(t => plain(t.marker.size)),
+                         scale: !(gd.layout.coloraxis && gd.layout.coloraxis.showscale === false)};
+    const col = [], size = [];
+    gd.data.forEach(t => {
+      const dc = t._cwDays || (t._cwDays = dayCol(t)), c = new Array(dc.length), s = new Array(dc.length);
+      for (let i = 0; i < dc.length; i++) {
+        const d = dc[i];
+        c[i] = d === k ? '#d1495b' : d < k ? 'rgba(128,128,128,0.35)' : 'rgba(128,128,128,0.06)';
+        s[i] = d === k ? 6 : 3;
+      }
+      col.push(c); size.push(s);
+    });
+    busy = true;
+    Plotly.update(gd, {'marker.color': col, 'marker.size': size}, {'coloraxis.showscale': false})
+      .finally(() => { busy = false; });
+  }
+  rng.addEventListener('input', () => apply(+rng.value - 1));
+  play.addEventListener('click', () => {
+    if (timer) { clearInterval(timer); timer = 0; play.textContent = '▶ play'; return; }
+    play.textContent = '■ stop';
+    if (+rng.value >= DAYS.length) rng.value = 0;
+    timer = setInterval(() => {
+      rng.value = +rng.value + 1; apply(+rng.value - 1);
+      if (+rng.value >= DAYS.length) { clearInterval(timer); timer = 0; play.textContent = '▶ play'; }
+    }, 900);
+  });
+  const hook = () => { if (gd && gd.on && !gd._cwDay) { gd._cwDay = true;
+    gd.on('plotly_buttonclicked', () => { saved = null; rng.value = 0; lab.textContent = label(-1); }); } };
+  hook(); window.addEventListener('load', hook);
+  lab.textContent = label(-1);
+})();
+"""
+
+
 def map_section(m: pd.DataFrame, cfg, thr: float, fidx: dict) -> str:
     """The overview's sound map: every sampled window as a dot, placed by similarity; colour
     switchable; one trace per cluster (click the legend to hide or isolate clusters)."""
     meta = m.attrs.get("meta", {})
     win = float(meta.get("window", cfg["perch"]["window_seconds"]))
     days = sorted(m["time"].dt.date.unique())
+    day_pos = {d: i for i, d in enumerate(days)}
     d0 = pd.Timestamp(days[0])
     m = m.assign(dayn=((m["time"] - d0) / pd.Timedelta(days=1)).astype(np.float32))
     groups = [(c, g) for c, g in m.groupby("cluster")]
@@ -1741,8 +2142,9 @@ def map_section(m: pd.DataFrame, cfg, thr: float, fidx: dict) -> str:
     fig = go.Figure()
     for c, g in groups:
         idx = np.array([fidx[p] for p in g["path"]], np.float64)
+        dayi = np.array([day_pos[t.date()] for t in g["time"]], np.float64)
         cd = np.column_stack([idx, g["start"].to_numpy(np.float64), g["start"].to_numpy(np.float64) + win,
-                              np.ones(len(g))])
+                              np.ones(len(g)), dayi])
         text = [f"{t:%Y-%m-%d %H:%M:%S} · song {s:.2f} · bird sound {v:.2f} · {_cluster_name(c)}"
                 for t, s, v in zip(g["time"], g["score"].fillna(np.nan), g["vocal"].fillna(np.nan))]
         fig.add_scattergl(x=g["x"].to_numpy(np.float32), y=g["y"].to_numpy(np.float32), mode="markers",
@@ -1796,14 +2198,213 @@ def map_section(m: pd.DataFrame, cfg, thr: float, fidx: dict) -> str:
            f'{len(days)} days &middot; map built {html.escape(str(meta.get("built", "?")))} &middot; '
            f"rebuilt when the data grows by {100 * float(cfg['map']['rebuild_growth']):.0f}% "
            "(or GUI: Tools &gt; Rebuild sound map)")
+    day_bar = _map_day_bar(days) if (cfg.get("development") or {}).get("enabled") else ""
     parts = ['<h2 id="map">Sound map</h2>', f'<div class="sub">{sub}</div>',
              '<p class="note">Each dot is one window of a recording, placed by how it sounds to Perch (UMAP of '
              "its embedding): similar sounds land close together, so song, each call type and noise form "
              "separate islands. Distances between islands mean little. Colour by song score, day (song "
              "development), or cluster; click a legend entry to hide a cluster, double-click to show only it. "
              "To use dots as song reference: GUI, the bird&#39;s Song reference tab, "
-             "<i>Choose clips&hellip;</i>.</p>", _fig_html(fig, top=60), table]
+             "<i>Choose clips&hellip;</i>.</p>", _fig_html(fig, top=60), day_bar, table]
     return "".join(parts)
+
+
+def _map_day_bar(days: list) -> str:
+    """Day slider under the map (song development option)."""
+    return (f'<div class="refbar" id="cwmapday" data-days="{html.escape(json.dumps([str(d) for d in days]))}">'
+             f'<b>Day</b> <input type="range" min="0" max="{len(days)}" value="0" style="width:min(520px,60vw)"> '
+             '<span class="lab"></span> <button type="button">&#9654; play</button>'
+             '<span class="note">one day&#39;s windows in red, earlier days grey, later ones hidden: watch the '
+             "song island form and move. Left end = all days; a colour button resets it.</span></div>"
+             f"<script>{MAPDAY_JS}</script>")
+
+
+# ------------------------------------------------------- song development --
+DEV_NOTE = ("Computed from the Perch embeddings of each day's song windows (a sample of up to {per_day} a day). "
+            "<b>Similarity</b> to {what}: rising to a plateau as the song settles on its final form. "
+            "<b>Variability</b>: how far a day's song windows lie from that day's average song; falling as the "
+            "song becomes stereotyped. <b>Change from the day before</b>: distance between the average songs of "
+            "consecutive days. Bands: middle 50% of the windows. Values are cosine similarities / distances of "
+            "Perch embeddings: compare days with each other, not with other birds' absolute numbers.")
+
+
+def development_section(cfg, store, days: list, shift: int, events=(), fidx=None) -> str:
+    """Optional song-development plots (development.enabled)."""
+    from chirpwatcher import development as dv
+    try:
+        s = dv.update_sample(cfg, store)
+        t, what = dv.day_stats(cfg, s)
+    except Exception as err:  # an analysis problem must not cost the reports
+        print(f"[development] not updated: {type(err).__name__}: {err}")
+        return ""
+    head = '<h2 id="development">Song development</h2>'
+    tutor_missing = bool(cfg["development"].get("tutor")) and dv.tutor_centroid(cfg) is None
+    warn = ('<p class="warn">Tutor / adult song folders are set but not embedded yet: run <code>chirpwatcher '
+            "development --tutor</code> (GUI: Tools &gt; Compute tutor similarity). Until then the similarity is "
+            "to the bird's own latest song.</p>") if tutor_missing else ""
+    if t.empty:
+        return (head + warn + f'<p class="note">Not enough song windows yet (at least {dv.MIN_WINDOWS} per day).</p>'
+                + syllable_section(cfg, days, shift, events, fidx))
+    x0, x1 = _day_range(days)
+    x = _noon(t["day"])
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.08,
+                        subplot_titles=(f"Similarity to {what}", "Variability within the day (lower = more "
+                                        "stereotyped)", "Change from the day before"))
+    for row, key, c in ((1, "sim", SONG_C), (2, "spread", "#4f8fc0")):
+        fig.add_scatter(x=x, y=t[f"{key}_q25"], mode="lines", line=dict(width=0), hoverinfo="skip",
+                        showlegend=False, row=row, col=1)
+        fig.add_scatter(x=x, y=t[f"{key}_q75"], mode="lines", line=dict(width=0), fill="tonexty",
+                        fillcolor="rgba(128,128,128,0.2)", hoverinfo="skip", showlegend=False, row=row, col=1)
+        fig.add_scatter(x=x, y=t[f"{key}_med"], mode="lines+markers", line=dict(color=c, width=2),
+                        marker=dict(size=6), showlegend=False, row=row, col=1,
+                        text=[f"{r.day}: median {getattr(r, key + '_med'):.3f} (middle 50% "
+                              f"{getattr(r, key + '_q25'):.3f}–{getattr(r, key + '_q75'):.3f}) · {r.n} of "
+                              f"{r.seen:,} song windows" for r in t.itertuples()],
+                        hovertemplate="%{text}<extra></extra>")
+    ch = t[t["change"].notna()]
+    fig.add_bar(x=_noon(ch["day"]), y=ch["change"], marker_color="#8a9097", width=0.6 * 86400000, showlegend=False,
+                row=3, col=1, text=[f"{d}: {v:.4f}" for d, v in zip(ch["day"], ch["change"])],
+                hovertemplate="%{text}<extra></extra>", textposition="none")
+    ax = _day_axis(x0, x1, len(days))
+    fig.update_xaxes(**{k: v for k, v in ax.items() if k != "title"})
+    fig.update_xaxes(title="day", row=3, col=1)
+    fig.update_yaxes(title_text="cosine similarity", row=1, col=1)
+    fig.update_yaxes(title_text="distance", row=2, col=1)
+    fig.update_yaxes(title_text="distance", rangemode="tozero", row=3, col=1)
+    fig.update_layout(height=760, meta=dict(dayaxes=["xaxis", "xaxis2", "xaxis3"]))
+    _add_events(fig, events, shift)
+    note = '<p class="note">' + DEV_NOTE.format(per_day=int(cfg["development"]["per_day"]), what=what) + "</p>"
+    return head + warn + note + _fig_html(fig) + syllable_section(cfg, days, shift, events, fidx)
+
+
+SYL_NOTE = ("A sample of song bouts ({bouts} from {ndays} days) cut into syllables wherever the sound rises "
+            "{thr:g} dB above the bout&#39;s quiet; syllables that look alike (spectrogram shape and length) are "
+            "grouped into <b>types</b>, lettered by how common they are. Early in development types are "
+            "blurred and shift; as the song crystallises they sharpen into the few syllables of the motif. "
+            "Hover a dot for its spectrogram; click a legend entry to hide a type. Built {built}; rebuilt on "
+            "<code>chirpwatcher development --syllables</code> (GUI: Tools &gt; Syllables).")
+
+
+def _type_colour(c: int) -> str:
+    return CLUSTER_COLORS[c % len(CLUSTER_COLORS)] if c >= 0 else "#b8bcc2"
+
+
+def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
+    """Syllable types (development.enabled, after `development --syllables`): their map, their share
+    per day, their duration and pitch over the days, and the average spectrogram of each."""
+    from chirpwatcher import syllables as sy
+    head = '<h3 id="syllables">Syllables</h3>'
+    got = sy.load(cfg)
+    if got is None:
+        return head + ('<p class="note">Not cut into syllables yet: run <code>chirpwatcher development '
+                       "--syllables</code> (GUI: Tools &gt; Syllables).</p>")
+    t, mean, meta = got
+    t = t[t["day"].isin(set(days))].reset_index(drop=True)
+    if t.empty:
+        return head + '<p class="note">No syllables on the days of this report.</p>'
+    fidx = fidx or {}
+    sdays = sorted(t["day"].unique())
+    dpos = {d: i for i, d in enumerate(sdays)}
+    t["dayi"] = t["day"].map(dpos).astype(float)
+    t["ms"] = t["dur"].astype(float) * 1000
+    cnt = t["type"].value_counts()
+    types = sorted((c for c in cnt.index if c >= 0), key=lambda c: (-cnt[c], c)) + ([-1] if -1 in cnt.index else [])
+    rng = np.random.default_rng(0)
+    note = '<p class="note">' + SYL_NOTE.format(bouts=meta.get("bouts", "?"), ndays=meta.get("days", "?"),
+                                                 thr=float(meta.get("params", {}).get("threshold_db", 0)),
+                                                 built=html.escape(str(meta.get("built", "?")))) + "</p>"
+
+    # 1. syllable map
+    fig = go.Figure()
+    order = [-1] + [c for c in types if c >= 0] if -1 in types else types  # unsorted drawn first, underneath
+    for c in order:
+        g = t[t["type"] == c]
+        g = g.iloc[rng.permutation(len(g))]  # random drawing order: no day hides another
+        idx = np.array([fidx.get(p, -1) for p in g["path"]], np.float64)
+        cd = np.column_stack([idx, g["onset"].to_numpy(np.float64), g["offset"].to_numpy(np.float64)])
+        text = [f"{sy.type_name(c)} · {tm:%Y-%m-%d %H:%M:%S} · {ms:.0f} ms · {f / 1000:.1f} kHz"
+                for tm, ms, f in zip(g["time"], g["ms"], g["freq"])]
+        fig.add_scattergl(x=g["x"].to_numpy(np.float32), y=g["y"].to_numpy(np.float32), mode="markers",
+                          name=f"{sy.type_name(c)} ({len(g):,})", customdata=cd if (idx >= 0).all() else None,
+                          text=text, hovertemplate="%{text}<extra></extra>", legendrank=c + 1 if c >= 0 else 100000,
+                          marker=dict(size=4, opacity=0.7, color=_type_colour(c), line=dict(width=0)))
+    groups = [t[t["type"] == c] for c in order]
+    tick = sdays[::max(1, len(sdays) // 8)]
+    cbar_day = dict(title="day", thickness=12, tickvals=[dpos[d] for d in tick], ticktext=[f"{d:%b %d}" for d in tick])
+    buttons = [dict(method="update", label="type", args=[{"marker.color": [_type_colour(c) for c in order]},
+                                                         {"coloraxis.showscale": False}]),
+               dict(method="update", label="day",
+                    args=[{"marker.color": [g["dayi"].tolist() for g in groups], "marker.coloraxis": "coloraxis"},
+                          {"coloraxis": dict(colorscale="Viridis", cmin=0, cmax=max(1, len(sdays) - 1),
+                                             showscale=True, colorbar=cbar_day)}]),
+               dict(method="update", label="duration",
+                    args=[{"marker.color": [np.log10(g["ms"].clip(lower=1)).round(3).tolist() for g in groups],
+                           "marker.coloraxis": "coloraxis"},
+                          {"coloraxis": dict(colorscale="Plasma", cmin=1, cmax=2.7, showscale=True,
+                                             colorbar=dict(title="ms", thickness=12, tickvals=[1, 1.5, 2, 2.5],
+                                                           ticktext=["10", "30", "100", "300"]))}])]
+    fig.update_layout(height=620, legend=dict(itemsizing="constant", font=dict(size=11)),
+                      updatemenus=[dict(type="buttons", direction="right", x=0, y=1.01, xanchor="left",
+                                        yanchor="bottom", showactive=True, active=0, pad=dict(r=2, t=2),
+                                        font=dict(size=11), buttons=buttons)],
+                      coloraxis=dict(showscale=False, colorscale="Viridis"),
+                      xaxis=dict(showticklabels=False, title="", zeroline=False),
+                      yaxis=dict(showticklabels=False, title="", zeroline=False, scaleanchor="x"), dragmode="zoom")
+
+    # 2. per day: share of each type, its duration and its pitch
+    per = t.groupby(["day", "type"]).agg(n=("ms", "size"), ms=("ms", "median"), f=("freq", "median")).reset_index()
+    tot = t.groupby("day").size()
+    per["share"] = 100 * per["n"] / per["day"].map(tot)
+    f2 = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.07,
+                       subplot_titles=("Share of each syllable type per day", "Duration per type (median)",
+                                       "Mean frequency per type (median)"))
+    for c in types:
+        g = per[per["type"] == c].sort_values("day")
+        name, col = sy.type_name(c), _type_colour(c)
+        f2.add_bar(x=_noon(g["day"]), y=g["share"], name=name, legendgroup=name, marker_color=col,
+                   width=0.7 * 86400000, row=1, col=1, textposition="none",
+                   text=[f"{name}: {s:.0f}% ({n} of {tot[d]})" for d, s, n in zip(g["day"], g["share"], g["n"])],
+                   hovertemplate="%{text}<extra></extra>")
+        if c < 0:
+            continue
+        g = g[g["n"] >= 5]
+        for row, key, fmt in ((2, "ms", "{:.0f} ms"), (3, "f", "{:.2f} kHz")):
+            vals = g[key] / (1000 if key == "f" else 1)
+            f2.add_scatter(x=_noon(g["day"]), y=vals, mode="lines+markers", name=name, legendgroup=name,
+                           showlegend=False, line=dict(color=col, width=1.5), marker=dict(size=5), row=row, col=1,
+                           text=[f"{name} {d}: " + fmt.format(v) + f" ({n} syllables)"
+                                 for d, v, n in zip(g["day"], vals, g["n"])], hovertemplate="%{text}<extra></extra>")
+    x0, x1 = _day_range(days)
+    ax = _day_axis(x0, x1, len(days))
+    f2.update_xaxes(**{k: v for k, v in ax.items() if k != "title"})
+    f2.update_xaxes(title="day", row=3, col=1)
+    f2.update_yaxes(title_text="% of syllables", range=[0, 100], row=1, col=1)
+    f2.update_yaxes(title_text="ms", type="log", tickvals=[5, 10, 20, 50, 100, 200, 500, 1000], row=2, col=1)
+    f2.update_yaxes(title_text="kHz", row=3, col=1)
+    f2.update_layout(height=820, barmode="stack", meta=dict(dayaxes=["xaxis", "xaxis2", "xaxis3"]),
+                     legend=dict(font=dict(size=11), traceorder="normal"))
+    _add_events(f2, events, shift)
+
+    # 3. table: one row per type with its average spectrogram
+    last, first = sdays[-1], sdays[0]
+    rows = []
+    for c in types:
+        g = t[t["type"] == c]
+        ms = float(g["ms"].median())
+        img = (f'<img src="{sy.patch_png(mean[c], int(min(240, max(14, ms))), 56)}" alt="" '
+               f'title="average spectrogram, {sy.NF} frequency steps over the band">' if 0 <= c < len(mean) else "")
+        share = lambda d: 100 * (g["day"] == d).sum() / max(1, int(tot.get(d, 0)))
+        rows.append(f'<tr><td class="l"><span style="color:{_type_colour(c)}">&#9632;</span> {sy.type_name(c)}</td>'
+                    f'<td class="l">{img}</td><td>{len(g):,}</td><td>{ms:.0f}</td>'
+                    f"<td>{g['freq'].median() / 1000:.2f}</td><td>{g['entropy'].median():.2f}</td>"
+                    f"<td>{g['day'].min():%b %d} &ndash; {g['day'].max():%b %d}</td>"
+                    f"<td>{share(first):.0f}%</td><td>{share(last):.0f}%</td></tr>")
+    table = ('<div class="tbl"><table><thead><tr><th class="l">type</th><th class="l">average spectrogram '
+             '(width ~ length)</th><th>syllables</th><th>median ms</th><th>mean kHz</th><th>entropy</th>'
+             f"<th>days</th><th>share {first:%b %d}</th><th>share {last:%b %d}</th></tr></thead>"
+             f"<tbody>{''.join(rows)}</tbody></table></div>")
+    sub = (f'<div class="sub">{len(t):,} syllables, {len([c for c in types if c >= 0])} types</div>')
+    return head + sub + note + _fig_html(fig, top=60) + _fig_html(f2) + table
 
 
 # ------------------------------------------------------------------ write --
@@ -1836,10 +2437,27 @@ def write_reports(cfg, store, only_days: set | None = None, overview: bool = Tru
     if overview or not (out / "index.html").exists():
         m = _sound_map(cfg, store)
         paths = _overview_paths(df, bouts) | (set(m["path"]) if m is not None else set())
+        if cfg["development"].get("enabled"):
+            paths |= _syllable_paths(cfg)
         fidx = write_recordings(out, sorted(paths), cfg["watch"]["roots"])
         (out / "map.html").unlink(missing_ok=True)  # the map was a page of its own before 0.4.1
-        (out / "index.html").write_text(overview_page(df, bouts, cfg, tags, out, ref, fidx, m=m), encoding="utf-8")
+        try:
+            from chirpwatcher.exports import write_tables
+            write_tables(cfg, df, bouts, out / "data")
+        except Exception as err:  # tables must not cost the reports
+            print(f"[export] tables not written: {type(err).__name__}: {err}")
+        dev = (development_section(cfg, store, days, shift, parse_events(cfg), fidx)
+               if cfg["development"].get("enabled") else "")
+        (out / "index.html").write_text(overview_page(df, bouts, cfg, tags, out, ref, fidx, m=m, dev=dev),
+                                        encoding="utf-8")
     return out
+
+
+def _syllable_paths(cfg) -> set:
+    """Recordings of the syllable sample (for hover spectrograms on the syllable map)."""
+    from chirpwatcher import syllables as sy
+    got = sy.load(cfg)
+    return set(got[0]["path"]) if got is not None else set()
 
 
 def _sound_map(cfg, store) -> pd.DataFrame | None:

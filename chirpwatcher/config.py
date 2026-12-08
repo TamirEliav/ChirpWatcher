@@ -82,6 +82,36 @@ DEFAULTS: dict[str, Any] = {
         "ref_date": None,            # day 0 for "days since" (hatch or first day in the box); None = from
                                      # Chirp's day folders (dph46, day_3, ...) when there are any
         "day_label": None,           # e.g. "dph"; None = from the folder names, else "day"
+        "events": [],                # experiment events drawn on the day axes: "YYYY-MM-DD [HH:MM] label"
+    },
+    "alerts": {                      # checked by the watcher about once a minute (see alerts.py)
+        "enabled": True,
+        "active_hours": [0, 24],     # only alert between these hours (e.g. [7, 21] for lights on)
+        "no_files_minutes": None,    # no new recording for this long (None = watch.stale_minutes)
+        "no_song_by": None,          # "10:00": alert when there is no song yet by this time (recordings needed)
+        "low_song_percent": None,    # e.g. 30: song so far below this % of the usual by now (usual >= 5 min)
+        "error_files": 20,           # this many unreadable files in a day (0 = off)
+        "webhook_url": None,         # POST each alert here (ntfy topic, Slack/Teams webhook, healthchecks...)
+        "command": None,             # or run this command (env CHIRPWATCHER_TITLE, CHIRPWATCHER_MESSAGE)
+    },
+    "digest": {                      # daily summary of every bird, written when a day ends
+        "enabled": True,
+        "send": False,               # also send its text through the alert channels
+        "email": {"to": [], "from": None, "smtp_host": None, "smtp_port": 587, "starttls": True,
+                  "username": None, "password_env": "CHIRPWATCHER_SMTP_PASSWORD"},
+    },
+    "development": {                 # optional song-development analyses (see development.py, syllables.py)
+        "enabled": False,
+        "per_day": 300,              # song windows per day in the sample
+        "target_days": 3,            # similarity to the song of the last N days (when no tutor)
+        "tutor": [],                 # folders of tutor/adult song: similarity to it instead
+        "syllables": {
+            "bouts_per_day": 30,     # song bouts per day cut into syllables
+            "max_bouts": 2000,
+            "min_syllable_ms": 15,
+            "min_gap_ms": 5,
+            "threshold_db": 12.0,    # syllable = band energy this far above the bout's quietest 10%
+        },
     },
     "map": {                         # sound map: windows placed by similarity (UMAP of Perch embeddings)
         "enabled": True,             # build it with the overview report (and rebuild as data grows)

@@ -17,7 +17,7 @@ import sys
 from functools import partial
 from pathlib import Path
 
-from PyQt5.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QDate, QProcess, QProcessEnvironment, QSettings, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QTextCursor
 from PyQt5.QtWidgets import (QAction, QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
                              QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
@@ -379,7 +379,8 @@ class StationPage(QWidget):
         wb.setLayout(g)
 
         self.table = _table(["Bird", "Watcher", "Song today", "First song", "Last song", "Files today",
-                             "Newest file", "Waiting", "Errors today", "Song, 7 days", "Folder"])
+                             "Newest file", "Waiting", "Errors today", "Song, 7 days", "vs usual by now",
+                             "Alerts", "Folder"])
         self.table.cellDoubleClicked.connect(
             lambda r, _c: self.win.select_bird(self.table.item(r, 0).data(Qt.UserRole)))
         tb = QGroupBox("Birds  (double-click to open)")
@@ -390,7 +391,9 @@ class StationPage(QWidget):
                          ("Rewrite all reports", lambda: self.win.commands.run(["report"])),
                          ("Measure Perch speed", lambda: self.win.commands.run(["benchmark"])),
                          ("Open output folder", lambda: open_path(self.win.station.root_dir)),
-                         ("Open watcher log", lambda: open_path(runtime.log_path(self.win.station.root_dir)))):
+                         ("Open watcher log", lambda: open_path(runtime.log_path(self.win.station.root_dir))),
+                         ("Daily digest", lambda: self.win.commands.run(["digest"])),
+                         ("Send test alert", lambda: self.win.commands.run(["alerts", "--test"]))):
             b = QPushButton(text)
             b.clicked.connect(fn)
             rb.addWidget(b)
@@ -461,7 +464,9 @@ class StationPage(QWidget):
             vals = [r["name"], r["state"], f"{s['song_sec_today'] / 60:.1f} min",
                     (s["first_song"] or "-")[11:16] or "-", (s["last_song"] or "-")[11:16] or "-",
                     f"{s['files_today']:,}", r["health"][1].replace("newest file ", ""), f"{s['pending']:,}",
-                    str(s["errors_today"]), _spark([v for _, v in s["days"]]), r["folder"]]
+                    str(s["errors_today"]), _spark([v for _, v in s["days"]]),
+                    s.get("usual_text", "-") + (f" ({s['usual'] / 60:.0f} min)" if s.get("usual") else ""),
+                    "; ".join(r.get("alerts") or []), r["folder"]]
             k = self.table.rowCount()
             self.table.insertRow(k)
             for c, v in enumerate(vals):
@@ -480,7 +485,68 @@ class StationPage(QWidget):
                 if c == 9:
                     it.setToolTip("Song minutes per day, oldest to newest: "
                                   + ", ".join(f"{d}: {v / 60:.1f}" for d, v in s["days"]))
+                if c == 10:
+                    it.setForeground(QColor(s.get("usual_color", MUTED_C)))
+                    it.setToolTip("Song so far today against the median of the 7 days before at this time of day")
+                if c == 11 and v:
+                    it.setForeground(QColor(BAD_C))
+                    it.setText("⚠ " + v)
                 self.table.setItem(k, c, it)
+
+
+class ExportClipsDialog(QDialog):
+    """Days, bouts per day, padding and folder for `chirpwatcher export-clips`."""
+
+    def __init__(self, parent, cfg):
+        super().__init__(parent)
+        self.setWindowTitle("Export song clips")
+        from PyQt5.QtWidgets import QDateEdit, QDoubleSpinBox, QFormLayout
+        f = QFormLayout(self)
+        today = QDate.currentDate()
+        self.first, self.last = QDateEdit(today.addDays(-6)), QDateEdit(today)
+        for d in (self.first, self.last):
+            d.setCalendarPopup(True)
+            d.setDisplayFormat("yyyy-MM-dd")
+        self.all_days = QCheckBox("all days")
+        self.all_days.toggled.connect(lambda on: (self.first.setEnabled(not on), self.last.setEnabled(not on)))
+        self.per_day = QSpinBox()
+        self.per_day.setRange(1, 10000)
+        self.per_day.setValue(20)
+        self.pad = QDoubleSpinBox()
+        self.pad.setRange(0, 10)
+        self.pad.setSingleStep(0.1)
+        self.pad.setValue(0.5)
+        self.min_dur = QDoubleSpinBox()
+        self.min_dur.setRange(0, 60)
+        self.min_dur.setSingleStep(0.5)
+        self.out = make_field("dir", None)
+        days = QHBoxLayout()
+        days.addWidget(self.first)
+        days.addWidget(QLabel("to"))
+        days.addWidget(self.last)
+        days.addWidget(self.all_days)
+        f.addRow("Days", days)
+        f.addRow("Bouts per day (spread over the day)", self.per_day)
+        f.addRow("Keep before/after each bout (s)", self.pad)
+        f.addRow("Only bouts at least (s)", self.min_dur)
+        f.addRow("Folder (empty: <bird output>/song_clips/<now>)", self.out)
+        f.addRow(_muted("Each clip is one song bout as a WAV file, named by day, days since day 0 and time; "
+                        "clips.csv lists them with their scores and source files."))
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("Export")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        f.addRow(bb)
+
+    def args(self) -> list[str]:
+        a = ["export-clips", "--per-day", str(self.per_day.value()), "--pad", f"{self.pad.value():g}"]
+        if not self.all_days.isChecked():
+            a += ["--first", self.first.date().toString("yyyy-MM-dd"), "--last", self.last.date().toString("yyyy-MM-dd")]
+        if self.min_dur.value() > 0:
+            a += ["--min-duration", f"{self.min_dur.value():g}"]
+        if self.out.get():
+            a += ["--out", str(self.out.get())]
+        return a
 
 
 # ========================================================= station defaults ==
@@ -660,7 +726,8 @@ class BirdPage(QWidget):
         w = QWidget()
         grid = QGridLayout()
         self.cards = {}
-        for i, (k, label) in enumerate([("song", "Song today"), ("first", "First song"), ("last", "Last song"),
+        for i, (k, label) in enumerate([("song", "Song today"), ("usual", "vs usual by now"),
+                                        ("first", "First song"), ("last", "Last song"),
                                         ("files", "Files today"), ("newest", "Newest file"),
                                         ("pending", "Waiting"), ("errors", "Errors today"),
                                         ("state", "Watcher")]):
@@ -671,7 +738,7 @@ class BirdPage(QWidget):
             val.setFont(QFont("", 14, QFont.Bold))
             v.addWidget(val)
             v.addWidget(_muted(label))
-            grid.addWidget(box, i // 4, i % 4)
+            grid.addWidget(box, i // 5, i % 5)
             self.cards[k] = val
         self.days = _table(["Day", "Files", "Song (min)", "First song", "Last song", "Errors"])
         self.err_lbl = QLabel()
@@ -831,6 +898,34 @@ class BirdPage(QWidget):
             b.setToolTip(tip)
             b.clicked.connect(fn)
             al.addWidget(b, 0, i)
+        ex = QGroupBox("Export (this bird)")
+        el = QGridLayout(ex)
+        for i, (text, fn, tip) in enumerate((
+                ("Export tables (CSV)", lambda: self.run(["export-tables"]),
+                 "days.csv (one row per day: song time, bouts, bout length, first/last song...) and bouts.csv "
+                 "(one row per song bout). Also written with every overview report."),
+                ("Open tables folder", lambda: open_path(self.cfg().output_dir / "reports" / "data"), ""),
+                ("Export song clips...", self.export_clips,
+                 "Cut song bouts of chosen days to WAV files (for SAP, Praat, Avisoft...)."),
+                ("Open clips folder", lambda: open_path(self.cfg().output_dir / "song_clips"), ""))):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(fn)
+            el.addWidget(b, 0, i)
+        dv = QGroupBox("Song development (optional; switch on in Settings > Song development)")
+        dl = QGridLayout(dv)
+        for i, (text, fn, tip) in enumerate((
+                ("Update development plots", lambda: self.run(["development"]),
+                 "Similarity to the final / tutor song, variability and day-to-day change, then the reports."),
+                ("Compute tutor similarity", lambda: self.run(["development", "--tutor"]),
+                 "Embed the tutor / adult song folders (Settings > Song development) with Perch once."),
+                ("Syllables", lambda: self.run(["development", "--syllables"]),
+                 "Cut a sample of song bouts into syllables, group them into syllable types and plot each type "
+                 "per day. Takes minutes (reads the recordings)."))):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(fn)
+            dl.addWidget(b, 0, i)
         lab = QGroupBox("Train a song detector from labelled examples (optional)")
         ll = QGridLayout(lab)
         self.n_label = QSpinBox()
@@ -861,6 +956,8 @@ class BirdPage(QWidget):
                       "the command works (other birds continue), and picks up the result afterwards.")
         lay = QVBoxLayout(w)
         lay.addWidget(a)
+        lay.addWidget(ex)
+        lay.addWidget(dv)
         lay.addWidget(lab)
         lay.addWidget(note)
         lay.addStretch()
@@ -990,6 +1087,8 @@ class BirdPage(QWidget):
         color, htxt = _health(cfg, s, self.bird().get("enabled", True), err)
         c = self.cards
         c["song"].setText(f"{s['song_sec_today'] / 60:.1f} min")
+        c["usual"].setText(s.get("usual_text", "-") + (f"\n(usual {s['usual'] / 60:.0f} min)" if s.get("usual") else ""))
+        c["usual"].setStyleSheet(f"color:{s.get('usual_color', MUTED_C)}")
         c["first"].setText((s["first_song"] or "-")[11:16] or "-")
         c["last"].setText((s["last_song"] or "-")[11:16] or "-")
         c["files"].setText(f"{s['files_today']:,}")
@@ -999,8 +1098,11 @@ class BirdPage(QWidget):
         c["errors"].setText(str(s["errors_today"]))
         c["errors"].setStyleSheet(f"color:{BAD_C}" if s["errors_today"] else "")
         c["state"].setText(live.get("state", "not running") if self.win.watcher_pid else "not running")
-        self.err_lbl.setText(f"Watcher error for this bird: {err}" if err else "")
-        self.err_lbl.setVisible(bool(err))
+        from chirpwatcher.alerts import active as active_alerts
+        al = active_alerts(self.win.station.root_dir).get(self.name, [])
+        msg = ([f"Watcher error for this bird: {err}"] if err else []) + [f"⚠ {a}" for a in al if "processing stopped" not in a]
+        self.err_lbl.setText("\n".join(msg))
+        self.err_lbl.setVisible(bool(msg))
         self.days.setRowCount(0)
         for d, n, sec, fs, ls, e in s.get("day_rows", []):
             k = self.days.rowCount()
@@ -1015,6 +1117,11 @@ class BirdPage(QWidget):
     # ------------------------------------------------------------- actions --
     def run(self, args):
         self.win.commands.run(args, bird=self.name)
+
+    def export_clips(self):
+        d = ExportClipsDialog(self, self.cfg())
+        if d.exec_():
+            self.run(d.args())
 
     def open_today(self):
         cfg = self.cfg()
@@ -1662,9 +1769,11 @@ class MainWindow(QMainWindow):
 
     def refresh_slow(self):
         """DB summaries (every 15 s): list dots, station table, bird overview."""
+        from chirpwatcher.alerts import active as active_alerts
         from chirpwatcher.station_report import bird_summary
         rows = []
         self._summaries = {}
+        active = active_alerts(self.station.root_dir)
         for b in self.station.birds:
             try:
                 cfg = self.station.config_for(b)
@@ -1678,7 +1787,7 @@ class MainWindow(QMainWindow):
             if not b.get("enabled", True):
                 state = "disabled"
             rows.append({"name": b["name"], "summary": s, "health": h, "state": state,
-                         "folder": "; ".join(cfg["watch"]["roots"])})
+                         "folder": "; ".join(cfg["watch"]["roots"]), "alerts": active.get(b["name"], [])})
         self.station_page.refresh_table(rows)
         self._color_list()
         if self.stack.currentWidget() is self.bird_page:
