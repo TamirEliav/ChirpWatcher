@@ -118,7 +118,7 @@ def test_map_build_load_and_page(tmp_path):
     from chirpwatcher.report import write_reports
     out = write_reports(cfg, store)
     page = (out / "index.html").read_text(encoding="utf-8")
-    assert 'id="map"' in page and 'href="#map"' in page and "cluster 1" in page
+    assert '<section class="cwsec" id="map">' in page and "cluster 1" in page
     assert page.count('id="cwspec"') == 1 and not (out / "map.html").exists()
     store.close()
 

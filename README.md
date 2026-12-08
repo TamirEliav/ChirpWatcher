@@ -357,6 +357,14 @@ the same by hand).
   (bin size buttons), max song score per file, eight spectrogram examples spread over the
   day, and the files with the most song.
 
+**Finding your way in the overview.** The overview is grouped into sections (Day by day, Time of
+day, Every bout, Sound map, Song development, Song examples, Days). A **Contents** sidebar
+on the left (on narrower windows: the *Contents* button at the bottom right) lists every
+section and panel, jumps to them and highlights where you are while scrolling. Each section
+can be hidden with *hide* next to its heading (or *fold all* / *show all* in the contents);
+the browser remembers which sections are hidden, for every bird. Links such as
+`index.html#map`, `#development`, `#syllables` or `#syntax` open the page at that place.
+
 **Days since day 0.** Dates are shown as dates, and also as days since a reference date
 (e.g. days post hatch, or days since the bird went into the box). The overview has a bar
 to switch the day axes between dates, day numbers and both, and to change day 0 and its

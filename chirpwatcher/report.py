@@ -68,6 +68,135 @@ a { color:var(--accent); }
 .dn { color:var(--muted); font-weight:normal; }
 """
 
+# Contents of a long page (the overview): built in the page from its <section class="cwsec">
+# (heading = the section) and the [data-toc] marks inside (panels; data-lv 2 = under a sub-heading).
+# Wide screens: a sidebar on the left; narrow ones: a "Contents" button. The current place is
+# highlighted while scrolling; each section folds away (remembered in the browser).
+TOC_CSS = """
+.cwsec, [data-toc] { scroll-margin-top:52px; }
+.cwa { display:block; height:0; }
+.cwsec > h2 { display:flex; align-items:baseline; gap:10px; border-bottom:1px solid var(--line); padding-bottom:4px; }
+.cwfold { margin-left:auto; font:inherit; font-size:12px; font-weight:normal; color:var(--muted); background:none;
+          border:1px solid var(--line); border-radius:12px; padding:0 9px; cursor:pointer; }
+.cwfold:hover { color:var(--fg); border-color:var(--muted); }
+.cwfold::before { content:"▾ hide"; }
+.cwsec.folded > h2 .cwfold::before { content:"▸ show"; }
+.cwsec.folded > h2 { color:var(--muted); }
+.cwsec.folded > :not(h2) { display:none !important; }
+#cwtoc { position:fixed; top:0; left:0; bottom:0; width:236px; overflow-y:auto; z-index:15; padding:12px 8px 40px 12px;
+         background:var(--card); border-right:1px solid var(--line); font-size:13px; line-height:1.3; }
+#cwtoc .th { display:flex; align-items:baseline; justify-content:space-between; margin:0 4px 6px 6px; }
+#cwtoc .th button { font:inherit; font-size:11px; color:var(--muted); background:none; border:0; cursor:pointer; padding:0 3px; }
+#cwtoc .th button:hover { color:var(--fg); text-decoration:underline; }
+#cwtoc ol { list-style:none; margin:0; padding:0; }
+#cwtoc a { display:block; color:var(--fg); text-decoration:none; padding:3px 6px; border-radius:4px;
+           border-left:2px solid transparent; }
+#cwtoc a:hover { background:rgba(128,128,128,.13); }
+#cwtoc li.l0 { margin-top:7px; } #cwtoc li.l0 > a { font-weight:600; }
+#cwtoc li.l1 > a { padding-left:16px; color:var(--muted); }
+#cwtoc li.l2 > a { padding-left:28px; color:var(--muted); font-size:12px; }
+#cwtoc a.in { color:var(--fg); }
+#cwtoc a.on { color:var(--accent); border-left-color:var(--accent); background:rgba(209,73,91,.09); }
+#cwtoc li.folded > a { color:var(--muted); font-weight:normal; }
+#cwtoc li.folded > a::after { content:"  (hidden)"; font-size:11px; }
+#cwtoc li.folded > ol { display:none; }
+#cwtoc a.top { color:var(--muted); font-size:12px; }
+#cwtocbtn { display:none; }
+@media (min-width:1360px) { body.hastoc { padding-left:236px; } }
+@media (max-width:1359px) {
+  #cwtoc { display:none; top:auto; left:auto; right:14px; bottom:62px; width:min(300px, 88vw); max-height:72vh;
+           border:1px solid var(--line); border-radius:10px; box-shadow:0 10px 30px rgba(0,0,0,.3); }
+  body.tocopen #cwtoc { display:block; }
+  #cwtocbtn { display:block; position:fixed; right:14px; bottom:14px; z-index:16; font:inherit; font-size:13px;
+              font-weight:600; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:18px;
+              padding:6px 14px; box-shadow:0 4px 14px rgba(0,0,0,.25); cursor:pointer; }
+}
+@media print { #cwtoc, #cwtocbtn, .cwfold { display:none !important; } body.hastoc { padding-left:0; } }
+"""
+
+TOC_JS = r"""
+(function () {
+  const secs = Array.from(document.querySelectorAll('section.cwsec'));
+  if (!secs.length) return;
+  const KEY = 'chirpwatcher.fold';
+  let folded = {};
+  try { folded = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) { folded = {}; }
+  const nav = document.createElement('nav'); nav.id = 'cwtoc'; nav.setAttribute('aria-label', 'Contents');
+  nav.innerHTML = '<div class="th"><b>Contents</b><span><button type="button" data-a="1" title="Fold every section">' +
+    'fold all</button><button type="button" data-a="0" title="Show every section">show all</button></span></div>' +
+    '<a class="top" href="#">&uarr; top of the page</a><ol></ol>';
+  const ol = nav.querySelector('ol'), items = [];  // {el, a, sec}
+  const resize = s => s.querySelectorAll('.js-plotly-plot').forEach(gd => { try { Plotly.Plots.resize(gd); } catch (e) {} });
+  const setFold = (s, f, li) => {
+    s.classList.toggle('folded', f); li.classList.toggle('folded', f);
+    if (f) folded[s.id] = 1; else delete folded[s.id];
+    try { localStorage.setItem(KEY, JSON.stringify(folded)); } catch (e) {}
+    if (!f) requestAnimationFrame(() => resize(s));
+    spy();
+  };
+  secs.forEach(s => {
+    const h = s.querySelector(':scope > h2');
+    if (!h) return;
+    const li = document.createElement('li'); li.className = 'l0';
+    const a = document.createElement('a'); a.href = '#' + s.id; a.textContent = h.textContent.trim();
+    li.appendChild(a); ol.appendChild(li); items.push({el: s, a, sec: s, li});
+    const marks = s.querySelectorAll('[data-toc]');
+    if (marks.length) {
+      const sub = document.createElement('ol');
+      marks.forEach(m => {
+        const l2 = document.createElement('li'); l2.className = 'l' + (m.dataset.lv || 1);
+        const a2 = document.createElement('a'); a2.href = '#' + m.id; a2.textContent = m.dataset.toc;
+        l2.appendChild(a2); sub.appendChild(l2); items.push({el: m, a: a2, sec: s, li});
+      });
+      li.appendChild(sub);
+    }
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'cwfold';
+    b.title = 'Hide or show this section (remembered in this browser)';
+    b.addEventListener('click', () => setFold(s, !s.classList.contains('folded'), li));
+    h.appendChild(b);
+    s._li = li;
+    if (folded[s.id]) { s.classList.add('folded'); li.classList.add('folded'); }
+  });
+  nav.querySelectorAll('.th button').forEach(b => b.addEventListener('click', () =>
+    secs.forEach(s => s._li && setFold(s, b.dataset.a === '1', s._li))));
+  // A link into a hidden section shows it first.
+  items.forEach(it => it.a.addEventListener('click', () => {
+    if (it.sec.classList.contains('folded')) setFold(it.sec, false, it.li);
+    document.body.classList.remove('tocopen');
+  }));
+  nav.querySelector('.top').addEventListener('click', () => document.body.classList.remove('tocopen'));
+  const btn = document.createElement('button'); btn.id = 'cwtocbtn'; btn.type = 'button';
+  btn.innerHTML = '&#9776; Contents';
+  btn.addEventListener('click', () => document.body.classList.toggle('tocopen'));
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') document.body.classList.remove('tocopen'); });
+  document.addEventListener('click', e => {
+    if (document.body.classList.contains('tocopen') && !nav.contains(e.target) && e.target !== btn)
+      document.body.classList.remove('tocopen');
+  });
+  document.body.appendChild(nav); document.body.appendChild(btn); document.body.classList.add('hastoc');
+  // Where are we: the last heading or panel whose top has passed under the bars at the top.
+  let cur = null, raf = 0;
+  function spy() {
+    raf = 0;
+    let on = null;
+    for (const it of items) {
+      if (!it.el.getClientRects().length && it.el !== it.sec) continue;  // inside a hidden section
+      if (it.el.getBoundingClientRect().top <= 90) on = it; else break;
+    }
+    if (on === cur) return;
+    if (cur) { cur.a.classList.remove('on'); cur.li.firstChild.classList.remove('in'); }
+    cur = on;
+    if (!cur) return;
+    cur.a.classList.add('on'); cur.li.firstChild.classList.add('in');
+    const r = cur.a.getBoundingClientRect(), n = nav.getBoundingClientRect();
+    if (r.top < n.top + 40 || r.bottom > n.bottom - 20) nav.scrollTop += r.top - n.top - n.height / 3;
+  }
+  window.addEventListener('scroll', () => { if (!raf) raf = requestAnimationFrame(spy); }, {passive: true});
+  window.addEventListener('load', spy);
+  spy();
+})();
+"""
+
 
 def _page(title: str, body: str, ref: dict | None = None, bird: str | None = None) -> str:
     script = f"<script>const CW_REF = {json.dumps(ref)};{DAYS_JS}</script>" if ref is not None else ""
@@ -75,12 +204,14 @@ def _page(title: str, body: str, ref: dict | None = None, bird: str | None = Non
         script += f"<script>{GALLERY_JS}</script>"
     if 'id="cwspec"' in body:
         script += f"<script>const CW_BIRD = {json.dumps(bird or '_')};{SPEC_JS}</script>"
+    if 'class="cwsec"' in body:
+        script += f"<script>{TOC_JS}</script>"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)}</title>
 <script src="plotly.min.js"></script>
-<style>{CSS}{GALLERY_CSS}{SPEC_CSS}</style></head>
+<style>{CSS}{GALLERY_CSS}{SPEC_CSS}{TOC_CSS}</style></head>
 <body><main>{body}</main>{script}</body></html>"""
 
 
@@ -1237,6 +1368,16 @@ SPEC_JS = r"""
 
 
 
+def _anchor(aid: str, label: str, level: int = 1) -> str:
+    """A place in the page's contents (a panel): `level` 2 = under a sub-heading."""
+    return f'<span class="cwa" id="{aid}" data-toc="{html.escape(label)}" data-lv="{level}"></span>'
+
+
+def _section(sid: str, title: str, body: str) -> str:
+    """A part of the page: listed in the contents, can be folded away."""
+    return f'<section class="cwsec" id="{sid}"><h2>{html.escape(title)}</h2>{body}</section>' if body else ""
+
+
 def _fig_html(fig: go.Figure, top: int = 50) -> str:
     # Transparent backgrounds + mid-grey text/grid read well in both light and dark mode.
     grid = "rgba(128,128,128,0.25)"
@@ -2049,8 +2190,7 @@ def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, r
     days = sorted(df["day"].unique())
     shift = int(cfg["report"]["day_start_hour"])
     events = parse_events(cfg)
-    nav = (_station_link(cfg) + ('<a href="#map">Sound map</a>' if m is not None else "")
-           + ('<a href="#development">Song development</a>' if dev else ""))
+    nav = _station_link(cfg)
     parts = [f"<nav>{nav}</nav>" if nav else "", f"<h1>{_title_name(cfg)}ChirpWatcher overview</h1>",
              f'<div class="sub">{days[0]} &ndash; {days[-1]} &middot; {len(days)} days &middot; '
              f"{html.escape(', '.join(sources))} &middot; generated {dt.datetime.now():%Y-%m-%d %H:%M} "
@@ -2087,34 +2227,41 @@ def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, r
     fig.update_layout(height=660, meta=dict(dayaxes=["xaxis", "xaxis2", "xaxis3"]))
     fig.update_yaxes(rangemode="tozero")
     _add_events(fig, events, shift)
-    parts.append(_fig_html(fig))
-    parts.append(_bout_lengths(bouts, days, events, shift))
-    parts.append(_song_span(df, bouts, days, shift, events))
+    parts.append(_section("per-day", "Day by day", "".join([
+        _anchor("daily-totals", "Recorded, song time, bouts") + _fig_html(fig),
+        _anchor("bout-lengths", "Bout lengths") + _bout_lengths(bouts, days, events, shift),
+        _anchor("song-span", "First and last song") + _song_span(df, bouts, days, shift, events)])))
 
-    for src in sources:
+    tod = []
+    for i, src in enumerate(sources):
         d = df[df["source"].astype(str) == src]
         bs = bouts[bouts["source"].astype(str) == src]
-        parts.append(_heatmap(d, bs, days, shift, f"{src}: activity by day and time of day", events))
-    parts.append(_cumulative(df, bouts, days, shift))
+        tod.append(_anchor(f"heatmap-{i}", "Activity heatmap" + (f": {src}" if len(sources) > 1 else ""))
+                   + _heatmap(d, bs, days, shift, f"{src}: activity by day and time of day", events))
+    tod.append(_anchor("so-far", "Song so far, by time of day") + _cumulative(df, bouts, days, shift))
+    parts.append(_section("time-of-day", "Time of day", "".join(tod)))
     ex = best_per_day(bouts, 60)
     if fidx is None:
         fidx = write_recordings(reports_dir, sorted(_overview_paths(df, bouts)), cfg["watch"]["roots"])
+    # The spectrogram bar stays outside the sections, so it stays at the top all the way down.
     parts.append(SPEC_BAR.format(where="the raster, score plot" + (" or sound map" if m is not None else "")))
-    parts.append(_raster(song, bouts, days, shift, fidx, events))
-    parts.append(_score_plot(df, bouts, days, _threshold(cfg, df), fidx, events, shift))
+    parts.append(_section("bouts", "Every bout", "".join([
+        _anchor("raster", "Song raster") + _raster(song, bouts, days, shift, fidx, events),
+        _anchor("scores", "Song score over time") + _score_plot(df, bouts, days, _threshold(cfg, df), fidx,
+                                                               events, shift)])))
     if m is not None:
-        parts.append(map_section(m, cfg, _threshold(cfg, df), fidx))
-    parts.append(dev)
+        parts.append(_section("map", "Sound map", map_section(m, cfg, _threshold(cfg, df), fidx)))
+    parts.append(_section("development", "Song development", dev))
 
     if len(ex):
-        parts.append("<h2>Song examples, one per day</h2>"
-                     '<p class="note">The best-scoring bout of each day, newest first, to follow song '
-                     "development. " + EXAMPLES_NOTE + "</p>"
-                     + gallery(ex, reports_dir, caption=lambda r: f"{r.day}{_dn(r.day)} {r.time:%H:%M}",
-                               all_bouts=bouts[bouts["path"].isin(set(ex["path"]))], file_index=fidx))
+        parts.append(_section("examples", "Song examples, one per day",
+                              '<p class="note">The best-scoring bout of each day, newest first, to follow song '
+                              "development. " + EXAMPLES_NOTE + "</p>"
+                              + gallery(ex, reports_dir, caption=lambda r: f"{r.day}{_dn(r.day)} {r.time:%H:%M}",
+                                        all_bouts=bouts[bouts["path"].isin(set(ex["path"]))], file_index=fidx)))
 
-    parts.append("<h2>Days</h2>" + _summary_table(df, link_days=True))
-    parts.append(BOUT_NOTE.format(gap=cfg["song"]["bout_gap_seconds"]))
+    parts.append(_section("days", "Days", _summary_table(df, link_days=True)
+                          + BOUT_NOTE.format(gap=cfg["song"]["bout_gap_seconds"])))
     return _page("ChirpWatcher overview", "".join(parts), ref=ref, bird=cfg.bird)
 
 
@@ -2261,7 +2408,7 @@ def map_section(m: pd.DataFrame, cfg, thr: float, fidx: dict) -> str:
                     f"<td>{100 * (sc >= thr).mean():.0f}%</td><td>{sc.median():.2f}</td>"
                     f"<td>{g['vocal'].median():.2f}</td><td>{g['sound_sec'].median():.1f}</td>"
                     f"<td>{g['time'].min():%b %d} &ndash; {g['time'].max():%b %d}</td></tr>")
-    table = ('<h3>Clusters</h3><p class="note">Islands found automatically on the map. A cluster that is '
+    table = ('<h3 id="clusters" data-toc="Clusters" data-lv="1">Clusters</h3><p class="note">Islands found automatically on the map. A cluster that is '
              "mostly song is the bird&#39;s song; others are usually call types, cage noise or silence. "
              "Listen to a few dots of each before trusting a label.</p>"
              '<div class="tbl"><table><thead><tr><th class="l">cluster</th><th>windows</th><th>song windows</th>'
@@ -2272,13 +2419,13 @@ def map_section(m: pd.DataFrame, cfg, thr: float, fidx: dict) -> str:
            f"rebuilt when the data grows by {100 * float(cfg['map']['rebuild_growth']):.0f}% "
            "(or GUI: Tools &gt; Rebuild sound map)")
     day_bar = _map_day_bar(days) if (cfg.get("development") or {}).get("enabled") else ""
-    parts = ['<h2 id="map">Sound map</h2>', f'<div class="sub">{sub}</div>',
+    parts = [f'<div class="sub">{sub}</div>',
              '<p class="note">Each dot is one window of a recording, placed by how it sounds to Perch (UMAP of '
              "its embedding): similar sounds land close together, so song, each call type and noise form "
              "separate islands. Distances between islands mean little. Colour by song score, day (song "
              "development), or cluster; click a legend entry to hide a cluster, double-click to show only it. "
              "To use dots as song reference: GUI, the bird&#39;s Song reference tab, "
-             "<i>Choose clips&hellip;</i>.</p>", _fig_html(fig, top=60), day_bar, table]
+             "<i>Choose clips&hellip;</i>.</p>", _anchor("map-plot", "Map") + _fig_html(fig, top=60), day_bar, table]
     return "".join(parts)
 
 
@@ -2310,7 +2457,7 @@ def development_section(cfg, store, days: list, shift: int, events=(), fidx=None
     except Exception as err:  # an analysis problem must not cost the reports
         print(f"[development] not updated: {type(err).__name__}: {err}")
         return ""
-    head = '<h2 id="development">Song development</h2>'
+    head = ""  # the overview puts it in its section
     tutor_missing = bool(cfg["development"].get("tutor")) and dv.tutor_centroid(cfg) is None
     warn = ('<p class="warn">Tutor / adult song folders are set but not embedded yet: run <code>chirpwatcher '
             "development --tutor</code> (GUI: Tools &gt; Compute tutor similarity). Until then the similarity is "
@@ -2347,7 +2494,8 @@ def development_section(cfg, store, days: list, shift: int, events=(), fidx=None
     fig.update_layout(height=760, meta=dict(dayaxes=["xaxis", "xaxis2", "xaxis3"]))
     _add_events(fig, events, shift)
     note = '<p class="note">' + DEV_NOTE.format(per_day=int(cfg["development"]["per_day"]), what=what) + "</p>"
-    return head + warn + note + _fig_html(fig) + syllable_section(cfg, days, shift, events, fidx)
+    return (head + warn + note + _anchor("dev-similarity", "Similarity, variability, change") + _fig_html(fig)
+            + syllable_section(cfg, days, shift, events, fidx))
 
 
 SYL_NOTE = ("A sample of song bouts ({bouts} from {ndays} days) cut into syllables wherever the sound rises "
@@ -2368,7 +2516,7 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
     """Syllable types (development.enabled, after `development --syllables`): their map, their share
     per day, their duration and pitch over the days, and the average spectrogram of each."""
     from chirpwatcher import syllables as sy
-    head = '<h3 id="syllables">Syllables</h3>'
+    head = '<h3 id="syllables" data-toc="Syllables" data-lv="1">Syllables</h3>'
     got = sy.load(cfg)
     if got is None:
         return head + ('<p class="note">Not cut into syllables yet (it needs at least '
@@ -2486,7 +2634,8 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
     sub = (f'<div class="sub">{len(t):,} syllables, {len([c for c in types if c >= 0])} types</div>')
     pal = {int(c): {"name": sy.type_name(c), "color": _type_colour(c)} for c in types}
     script = f"<script>window.CW_SYL = {json.dumps(pal)};</script>"
-    return (head + sub + note + _fig_html(fig, top=60) + _fig_html(f2) + table
+    return (head + sub + note + _anchor("syl-map", "Syllable map", 2) + _fig_html(fig, top=60)
+            + _anchor("syl-days", "Types per day", 2) + _fig_html(f2) + _anchor("syl-types", "Type table", 2) + table
             + _syntax_section(t, sdays, days, cfg, shift, events) + script)
 
 
@@ -2587,7 +2736,10 @@ def _syntax_section(t: pd.DataFrame, sdays: list, days: list, cfg, shift: int, e
              f"<th>share</th><th>share {first:%b %d}</th><th>share {last:%b %d}</th></tr></thead>"
              f"<tbody>{''.join(rows)}</tbody></table></div>") if rows else ""
     note = '<p class="note">' + SYNTAX_NOTE.format(n=ntd) + "</p>"
-    return ('<h3 id="syntax">Syntax (syllable order)</h3>' + note + _fig_html(h, top=60) + _fig_html(f) + table)
+    return ('<h3 id="syntax" data-toc="Syntax" data-lv="1">Syntax (syllable order)</h3>' + note
+            + _anchor("syn-matrix", "Transitions", 2) + _fig_html(h, top=60)
+            + _anchor("syn-days", "Syntax over days", 2) + _fig_html(f)
+            + (_anchor("syn-runs", "Common sequences", 2) + table if table else ""))
 
 
 # ------------------------------------------------------------------ write --

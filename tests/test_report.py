@@ -69,6 +69,13 @@ def test_reports_with_bouts_and_examples(tmp_path):
     assert "histogram2d" in idx and "one dot per bout" in idx and "one per day" in idx
     assert "Song score over time" in idx and 'id="cwspec"' in idx and 'data-fi="0"' in idx
     assert (out / "recordings.js").exists() and not list(out.rglob("*.wav"))
+    # contents: sections with their panels, the script that builds the sidebar
+    import re
+    secs = re.findall(r'<section class="cwsec" id="([^"]+)"><h2>', idx)
+    assert secs[:3] == ["per-day", "time-of-day", "bouts"] and secs[-1] == "days"
+    assert len(secs) == len(set(secs)) and 'data-toc="Song raster"' in idx and "cwtoc" in idx
+    ids = re.findall(r' id="([^"]+)"', idx)
+    assert len(ids) == len(set(ids))  # every jump target is unique
     store.close()
 
 
