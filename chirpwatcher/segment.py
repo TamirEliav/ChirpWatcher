@@ -15,12 +15,11 @@ from chirpwatcher import audio, features
 
 
 def effective_threshold(cfg, store) -> float:
-    from chirpwatcher.song import DEFAULT_THRESHOLDS
+    from chirpwatcher.song import default_threshold
     if cfg["song"].get("threshold") is not None:
         return float(cfg["song"]["threshold"])
     tags = " ".join(r[0] for r in store.con.execute("SELECT DISTINCT t2_model FROM files WHERE t2_model IS NOT NULL"))
-    method = "reference" if "+ref" in tags else ("trained" if "+head" in tags else "zero_shot")
-    return DEFAULT_THRESHOLDS[method]
+    return default_threshold(tags)
 
 
 def resegment(cfg, store, only_missing: bool = False, threshold: float | None = None,

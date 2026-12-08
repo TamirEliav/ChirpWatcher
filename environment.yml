@@ -15,6 +15,7 @@ dependencies:
   - psutil
   - plotly
   - scikit-learn
+  - umap-learn      # sound map
   - pyqt=5          # GUI (chirpwatcher gui)
   - matplotlib
   - pytest

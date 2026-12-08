@@ -115,6 +115,33 @@ def cmd_report(args):
     _station_page(st)
 
 
+def cmd_map(args):
+    """Rebuild the sound map now, then rewrite the reports."""
+    st, birds = _setup(args)
+    from chirpwatcher import embedmap
+    from chirpwatcher.report import write_reports
+    for b, cfg in birds:
+        store, _ = _open(cfg)
+        if args.points:
+            cfg["map"]["max_points"] = int(args.points)
+        print(f"[map] {_who(cfg)}building")
+        if embedmap.build(cfg, store) is not None and not args.no_report:
+            print(f"[report] {_who(cfg)}{write_reports(cfg, store) / 'map.html'}")
+        store.close()
+
+
+def cmd_species(args):
+    """Create (empty) species song libraries for the birds and list them."""
+    st, birds = _setup(args)
+    from chirpwatcher.song import ensure_species_folder, species_files
+    for b, cfg in birds:
+        f = ensure_species_folder(cfg)
+        if f is None:
+            print(f"[species] {_who(cfg)}no species set")
+        else:
+            print(f"[species] {_who(cfg)}{f}: {len(species_files(cfg))} song files")
+
+
 def cmd_rescore(args):
     st, birds = _setup(args)
     from chirpwatcher.report import write_reports
@@ -242,8 +269,10 @@ def cmd_train(args):
             from chirpwatcher.rescore import reference_labels
             from chirpwatcher.song import SongScorer
             ref = cfg["song"]["reference"]
-            if not (ref.get("default") or ref.get("by_source")):
-                sys.exit("--from-scores needs a song reference for this bird (its own song clips).")
+            from chirpwatcher.song import species_files
+            if not (ref.get("default") or ref.get("by_source") or species_files(cfg)):
+                sys.exit("--from-scores needs a song reference for this bird (its own song clips, or songs "
+                         "in the species library).")
             method = cfg["song"]["method"]
             cfg["song"]["method"] = "reference"
             try:
@@ -518,6 +547,10 @@ def main(argv=None):
     p.add_argument("--clips", type=int, default=40)
     p.add_argument("--like", nargs="+", default=None, help="song example file(s)/folder(s) to seed from")
     p.add_argument("--replace", action="store_true", help="overwrite an existing clips folder")
+    p = add("map", cmd_map, "rebuild the sound map (UMAP of the analysed windows) and the reports")
+    p.add_argument("--points", type=int, default=None, help="windows on the map (default: map.max_points)")
+    p.add_argument("--no-report", action="store_true")
+    add("species", cmd_species, "show (and create) the species song libraries used by the birds")
     p = add("bouts", cmd_bouts, "recompute song time and song bouts from stored scores (no Perch run)")
     p.add_argument("--missing", action="store_true", help="only files that have no bouts yet")
     add("gui", cmd_gui, "open the control panel (birds, settings, watcher, tools)", birds=False)

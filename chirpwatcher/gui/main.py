@@ -246,6 +246,7 @@ class SettingsForm(QWidget):
 # =========================================================== command panel ==
 class CommandPanel(QGroupBox):
     """Runs one `chirpwatcher ...` command at a time and shows its output."""
+    finished = pyqtSignal(str, int)  # command, exit code
 
     def __init__(self, win: "MainWindow"):
         super().__init__("Command output")
@@ -306,6 +307,7 @@ class CommandPanel(QGroupBox):
         if getattr(self, "cmd", None) == "setup-gpu" and code == 0 and self.win.path and not self.win.dirty:
             self.win.load(self.win.path)  # the command saved resources.device: wsl
         self.win.refresh_slow()
+        self.finished.emit(getattr(self, "cmd", ""), int(code))
 
     def kill(self):
         if self.proc and confirm(self, "Stop this command?",
@@ -675,6 +677,7 @@ class BirdPage(QWidget):
         rb = QHBoxLayout()
         for text, fn in (("Open today's report", self.open_today),
                          ("Open overview report", lambda: open_path(self.cfg().output_dir / "reports" / "index.html")),
+                         ("Open sound map", lambda: open_path(self.cfg().output_dir / "reports" / "map.html")),
                          ("Open output folder", lambda: open_path(self.cfg().output_dir)),
                          ("Open recordings folder", lambda: open_path(Path(self.cfg()["watch"]["roots"][0])))):
             b = QPushButton(text)
@@ -727,12 +730,15 @@ class BirdPage(QWidget):
     def _reference_tab(self) -> QWidget:
         w = QWidget()
         intro = _muted(
-            "Song is found by comparing each 5 s window with this bird's own song. "
-            "No songs yet? 1) Make starter clips from its recordings (optionally seeded by a song example "
-            "of the same species), 2) listen and delete the clips that are not song, 3) use them as the "
-            "reference, Save, 4) re-score. Another bird's song of the same species also works, with a lower "
-            "threshold (about 0.4).")
-        rb = QGroupBox("Reference and threshold")
+            "Song is found by comparing each 5 s window with song examples: this bird's own (best), else "
+            "the species library shared by all birds of its species, else Perch's species score (which also "
+            "fires on calls). No songs of this bird yet? 1) Make starter clips from its recordings, "
+            "2) choose the song clips among them (or pick song from the sound map), save them as its "
+            "reference, 3) re-score.")
+        self.ref_state = QLabel()
+        self.ref_state.setWordWrap(True)
+        self.ref_state.setStyleSheet("font-weight:bold")
+        rb = QGroupBox("This bird's reference and threshold")
         f = QFormLayout(rb)
         self.f_ref = make_field("dirlist", None)
         self.f_thr = make_field("optfloat", (0.0, 1.0, 0.01, 0.5))
@@ -741,6 +747,11 @@ class BirdPage(QWidget):
         f.addRow("Reference song folder(s)", self.f_ref)
         f.addRow("Song threshold", self.f_thr)
         r = QHBoxLayout()
+        b = QPushButton("Choose clips…")
+        b.setToolTip("Clips with spectrograms and tick boxes, and the sound map: pick this bird's song, save it "
+                     "as its reference or add it to the species library.")
+        b.clicked.connect(lambda: self.choose_clips())
+        r.addWidget(b)
         for text, fn, tip in (
                 ("Re-score from stored embeddings", self.rescore,
                  "After changing the reference: fast, no Perch run. Saves first."),
@@ -753,13 +764,25 @@ class BirdPage(QWidget):
         r.addStretch()
         f.addRow(r)
 
+        spb = QGroupBox("Species library (song examples shared by all birds of the species)")
+        sl = QHBoxLayout(spb)
+        self.species_lbl = QLabel()
+        self.species_lbl.setWordWrap(True)
+        sl.addWidget(self.species_lbl, 1)
+        for text, fn in (("Open folder", lambda: self._species_folder() and open_path(self._species_folder())),
+                         ("Review…", lambda: self._species_folder() and self.choose_clips(self._species_folder()))):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            sl.addWidget(b)
+
         sb = QGroupBox("Starter clips (for a bird whose songs you do not have yet)")
         g = QGridLayout(sb)
         self.n_clips = QSpinBox()
         self.n_clips.setRange(5, 500)
         self.n_clips.setValue(40)
         self.like = QLineEdit()
-        self.like.setPlaceholderText("optional: a song example file or folder (same species) to seed from")
+        self.like.setPlaceholderText("optional: a song example file or folder to seed from "
+                                     "(default: the species library, when it has songs)")
         bl = QPushButton("Browse...")
         bl.clicked.connect(self._browse_like)
         self.replace = QCheckBox("replace existing clips")
@@ -771,8 +794,8 @@ class BirdPage(QWidget):
         g.setColumnStretch(2, 1)
         r2 = QHBoxLayout()
         for text, fn in (("1. Make starter clips", self.make_starter),
-                         ("2. Open clips folder", lambda: open_path(self.cfg().output_dir / "starter_reference")),
-                         ("3. Use starter clips as reference", self.use_starter)):
+                         ("2. Choose the song clips…", self.choose_starter),
+                         ("Open clips folder", lambda: open_path(self.cfg().output_dir / "starter_reference"))):
             b = QPushButton(text)
             b.clicked.connect(fn)
             r2.addWidget(b)
@@ -780,7 +803,9 @@ class BirdPage(QWidget):
         g.addLayout(r2, 1, 0, 1, 5)
         lay = QVBoxLayout(w)
         lay.addWidget(intro)
+        lay.addWidget(self.ref_state)
         lay.addWidget(rb)
+        lay.addWidget(spb)
         lay.addWidget(sb)
         lay.addStretch()
         return w
@@ -794,7 +819,10 @@ class BirdPage(QWidget):
                  "Process all new files of this bird once, then write its reports."),
                 ("Rewrite reports", lambda: self.run(["report"]), ""),
                 ("Re-run Perch on all files...", self.redo,
-                 "Needed after changing Perch settings (window, model). Slow."))):
+                 "Needed after changing Perch settings (window, model). Slow."),
+                ("Rebuild sound map", lambda: self.run(["map"]),
+                 "Map of this bird's sounds (similar windows close together), then the reports. "
+                 "It is also rebuilt by itself as the data grows."))):
             b = QPushButton(text)
             b.setToolTip(tip)
             b.clicked.connect(fn)
@@ -863,6 +891,7 @@ class BirdPage(QWidget):
             self._loading = False
         self.names.reset()
         self._header()
+        self._ref_state()
         self.refresh()
 
     def _header(self):
@@ -879,6 +908,45 @@ class BirdPage(QWidget):
         self.commit()
         self.win.changed()
         self._header()
+        self._ref_state()
+
+    def _species_folder(self) -> Path | None:
+        from chirpwatcher.song import ensure_species_folder
+        f = ensure_species_folder(self.cfg())
+        if f is None:
+            QMessageBox.information(self, "No species", "Set this bird's species first (Settings tab).")
+        return f
+
+    def _ref_state(self):
+        """Which song examples this bird is scored against."""
+        from chirpwatcher.song import _audio_files, ensure_species_folder, species_files
+        try:
+            cfg = self.cfg()
+            sp = ensure_species_folder(cfg)
+            n_sp = len(species_files(cfg))
+            own = [r for r in self.f_ref.get() if r]
+            n_own = len(_audio_files(own)) if own else 0
+        except Exception as err:  # noqa: BLE001
+            self.ref_state.setText(f"Reference: {err}")
+            return
+        self.species_lbl.setText(f"<b>{sp.name}</b>: {n_sp} song files" if sp else "No species set (Settings tab).")
+        self.species_lbl.setToolTip(str(sp or ""))
+        if cfg["song"]["method"] not in ("auto", "reference"):
+            txt, c = f"Scoring method: {cfg['song']['method']} (set in Settings)", MUTED_C
+        elif cfg.head_path.exists() and cfg["song"]["method"] == "auto":
+            txt, c = "Scored by the trained detector (Tools tab).", OK_C
+        elif n_own:
+            txt, c = f"Scored against this bird's own song: {n_own} files.", OK_C
+        elif own:
+            txt, c = "The reference folder(s) below have no audio files.", BAD_C
+        elif n_sp:
+            txt, c = (f"No own reference: scored against the species library ({n_sp} files), with the lower "
+                      "species threshold (0.4) unless you set one.", WARN_C)
+        else:
+            txt, c = ("No song examples: 'song' is Perch's species score, which also counts calls. Make starter "
+                      "clips, or add songs to the species library.", BAD_C)
+        self.ref_state.setText(txt)
+        self.ref_state.setStyleSheet(f"font-weight:bold; color:{c}")
 
     def commit(self):
         if self.name is None or self.name not in self.win.station.names():
@@ -984,25 +1052,49 @@ class BirdPage(QWidget):
             args.append("--replace")
         self.run(args)
 
-    def use_starter(self):
+    def choose_clips(self, folder: Path | None = None):
+        from chirpwatcher.gui.clips import ClipChooser
+        if self.name is None:
+            return
+        dlg = ClipChooser(self, self.cfg(), self.name, folder)
+        dlg.finished.connect(lambda _r: self._ref_state())
+        dlg.show()
+
+    def choose_starter(self):
         base = self.cfg().output_dir / "starter_reference"
-        folders = sorted(str(p) for p in base.glob("*") if p.is_dir() and any(p.glob("*.wav"))) \
+        dirs = [p for p in sorted(base.glob("*")) if p.is_dir() and p.name != "_removed_clips"] \
             if base.exists() else []
-        if not folders:
+        if not dirs:
             QMessageBox.information(self, "No clips", f"No starter clips in {base} yet. Make them first.")
             return
-        n = sum(len(list(Path(f).glob("*.wav"))) for f in folders)
-        if QMessageBox.question(self, "Use starter clips?",
-                                f"Use {n} clips in\n" + "\n".join(folders) + "\nas this bird's song reference "
-                                "(replacing the current reference)? Make sure you deleted the clips that are "
-                                "not song.") != QMessageBox.Yes:
-            return
-        self.f_ref.set(folders)
-        self._changed()
+        self.choose_clips(dirs[0] if len(dirs) == 1 else base)
+
+    def use_reference_folder(self, folder: Path, saved: str):
+        """After the clip chooser saved clips to `folder`: make it (part of) the reference, save, re-score."""
+        refs = [r for r in self.f_ref.get() if r]
+        same = [r for r in refs if Path(r).resolve() == Path(folder).resolve()]
+        if not same:
+            if refs:
+                box = QMessageBox(self)
+                box.setWindowTitle("Song reference")
+                box.setText(saved + "\n\nThis bird's reference is now:\n" + "\n".join(refs))
+                add = box.addButton("Use both", QMessageBox.AcceptRole)
+                rep = box.addButton("Use only the new clips", QMessageBox.AcceptRole)
+                box.addButton("Keep the reference as it is", QMessageBox.RejectRole)
+                box.exec_()
+                if box.clickedButton() not in (add, rep):
+                    return
+                refs = refs + [str(folder)] if box.clickedButton() is add else [str(folder)]
+            else:
+                refs = [str(folder)]
+            self.f_ref.set(refs)
+            self._changed()
+            saved += "\n\nThe bird's reference is set to use them."
         if self.win.save() and QMessageBox.question(
-                self, "Re-score?", "Saved. Re-score this bird's files with the new reference now?") \
+                self, "Re-score?", saved + "\n\nRe-score this bird's files with the reference now?") \
                 == QMessageBox.Yes:
             self.run(["rescore"])
+        self._ref_state()
 
     def redo(self):
         if QMessageBox.question(self, "Re-run Perch?",

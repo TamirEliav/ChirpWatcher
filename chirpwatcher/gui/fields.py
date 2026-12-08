@@ -27,7 +27,8 @@ SECTIONS = [
     ]),
     ("Song detection", False, [
         ("song.method", "Method", "choice", ["auto", "reference", "trained", "zero_shot"],
-         "auto: trained head if present, else reference songs if set, else zero_shot.\n"
+         "auto: trained head if present, else reference songs (the bird's own, else the species library), "
+         "else zero_shot.\n"
          "reference: similarity to the bird's own song (recommended).\n"
          "trained: head trained on labelled clips (Tools tab).\n"
          "zero_shot: Perch's species score; responds to calls too."),
@@ -35,6 +36,12 @@ SECTIONS = [
          "Bird/box id (as parsed from filenames) and folder(s) of that bird's song recordings."),
         ("song.reference.default", "Reference songs for other birds", "dirlist", None,
          "Used for any bird without its own reference."),
+        ("song.reference.species_dir", "Species song libraries", "dir", None,
+         "One folder per species (e.g. 'zebra finch') of song examples shared by all birds of that species. "
+         "Empty: <station output folder>/species_songs."),
+        ("song.reference.use_species", "Use the species library", "bool", None,
+         "A bird without its own reference is scored against its species' song library (when it has songs), "
+         "instead of Perch's species score."),
         ("song.threshold", "Song threshold", "optfloat", (0.0, 1.0, 0.01, 0.5),
          "A window counts as song when its score is at least this. Unchecked: method default (0.5)."),
         ("perch.target_labels", "Species (Perch class names)", "strlist", None,
@@ -76,6 +83,11 @@ SECTIONS = [
         ("report.day_start_hour", "Day starts at hour", "int", (0, 23),
          "e.g. 6 to count 00:00-05:59 as the previous day."),
         ("report.top_n_files", "Top song files listed", "int", (0, 1000), ""),
+        ("map.enabled", "Sound map", "bool", None,
+         "Build a map of the bird's sounds (similar windows close together; UMAP of Perch embeddings) "
+         "with the overview report, and rebuild it as data grows."),
+        ("map.max_points", "Windows on the map", "int", (500, 100000),
+         "A sample spread evenly over the days. More = slower to build (about 30 s for 15000)."),
     ]),
     ("Perch model", True, [
         ("perch.enabled", "Run Perch", "bool", None, "Off = only file counts and signal features."),

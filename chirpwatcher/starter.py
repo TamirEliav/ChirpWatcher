@@ -36,6 +36,10 @@ Picked automatically by `chirpwatcher starter-reference` from this bird's own
 recordings: the 5 s windows most similar to its densest vocal activity{like}.
 File names start with that similarity (higher = more typical).
 
+Easiest: ChirpWatcher GUI > this bird > Song reference > "2. Choose clips...": every clip
+with its spectrogram, click to play, untick the ones that are not song, save.
+
+By hand:
 1. Listen to the clips (or look at their spectrograms).
 2. Delete every clip that is not this bird's song (calls, noise, other birds).
    Keep at least ~10 good ones.
@@ -47,8 +51,7 @@ STEP3_CONFIG = """In the config set:
        reference:
          by_source:
            "{source}": ["{folder}"]"""
-STEP3_STATION = """GUI: bird {bird} > Song reference > "Use starter clips as reference" and Save.
-   Command line: chirpwatcher edit-bird {bird} --reference "{folder}"
+STEP3_STATION = """Command line: chirpwatcher edit-bird {bird} --reference "{folder}"
 """
 
 
@@ -86,6 +89,11 @@ def starter_reference(cfg, store, source: str | None = None, n_clips: int = 40, 
     if w.empty:
         raise SystemExit("No analysed windows" + (f" for {source!r}" if source else "") + "; run scan first.")
 
+    if not like:  # seed from the species library when it has songs
+        from chirpwatcher.song import species_files, species_folder
+        if species_files(cfg):
+            like = [str(species_folder(cfg))]
+            print(f"[starter] seeding from the species library {like[0]}")
     like_centroid = None
     if like:
         from chirpwatcher.perch import shared_model

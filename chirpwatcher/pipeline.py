@@ -93,10 +93,25 @@ class Processor:
     def __init__(self, cfg, store: Store):
         self.cfg, self.store = cfg, store
         self.model = self.scorer = None
+        self._ref_sig: str | None = None
         self.perch_enabled = bool(cfg["perch"]["enabled"])
         self._emb_buf: list[tuple[str, np.ndarray, np.ndarray]] = []
 
     def _ensure_model(self):
+        # Reference clips added or removed (e.g. to the species library) take effect without a restart.
+        from chirpwatcher.song import reference_signature
+        now = time.time()
+        if self.scorer is not None and now - getattr(self, "_ref_checked", 0.0) > 60:
+            self._ref_checked = now
+            sig = reference_signature(self.cfg)
+            if sig != self._ref_sig:
+                print(f"[song] {self.cfg.bird + ': ' if self.cfg.bird else ''}reference songs changed: "
+                      "re-reading them (re-score to apply them to earlier files)")
+                self.scorer = None
+                self._ref_sig = sig
+        if self.scorer is None and self.model is not None:
+            from chirpwatcher.song import SongScorer
+            self.scorer = SongScorer(self.cfg, self.model)
         if self.model is None:
             from chirpwatcher.perch import _SHARED, shared_model
             from chirpwatcher.song import SongScorer
@@ -106,6 +121,8 @@ class Processor:
             if fresh:
                 print(f"[perch] loaded {self.model.name} on {self.model.device} "
                       f"({len(self.model.labels)} labels) in {time.time() - t0:.1f}s")
+            self._ref_sig = reference_signature(self.cfg)
+            self._ref_checked = time.time()
             self.scorer = SongScorer(self.cfg, self.model)
             who = f"{self.cfg.bird}: " if self.cfg.bird else ""
             print(f"[perch] {who}scoring={self.scorer.method} threshold={self.scorer.threshold}")

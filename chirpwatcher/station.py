@@ -219,6 +219,10 @@ class Station:
         labels = species_labels(bird.get("species"))
         if labels:
             data["perch"]["target_labels"] = labels
+        if not data["song"]["reference"].get("species_dir"):
+            data["song"]["reference"]["species_dir"] = str(self.root_dir / "species_songs")
+        else:
+            data["song"]["reference"]["species_dir"] = str(self._resolve(data["song"]["reference"]["species_dir"]))
         if bird.get("reference"):
             data["song"]["reference"]["default"] = [str(self._resolve(r)) for r in _as_list(bird["reference"])]
         if bird.get("threshold") is not None:

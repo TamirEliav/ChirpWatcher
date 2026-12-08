@@ -63,6 +63,9 @@ DEFAULTS: dict[str, Any] = {
         "reference": {
             "default": [],           # folders/files of song used for any bird without its own
             "by_source": {},         # {bird_id: [folders/files]}
+            "species_dir": None,     # species song libraries (<dir>/<species>/); None = <station output
+                                     # folder>/species_songs (single-bird config: <output_dir>/species_songs)
+            "use_species": True,     # no own reference: score against the species library when it has songs
             "purify_iterations": 3,
             "keep_fraction": 0.5,
         },
@@ -79,6 +82,14 @@ DEFAULTS: dict[str, Any] = {
         "ref_date": None,            # day 0 for "days since" (hatch or first day in the box); None = from
                                      # Chirp's day folders (dph46, day_3, ...) when there are any
         "day_label": None,           # e.g. "dph"; None = from the folder names, else "day"
+    },
+    "map": {                         # sound map: windows placed by similarity (UMAP of Perch embeddings)
+        "enabled": True,             # build it with the overview report (and rebuild as data grows)
+        "max_points": 15000,         # windows on the map, spread evenly over the days
+        "min_sound_sec": 0.2,        # only windows with at least this much sound
+        "rebuild_growth": 0.25,      # rebuild when windows with sound grew by this fraction
+        "n_neighbors": 15,           # UMAP: larger = more global structure
+        "min_dist": 0.1,             # UMAP: smaller = tighter islands
     },
 }
 

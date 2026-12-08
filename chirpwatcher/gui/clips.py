@@ -1,0 +1,682 @@
+"""Choose song clips for a bird: a list of clips with spectrograms and a tick box each, filled
+from a folder (starter clips, the bird's reference, the species library) or from the sound map.
+
+Click a clip to hear it. Untick what is not song, then save the ticked clips as the bird's
+song reference (<output>/song_reference) and/or add them to the species library. The sound
+map places the bird's analysed windows by similarity: point at a dot to see it, click to hear
+it, draw around dots (lasso) or pick a cluster to add some of them to the list.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import shutil
+import sqlite3
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from PyQt5.QtCore import QSize, Qt, QTimer, QUrl
+from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPixmap
+from PyQt5.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QListWidget,
+                             QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QSplitter, QVBoxLayout, QWidget)
+
+from chirpwatcher import archives, audio
+
+PPS, H = 60, 90          # list thumbnails: pixels per second, height
+REMOVED = "_removed_clips"
+
+
+@dataclass
+class Clip:
+    path: str             # recording or clip file (may be inside an archive)
+    start: float          # seconds
+    dur: float
+    label: str
+    score: float = float("nan")
+    whole_file: bool = False  # a clip file (copied as is), not a window of a recording
+
+    @property
+    def key(self):
+        return (self.path, round(self.start, 2))
+
+    def out_name(self, prefix: str = "") -> str:
+        stem = Path(self.path).stem
+        return f"{prefix}{stem}.wav" if self.whole_file else f"{prefix}{stem}__{self.start:.0f}s.wav"
+
+
+def spectrogram_pixmap(path: str, a: float, b: float, pps: int = PPS, height: int = H) -> QPixmap:
+    from chirpwatcher.examples import spectrogram_image
+    img = spectrogram_image(path, a, b, pps=pps, height=height)
+    data = img.tobytes()
+    q = QImage(data, img.width, img.height, img.width, QImage.Format_Grayscale8).copy()
+    return QPixmap.fromImage(q)
+
+
+class Spectro(QLabel):
+    """A spectrogram with a moving play line."""
+
+    def __init__(self):
+        super().__init__()
+        self.pos_s: float | None = None
+        self.pps = PPS
+
+    def set_pos(self, s: float | None):
+        self.pos_s = s
+        self.update()
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if self.pos_s is not None and self.pixmap() is not None:
+            p = QPainter(self)
+            p.setPen(QPen(QColor("#1f77b4"), 2))
+            x = int(self.pos_s * self.pps)
+            p.drawLine(x, 0, x, self.height())
+            p.end()
+
+
+class ClipRow(QWidget):
+    def __init__(self, clip: Clip, checked: bool = True):
+        super().__init__()
+        self.clip = clip
+        self.cb = QCheckBox()
+        self.cb.setChecked(checked)
+        self.cb.setToolTip("ticked = song: keep it")
+        self.img = Spectro()
+        self.img.setFixedHeight(H)
+        self.img.setMinimumWidth(int(clip.dur * PPS))
+        self.img.setText("…")
+        self.txt = QLabel(clip.label)
+        self.txt.setWordWrap(True)
+        self.txt.setStyleSheet("color:#777; font-size:11px")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(4, 2, 4, 2)
+        lay.addWidget(self.cb)
+        v = QVBoxLayout()
+        v.setSpacing(1)
+        v.addWidget(self.img)
+        v.addWidget(self.txt)
+        lay.addLayout(v, 1)
+
+
+class ClipChooser(QDialog):
+    def __init__(self, page, cfg, bird: str | None, folder: Path | None = None):
+        super().__init__(page)
+        self.page, self.cfg, self.bird = page, cfg, bird
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setWindowTitle(f"Choose song clips{' - ' + bird if bird else ''}")
+        self.resize(1400, 860)
+        self.tmp = Path(tempfile.mkdtemp(prefix="chirpwatcher_clips_"))
+        self.rows: list[ClipRow] = []
+        self.keys: set = set()
+        self.source_folder: Path | None = None
+        self._ntmp = 0
+
+        from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
+        self._content = QMediaContent
+        self.player = QMediaPlayer(self)
+        self.player.setNotifyInterval(40)
+        self.player.positionChanged.connect(self._play_pos)
+        self.playing: Spectro | None = None
+
+        # ---------- right: the list
+        self.list = QListWidget()
+        self.list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self._just, self._just_t = -1, 0.0
+        self.list.currentRowChanged.connect(self._row_selected)
+        self.list.itemClicked.connect(lambda it: self._row_selected(self.list.row(it), click=True))
+        self.count = QLabel()
+        src = QHBoxLayout()
+        src.addWidget(QLabel("Load:"))
+        for text, fn, tip in (
+                ("Starter clips", self.load_starter, "This bird's starter clips (Make starter clips first)."),
+                ("This bird's reference", self.load_reference, "The clips this bird is scored against now."),
+                ("Species library", self.load_species, "Song examples shared by all birds of the species.")):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(fn)
+            src.addWidget(b)
+        b = QPushButton("Clear list")
+        b.clicked.connect(self.clear)
+        src.addWidget(b)
+        src.addStretch()
+        tick = QHBoxLayout()
+        for text, v in (("Tick all", True), ("Untick all", False)):
+            b = QPushButton(text)
+            b.clicked.connect(lambda _=False, v=v: [r.cb.setChecked(v) for r in self.rows])
+            tick.addWidget(b)
+        tick.addWidget(self.count)
+        tick.addStretch()
+        self.btn_remove = QPushButton("Move unticked out of the folder")
+        self.btn_remove.setToolTip(f"Unticked clips go to a '{REMOVED}' folder next to it (not deleted).")
+        self.btn_remove.clicked.connect(self.remove_unticked)
+        tick.addWidget(self.btn_remove)
+        save = QHBoxLayout()
+        b = QPushButton("Save ticked as this bird's song reference…")
+        b.setDefault(True)
+        b.clicked.connect(self.save_reference)
+        save.addWidget(b)
+        b = QPushButton("Add ticked to the species library")
+        b.clicked.connect(self.save_species)
+        save.addWidget(b)
+        save.addStretch()
+        b = QPushButton("Close")
+        b.clicked.connect(self.close)
+        save.addWidget(b)
+        help_ = QLabel("Click a clip to hear it (arrow keys: next/previous, space: tick/untick). "
+                       "Untick everything that is not this bird's song: calls, noise, other birds.")
+        help_.setWordWrap(True)
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.addLayout(src)
+        rl.addWidget(help_)
+        rl.addWidget(self.list, 1)
+        rl.addLayout(tick)
+        rl.addLayout(save)
+
+        # ---------- left: the sound map
+        self.map_box = QWidget()
+        self.map_lay = QVBoxLayout(self.map_box)
+        self.map_lay.setContentsMargins(0, 0, 0, 0)
+        self.map = None
+        split = QSplitter(Qt.Horizontal)
+        split.addWidget(self.map_box)
+        split.addWidget(right)
+        split.setSizes([760, 640])
+        lay = QVBoxLayout(self)
+        lay.addWidget(split)
+
+        self.thumb_timer = QTimer(self)
+        self.thumb_timer.timeout.connect(self._next_thumb)
+        self.list.installEventFilter(self)
+        self.load_map()
+        if folder is not None:
+            self.load_folder(folder)
+        self._update_count()
+
+    # ----------------------------------------------------------------- list --
+    def add(self, clips: list[Clip], checked: bool = True) -> int:
+        n = 0
+        for c in clips:
+            if c.key in self.keys:
+                continue
+            self.keys.add(c.key)
+            row = ClipRow(c, checked)
+            row.cb.stateChanged.connect(self._update_count)
+            it = QListWidgetItem()
+            it.setSizeHint(QSize(row.sizeHint().width(), H + 40))
+            self.list.addItem(it)
+            self.list.setItemWidget(it, row)
+            self.rows.append(row)
+            n += 1
+        if n:
+            self.thumb_timer.start(0)
+        self._update_count()
+        if self.map is not None:
+            self.map.mark(self.keys)
+        return n
+
+    def clear(self):
+        self.player.stop()
+        self.list.clear()
+        self.rows, self.keys, self.source_folder = [], set(), None
+        self._update_count()
+        if self.map is not None:
+            self.map.mark(self.keys)
+
+    def _next_thumb(self):
+        for r in self.rows:
+            if r.img.pixmap() is None or r.img.pixmap().isNull():
+                c = r.clip
+                try:
+                    r.img.setPixmap(spectrogram_pixmap(c.path, c.start, c.start + c.dur))
+                except Exception as err:
+                    r.img.setText(f"cannot read: {err}")
+                    r.img.setPixmap(QPixmap())
+                    r.img.setProperty("failed", True)
+                    continue
+                return
+        self.thumb_timer.stop()
+
+    def _update_count(self):
+        n = sum(r.cb.isChecked() for r in self.rows)
+        self.count.setText(f"{n} of {len(self.rows)} ticked")
+        self.btn_remove.setEnabled(self.source_folder is not None and n < len(self.rows))
+
+    def _row_selected(self, i: int, click: bool = False):
+        import time
+        if click and self._just == i and time.monotonic() - self._just_t < 1.0:
+            self._just = -1  # the selection change of this click already played it
+            return
+        self._just, self._just_t = (-1, 0.0) if click else (i, time.monotonic())
+        if 0 <= i < len(self.rows):
+            r = self.rows[i]
+            self.play(r.clip, r.img)
+
+    def eventFilter(self, obj, e):
+        from PyQt5.QtCore import QEvent
+        if obj is self.list and e.type() == QEvent.KeyPress and e.key() == Qt.Key_Space:
+            i = self.list.currentRow()
+            if 0 <= i < len(self.rows):
+                cb = self.rows[i].cb
+                cb.setChecked(not cb.isChecked())
+            return True
+        return super().eventFilter(obj, e)
+
+    # ----------------------------------------------------------------- play --
+    def play(self, clip: Clip, img: Spectro | None = None):
+        import soundfile as sf
+        try:
+            sr = audio.info(clip.path)["samplerate"]
+            a = int(clip.start * sr)
+            x, sr = audio.read(clip.path, start=a, stop=a + int(clip.dur * sr), always_2d=True)
+        except Exception as err:
+            QMessageBox.warning(self, "Cannot play", f"{clip.path}\n{err}")
+            return
+        self.player.stop()
+        self._ntmp += 1
+        f = self.tmp / f"play{self._ntmp % 4}.wav"
+        sf.write(f, x, sr)
+        if self.playing is not None:
+            self.playing.set_pos(None)
+        self.playing = img
+        self.player.setMedia(self._content(QUrl.fromLocalFile(str(f))))
+        self.player.play()
+
+    def _play_pos(self, ms: int):
+        if self.playing is not None:
+            self.playing.set_pos(ms / 1000 if self.player.state() else None)
+
+    # -------------------------------------------------------------- sources --
+    def _folder_clips(self, folder: Path) -> list[Clip]:
+        from chirpwatcher.song import _audio_files
+        out = []
+        for f in _audio_files([str(folder)]):
+            if REMOVED in Path(f).parts:
+                continue
+            try:
+                d = float(audio.info(f)["duration"])
+            except Exception:
+                continue
+            out.append(Clip(str(f), 0.0, min(d, 30.0), f"{Path(f).name} · {d:.1f} s", whole_file=True))
+        return out
+
+    def load_folder(self, folder: Path):
+        folder = Path(folder)
+        clips = self._folder_clips(folder) if folder.exists() else []
+        if not clips:
+            QMessageBox.information(self, "No clips", f"No audio clips in\n{folder}")
+            return
+        self.clear()
+        self.source_folder = folder
+        self.add(clips)
+        self.setWindowTitle(f"Choose song clips - {self.bird or ''} - {folder}")
+
+    def load_starter(self):
+        base = self.cfg.output_dir / "starter_reference"
+        dirs = [p for p in sorted(base.glob("*")) if p.is_dir() and p.name != REMOVED] if base.exists() else []
+        if not dirs:
+            QMessageBox.information(self, "No starter clips", f"No starter clips in {base} yet: "
+                                    "use 'Make starter clips' on the Song reference tab first.")
+            return
+        self.load_folder(dirs[0] if len(dirs) == 1 else base)
+
+    def load_reference(self):
+        refs = [Path(p) for p in self.page.f_ref.get()]
+        own = self.cfg.output_dir / "song_reference"
+        folders = refs or ([own] if own.exists() else [])
+        if not folders:
+            QMessageBox.information(self, "No reference", "This bird has no song reference yet.")
+            return
+        if len(folders) == 1:
+            self.load_folder(folders[0])
+        else:
+            self.clear()
+            for f in folders:
+                self.add(self._folder_clips(f))
+
+    def load_species(self):
+        from chirpwatcher.song import ensure_species_folder
+        f = ensure_species_folder(self.cfg)
+        if f is None:
+            QMessageBox.information(self, "No species", "Set this bird's species first (Settings tab).")
+            return
+        self.load_folder(f)
+
+    # ------------------------------------------------------------------ map --
+    def load_map(self):
+        while self.map_lay.count():
+            w = self.map_lay.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        self.map = None
+        from chirpwatcher import embedmap
+        m = None
+        err = ""
+        if embedmap.map_path(self.cfg).exists():
+            try:
+                con = sqlite3.connect(f"file:{self.cfg.db_path.as_posix()}?mode=ro", uri=True, timeout=30)
+                try:
+                    m = embedmap.load(self.cfg, type("S", (), {"con": con})())
+                finally:
+                    con.close()
+            except Exception as e:  # noqa: BLE001
+                err = f"{type(e).__name__}: {e}"
+        if m is None or not len(m):
+            msg = QLabel("<b>No sound map yet.</b><br>It places this bird's analysed 5 s windows by similarity "
+                         "(song, each call type and noise form islands), so you can pick song windows from it. "
+                         "It is built with the overview report once there are enough analysed windows, or now:"
+                         + (f"<br><span style='color:#c0392b'>{err}</span>" if err else ""))
+            msg.setWordWrap(True)
+            b = QPushButton("Build sound map")
+            b.clicked.connect(self.build_map)
+            r = QPushButton("Reload")
+            r.clicked.connect(self.load_map)
+            self.map_lay.addWidget(msg)
+            h = QHBoxLayout()
+            h.addWidget(b)
+            h.addWidget(r)
+            h.addStretch()
+            w = QWidget()
+            w.setLayout(h)
+            self.map_lay.addWidget(w)
+            self.map_lay.addStretch()
+            return
+        self.map = MapPanel(self, m)
+        self.map_lay.addWidget(self.map)
+        self.map.mark(self.keys)
+
+    def build_map(self):
+        cmds = self.page.win.commands
+        cmds.finished.connect(self._map_built)
+        cmds.run(["map"], bird=self.bird)
+
+    def _map_built(self, cmd: str, code: int):
+        if cmd == "map":
+            try:
+                self.page.win.commands.finished.disconnect(self._map_built)
+            except TypeError:
+                pass
+            self.load_map()
+
+    # ----------------------------------------------------------------- save --
+    def _ticked(self) -> list[Clip]:
+        return [r.clip for r in self.rows if r.cb.isChecked()]
+
+    def _write(self, clips: list[Clip], folder: Path, prefix: str = "") -> int:
+        import soundfile as sf
+        folder.mkdir(parents=True, exist_ok=True)
+        n = 0
+        for c in clips:
+            dest = folder / c.out_name(prefix)
+            if dest.exists():
+                continue
+            try:
+                if c.whole_file and archives.split(c.path) is None:
+                    if Path(c.path).resolve().parent == folder.resolve():
+                        continue
+                    shutil.copy2(c.path, dest)
+                else:
+                    sr = audio.info(c.path)["samplerate"]
+                    a = int(c.start * sr)
+                    stop = None if c.whole_file else a + int(c.dur * sr)
+                    x, sr = audio.read(c.path, start=a, stop=stop, always_2d=True)
+                    sf.write(dest, x, sr)
+                n += 1
+            except Exception as err:
+                QMessageBox.warning(self, "Not saved", f"{c.path}\n{err}")
+        return n
+
+    def save_reference(self):
+        clips = self._ticked()
+        if not clips:
+            QMessageBox.information(self, "Nothing ticked", "Tick the clips that are this bird's song.")
+            return
+        folder = self.cfg.output_dir / "song_reference"
+        here = [p for p in folder.glob("*") if p.suffix.lower() in (".wav", ".flac")] if folder.exists() else []
+        if self.source_folder is not None and folder.exists() and self.source_folder.resolve() == folder.resolve():
+            QMessageBox.information(self, "Already the reference", "These clips are the reference already. Use "
+                                    "'Move unticked out of the folder' to drop the unticked ones.")
+            return
+        replace = False
+        if here:
+            box = QMessageBox(self)
+            box.setWindowTitle("Song reference")
+            box.setText(f"{folder}\nalready has {len(here)} clips.")
+            add = box.addButton(f"Add these {len(clips)}", QMessageBox.AcceptRole)
+            rep = box.addButton("Replace them", QMessageBox.DestructiveRole)
+            box.addButton(QMessageBox.Cancel)
+            box.exec_()
+            if box.clickedButton() not in (add, rep):
+                return
+            replace = box.clickedButton() is rep
+        if replace:
+            _move_out(here, folder)
+        n = self._write(clips, folder)
+        self.page.use_reference_folder(folder, f"{n} clips saved to\n{folder}")
+
+    def save_species(self):
+        from chirpwatcher.song import ensure_species_folder
+        clips = self._ticked()
+        f = ensure_species_folder(self.cfg)
+        if f is None:
+            QMessageBox.information(self, "No species", "Set this bird's species first (Settings tab).")
+            return
+        if not clips:
+            QMessageBox.information(self, "Nothing ticked", "Tick the clips to add.")
+            return
+        n = self._write(clips, f, prefix=f"{self.bird}__" if self.bird else "")
+        QMessageBox.information(self, "Species library",
+                                f"{n} clips added to\n{f}\n\nBirds of this species without their own reference "
+                                "are scored against this library: re-score them to apply it to earlier files.")
+
+    def remove_unticked(self):
+        folder = self.source_folder
+        drop = [r for r in self.rows if not r.cb.isChecked() and r.clip.whole_file]
+        if folder is None or not drop:
+            return
+        if QMessageBox.question(self, "Move unticked clips?",
+                                f"Move {len(drop)} unticked clips out of\n{folder}\ninto "
+                                f"{folder.parent / REMOVED / folder.name}?") != QMessageBox.Yes:
+            return
+        self.player.stop()
+        _move_out([Path(r.clip.path) for r in drop], folder)
+        self.load_folder(folder)
+
+    def closeEvent(self, e):
+        self.player.stop()
+        self.thumb_timer.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        super().closeEvent(e)
+
+
+def _move_out(files: list[Path], folder: Path):
+    """Move clips out of a reference folder (kept in <parent>/_removed_clips/<folder>/<time>/)."""
+    dest = folder.parent / REMOVED / folder.name / dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    dest.mkdir(parents=True, exist_ok=True)
+    for f in files:
+        if Path(f).exists():
+            shutil.move(str(f), dest / Path(f).name)
+
+
+HELP = ("Point at a dot: its spectrogram below. Click: play it. Draw around dots: add them to the list "
+        "(the toolbar's magnifier and cross zoom and pan; click them again to draw).")
+
+
+class MapPanel(QWidget):
+    """The sound map (matplotlib): hover = spectrogram below, click = play, lasso = add to the list."""
+
+    def __init__(self, dlg: ClipChooser, m):
+        super().__init__()
+        from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
+        from matplotlib.figure import Figure
+        from matplotlib.widgets import LassoSelector
+        from scipy.spatial import cKDTree
+        self._kdtree = cKDTree
+        self.dlg, self.m = dlg, m.reset_index(drop=True)
+        self.win = float(m.attrs.get("meta", {}).get("window", 5.0))
+        self.xy = self.m[["x", "y"]].to_numpy(np.float64)
+        self.fig = Figure(figsize=(6, 6), tight_layout=True)
+        self.canvas = FigureCanvasQTAgg(self.fig)
+        self.ax = self.fig.add_subplot(111)
+        self.ax.set_xticks([])
+        self.ax.set_yticks([])
+        self.toolbar = NavigationToolbar2QT(self.canvas, self)
+        self.colour = QComboBox()
+        self.colour.addItems(["song score", "cluster", "day", "bird-sound score"])
+        self.colour.currentIndexChanged.connect(self.draw)
+        self.n_add = QSpinBox()
+        self.n_add.setRange(1, 500)
+        self.n_add.setValue(20)
+        self.n_add.setToolTip("At most this many dots are added per lasso or cluster, spread over the days.")
+        self.cluster = QComboBox()
+        cl = sorted(int(c) for c in self.m["cluster"].unique() if c >= 0)
+        thr = dlg.cfg["song"].get("threshold") or 0.5
+        for c in cl:
+            g = self.m[self.m["cluster"] == c]
+            self.cluster.addItem(f"cluster {c + 1}: {len(g)} windows, {100 * (g['score'] >= thr).mean():.0f}% song", c)
+        b = QPushButton("Add from cluster")
+        b.clicked.connect(lambda: self.add_rows(np.flatnonzero(self.m["cluster"].to_numpy() == self.cluster.currentData())))
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Colour:"))
+        top.addWidget(self.colour)
+        top.addSpacing(12)
+        top.addWidget(QLabel("Add up to"))
+        top.addWidget(self.n_add)
+        top.addWidget(self.cluster, 1)
+        top.addWidget(b)
+        self.info = QLabel(HELP)
+        self.info.setWordWrap(True)
+        self.prev_txt = QLabel(" ")
+        self.prev_txt.setStyleSheet("color:#777; font-size:11px")
+        self.prev = Spectro()
+        self.prev.pps = 80
+        self.prev.setFixedHeight(110)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addLayout(top)
+        lay.addWidget(self.toolbar)
+        lay.addWidget(self.canvas, 1)
+        lay.addWidget(self.info)
+        lay.addWidget(self.prev_txt)
+        lay.addWidget(self.prev)
+        self.marked = None
+        self.sc = None
+        self.labels: list = []
+        self.prev_clip: Clip | None = None
+        self.hover_i = -1
+        self.hover_timer = QTimer(self)
+        self.hover_timer.setSingleShot(True)
+        self.hover_timer.timeout.connect(self._show_hover)
+        self.canvas.mpl_connect("motion_notify_event", self._motion)
+        self.canvas.mpl_connect("draw_event", lambda e: setattr(self, "tree", None))
+        self.lasso = LassoSelector(self.ax, self._lasso, props=dict(color="#333", linewidth=1))
+        self.tree = None
+        self.draw()
+
+    def draw(self):
+        import matplotlib.colors as mcolors
+        m, mode = self.m, self.colour.currentText()
+        if self.sc is None:
+            self.sc = self.ax.scatter(m["x"], m["y"], s=4, linewidths=0, alpha=0.7)
+        for t in self.labels:
+            t.remove()
+        self.labels = []
+        if mode == "cluster":
+            from chirpwatcher.report import CLUSTER_COLORS
+            self.sc.set_array(None)
+            self.sc.set_facecolor([CLUSTER_COLORS[k % len(CLUSTER_COLORS)] if k >= 0 else "#c0c4c9"
+                                   for k in m["cluster"]])
+            for k, g in m[m["cluster"] >= 0].groupby("cluster"):
+                self.labels.append(self.ax.annotate(str(k + 1), (g["x"].median(), g["y"].median()), fontsize=10,
+                                                    weight="bold", ha="center", va="center", color="#222"))
+        elif mode == "day":
+            d = ((m["time"] - m["time"].min()).dt.total_seconds() / 86400).to_numpy()
+            self.sc.set_cmap("viridis")
+            self.sc.set_array(d)
+            self.sc.set_clim(0, max(1.0, float(d.max())))
+        else:
+            col = "score" if mode == "song score" else "vocal"
+            self.sc.set_cmap(mcolors.LinearSegmentedColormap.from_list("s", ["#c9ccd1", "#f0b8bf", "#d1495b"])
+                             if col == "score" else "Blues")
+            self.sc.set_array(m[col].fillna(0).to_numpy())
+            self.sc.set_clim(0, 1)
+        self.info.setText({"day": "Colour: dark = first days, yellow = last days.",
+                           "cluster": "Colour: clusters (islands found automatically), numbered by size."}
+                          .get(mode, "Colour: grey = 0, red = 1.") + " " + HELP)
+        self.mark(self.dlg.keys)
+
+    def mark(self, keys: set):
+        """Circle the dots that are in the list."""
+        if self.marked is not None:
+            self.marked.remove()
+            self.marked = None
+        k = [(p, round(s, 2)) in keys for p, s in zip(self.m["path"], self.m["start"])]
+        sel = self.m[np.array(k, bool)] if len(k) else self.m.iloc[:0]
+        if len(sel):
+            self.marked = self.ax.scatter(sel["x"], sel["y"], s=30, facecolors="none", edgecolors="#111",
+                                          linewidths=0.9)
+        self.canvas.draw_idle()
+
+    def _nearest(self, e) -> int:
+        if e.inaxes is not self.ax or e.x is None:
+            return -1
+        if self.tree is None:
+            self.tree = self._kdtree(self.ax.transData.transform(self.xy))
+        d, i = self.tree.query([e.x, e.y])
+        return int(i) if d <= 6 else -1
+
+    def _motion(self, e):
+        i = self._nearest(e)
+        if i != self.hover_i:
+            self.hover_i = i
+            if i >= 0:
+                self.hover_timer.start(120)
+
+    def _clip(self, i: int) -> Clip:
+        r = self.m.iloc[i]
+        return Clip(r["path"], float(r["start"]), self.win,
+                    f"{r['time']:%Y-%m-%d %H:%M:%S} · song {r['score']:.2f} · "
+                    f"{'cluster ' + str(r['cluster'] + 1) if r['cluster'] >= 0 else 'no cluster'} · "
+                    f"{Path(r['path']).name}", float(r["score"]))
+
+    def _show_hover(self):
+        i = self.hover_i
+        if i < 0:
+            return
+        c = self._clip(i)
+        try:
+            self.prev.setPixmap(spectrogram_pixmap(c.path, c.start, c.start + c.dur, pps=80, height=110))
+            self.prev.set_pos(None)
+            self.prev_txt.setText(c.label)
+        except Exception as err:
+            self.prev_txt.setText(f"cannot read {c.path}: {err}")
+        self.prev_clip = c
+
+    def _lasso(self, verts):
+        if self.toolbar.mode:
+            return
+        from matplotlib.path import Path as MPath
+        v = np.asarray(verts)
+        px = self.ax.transData.transform(v)
+        if len(v) < 3 or np.ptp(px[:, 0]) + np.ptp(px[:, 1]) < 6:  # a click, not a lasso
+            i = self.hover_i
+            if i >= 0:
+                if self.prev_clip is None or self.prev_clip.key != self._clip(i).key:
+                    self._show_hover()
+                self.dlg.play(self._clip(i), self.prev)
+            return
+        inside = np.flatnonzero(MPath(v).contains_points(self.xy))
+        self.add_rows(inside)
+
+    def add_rows(self, idx: np.ndarray):
+        if not len(idx):
+            return
+        n = int(self.n_add.value())
+        if len(idx) > n:  # spread over time
+            idx = idx[np.argsort(self.m["time"].to_numpy()[idx], kind="stable")]
+            idx = idx[np.unique(np.linspace(0, len(idx) - 1, n).round().astype(int))]
+        added = self.dlg.add([self._clip(int(i)) for i in idx])
+        self.info.setText(f"{added} windows added to the list ({len(idx) - added} were in it already).")

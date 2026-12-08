@@ -30,12 +30,11 @@ STATUS_ORDER = [("song", SONG_C), ("calls only", CALL_C), ("no bird sound", SKIP
 
 
 def _threshold(cfg, df: pd.DataFrame) -> float:
-    from chirpwatcher.song import DEFAULT_THRESHOLDS
+    from chirpwatcher.song import default_threshold
     if cfg["song"].get("threshold") is not None:
         return float(cfg["song"]["threshold"])
     tags = " ".join(df["t2_model"].dropna().unique())
-    method = "reference" if "+ref" in tags else ("trained" if "+head" in tags else "zero_shot")
-    return DEFAULT_THRESHOLDS[method]
+    return default_threshold(tags)
 
 CSS = """
 :root { --bg:#fafafa; --fg:#1d1f21; --muted:#6b7177; --card:#fff; --line:#e3e5e8; --accent:#d1495b; }
@@ -142,6 +141,8 @@ REF_BAR = """<div class="refbar"><b>Days</b>
 
 # Fills .dn spans and relabels date axes (layout.meta.dayaxes) by days since day 0. Day 0 and the
 # mode can be changed in the page; they are kept in this browser (localStorage), per bird.
+# Axes in layout.meta.timeaxes are real date-times: zoomed in to less than ~3 days they get
+# time-of-day labels (with the day under the first label and at every midnight).
 DAYS_JS = r"""
 (function () {
   const K = 'chirpwatcher.ref.' + CW_REF.key, MK = 'chirpwatcher.daymode';
@@ -152,24 +153,59 @@ DAYS_JS = r"""
   const dnum = (d, ref) => Math.round((ms(d) - ms(ref)) / 864e5);
   const mon = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
   const dateTxt = d => mon[+d.slice(5, 7) - 1] + ' ' + d.slice(8, 10);
+  const dayTxt = (d, r) => {
+    const useDays = r.date && r.mode !== 'date', n = r.label + ' ' + (r.date ? dnum(d, r.date) : '');
+    return !useDays ? dateTxt(d) : (r.mode === 'days' ? n : dateTxt(d) + '<br>' + n);
+  };
+  // plotly date values are wall-clock times written as if UTC
+  const toMs = v => typeof v === 'number' ? v : Date.parse(String(v).replace(' ', 'T').slice(0, 23) + 'Z');
+  const pad = n => String(n).padStart(2, '0');
+  const iso = t => { const d = new Date(t); return d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-' +
+    pad(d.getUTCDate()) + ' ' + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes()) + ':' + pad(d.getUTCSeconds()); };
+  const STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200].map(s => s * 1e3);
+  const ZOOM = 3.01 * 864e5;
+  function timeTicks(a, b, r) {
+    const step = STEPS.find(s => (b - a) / s <= 9) || STEPS[STEPS.length - 1], vals = [], txt = [];
+    let prev = null;
+    for (let t = Math.ceil(a / step) * step; t <= b; t += step) {
+      const s = iso(t), d = s.slice(0, 10), hm = step < 6e4 ? s.slice(11, 19) : s.slice(11, 16);
+      vals.push(s); txt.push(d !== prev ? hm + '<br>' + dayTxt(d, r) : hm); prev = d;
+    }
+    return [vals, txt];
+  }
+  function relabel(gd, r) {
+    const L = gd.layout, axes = L && L.meta && L.meta.dayaxes;
+    if (!axes) return;
+    const timeAx = L.meta.timeaxes || [], upd = {};
+    gd._cwDays = gd._cwDays || {};
+    axes.forEach(ax => {
+      const A = L[ax] || {};
+      if (!gd._cwDays[ax]) { if (!A.tickvals) return; gd._cwDays[ax] = A.tickvals.slice(); }
+      const rg = A.range && A.range.map(toMs);
+      if (timeAx.includes(ax) && rg && rg[1] - rg[0] < ZOOM) {
+        const [v, t] = timeTicks(rg[0], rg[1], r);
+        upd[ax + '.tickvals'] = v; upd[ax + '.ticktext'] = t;
+      } else {
+        const v = gd._cwDays[ax];
+        upd[ax + '.tickvals'] = v; upd[ax + '.ticktext'] = v.map(x => dayTxt(String(x).slice(0, 10), r));
+      }
+    });
+    gd._cwBusy = true;
+    Plotly.relayout(gd, upd).finally(() => { gd._cwBusy = false; });
+  }
   function apply() {
-    const r = get(), useDays = r.date && r.mode !== 'date';
+    const r = get();
     document.querySelectorAll('.dn').forEach(e => {
       e.textContent = r.date ? ' (' + r.label + ' ' + dnum(e.dataset.d, r.date) + ')' : '';
     });
     document.querySelectorAll('.js-plotly-plot').forEach(gd => {
-      const axes = gd.layout && gd.layout.meta && gd.layout.meta.dayaxes;
-      if (!axes) return;
-      const upd = {};
-      axes.forEach(ax => {
-        const vals = (gd.layout[ax] || {}).tickvals;
-        if (!vals) return;
-        upd[ax + '.ticktext'] = vals.map(v => {
-          const d = String(v).slice(0, 10), n = r.label + ' ' + (r.date ? dnum(d, r.date) : '');
-          return !useDays ? dateTxt(d) : (r.mode === 'days' ? n : dateTxt(d) + '<br>' + n);
+      relabel(gd, r);
+      if (!gd._cwZoom && gd.on && gd.layout && gd.layout.meta && gd.layout.meta.timeaxes) {
+        gd._cwZoom = true;
+        gd.on('plotly_relayout', ev => {
+          if (!gd._cwBusy && Object.keys(ev || {}).some(k => /range/.test(k))) relabel(gd, get());
         });
-      });
-      Plotly.relayout(gd, upd);
+      }
     });
     document.querySelectorAll('input[name=cwmode]').forEach(i => { i.checked = i.value === r.mode; });
     const ri = document.getElementById('cwref'), li = document.getElementById('cwlabel');
@@ -193,6 +229,7 @@ DAYS_JS = r"""
   if (document.readyState === 'complete') apply(); else window.addEventListener('load', apply);
 })();
 """
+
 
 # ------------------------------------------------ spectrograms in the page --
 # The page reads the recordings itself (from where they were analysed when the browser allows
@@ -916,11 +953,13 @@ SPEC_JS = r"""
     }
     return boutsOf.get(i) || [];
   };
-  const norm = cd => typeof cd === 'number' ? [cd, -1, -1] : (cd && cd.length === 3 ? [Math.round(cd[0]), +cd[1], +cd[2]] : null);
+  const norm = cd => typeof cd === 'number' ? [cd, -1, -1, 0]
+    : (cd && cd.length >= 3 ? [Math.round(cd[0]), +cd[1], +cd[2], +(cd[3] || 0)] : null);
   const span = (cd, bouts, au) => cd[1] >= 0 ? [cd[1], cd[2]] : (bouts.length ? bouts[0] : [0, Math.min(au.dur, 5)]);
   function head(cd, bouts, au) {
     const n = bouts.length, [a] = span(cd, bouts, au), k = bouts.findIndex(b => Math.abs(b[0] - a) < 1e-3);
-    const what = cd[1] >= 0 ? (n > 1 ? `bout ${k + 1} of ${n}` : 'the only bout') +
+    const what = cd[3] === 1 ? `window ${cd[1].toFixed(1)}&ndash;${cd[2].toFixed(1)} s` + (n ? ` (${n} song bout${n === 1 ? '' : 's'} in the file)` : '')
+      : cd[1] >= 0 ? (n > 1 ? `bout ${k + 1} of ${n}` : 'the only bout') +
       ` (${(cd[2] - cd[1]).toFixed(1)} s at ${cd[1].toFixed(1)} s)` : `${n} song bout${n === 1 ? '' : 's'}`;
     return `${what} &middot; ${esc(au.file.name)} (${au.dur.toFixed(0)} s)`;
   }
@@ -1216,8 +1255,8 @@ def _zero_shot_note(model_tags: str) -> str:
         return ""
     return ('<div class="warn"><b>"Song" here is Perch&#39;s zero-shot species score:</b> it counts any '
             "vocalisation of the species, calls included (for finches it scores calls higher than song). "
-            "For real song detection make starter reference clips for each bird (GUI: the bird&#39;s Song "
-            'reference tab, or <code>chirpwatcher starter-reference</code>).</div>')
+            "For real song detection give the bird song examples: starter clips from its own recordings, "
+            "or songs in the species library (GUI: the bird&#39;s Song reference tab).</div>")
 
 
 EXAMPLES_NOTE = ("Each row is the whole file (0&ndash;12 kHz; scroll sideways). Every song bout found in it is "
@@ -1278,7 +1317,7 @@ def daily_page(df_day: pd.DataFrame, bouts_day: pd.DataFrame, day: dt.date, days
     fig.update_layout(barmode="stack", height=640, bargap=0.05,
                       title="Activity through the day", legend=dict(orientation="h", y=-0.08),
                       updatemenus=[_bin_menu("xbins.size", x=1.0, y=1.02) | {"xanchor": "right"}])
-    fig.update_xaxes(range=[t0, t0 + pd.Timedelta(days=1)], tickformat="%H:%M", dtick=7200000)
+    fig.update_xaxes(**_tod_axis(t0))
     fig.update_yaxes(rangemode="tozero")
     parts.append(_fig_html(fig, top=95))
 
@@ -1294,7 +1333,7 @@ def daily_page(df_day: pd.DataFrame, bouts_day: pd.DataFrame, day: dt.date, days
     thr = _threshold(cfg, df_day)
     fig.add_hline(y=thr, line_dash="dot", annotation_text=f"threshold {thr}")
     fig.update_layout(title="Max song score per file", height=320, yaxis=dict(range=[-0.02, 1.02], title="score"),
-                      xaxis=dict(range=[t0, t0 + pd.Timedelta(days=1)], tickformat="%H:%M", dtick=7200000))
+                      xaxis=_tod_axis(t0))
     parts.append(_fig_html(fig))
 
     # Song examples spread over the day.
@@ -1373,6 +1412,13 @@ def _heatmap(d: pd.DataFrame, b: pd.DataFrame, days: list, shift: int, title: st
                       yaxis=dict(type="date", range=[y0, y1], tickformat="%H:%M", dtick=7200000,
                                  title="time of day"))
     return _fig_html(fig, top=95)
+
+
+def _tod_axis(t0) -> dict:
+    """One day of wall-clock time; seconds appear when zoomed in to under a few minutes."""
+    return dict(range=[t0, t0 + pd.Timedelta(days=1)], tickformat="%H:%M",
+                tickformatstops=[dict(dtickrange=[None, 60000], value="%H:%M:%S"),
+                                 dict(dtickrange=[60000, None], value="%H:%M")])
 
 
 def _day_range(days: list) -> list:
@@ -1510,7 +1556,7 @@ def _score_plot(df: pd.DataFrame, b: pd.DataFrame, days: list, thr: float, fidx:
     note = f"<br><sup>per file: only the {MAX_FILE_DOTS:,} best-scoring non-song files</sup>" if cut else ""
     fig.update_layout(title=dict(text=f"Song score over time (dashed line: threshold {thr:g}){note}", y=0.985),
                       height=420, updatemenus=menus, showlegend=False,
-                      xaxis=_day_axis(x0, x1, len(days)), meta=dict(dayaxes=["xaxis"]),
+                      xaxis=_day_axis(x0, x1, len(days)), meta=dict(dayaxes=["xaxis"], timeaxes=["xaxis"]),
                       yaxis=dict(range=[lo - 0.02, hi + 0.02], title="song score"),
                       shapes=[dict(type="line", xref="paper", x0=0, x1=1, y0=thr, y1=thr,
                                    line=dict(color=SONG_C, width=1, dash="dash"))])
@@ -1518,19 +1564,26 @@ def _score_plot(df: pd.DataFrame, b: pd.DataFrame, days: list, thr: float, fidx:
 
 
 SPEC_BAR = ('<div class="refbar" id="cwspec"><label><input type="checkbox"> Show spectrograms</label>'
-            '<span class="note">pointer on a dot of the raster or score plot: its spectrogram; click: open and '
+            '<span class="note">pointer on a dot of {where}: its spectrogram; click: open and '
             'play it</span><span class="cwdir" hidden>&middot; recordings: <b class="cwname"></b> '
             '<button type="button" class="cwpick">allow folder&hellip;</button></span>'
             '<span class="note msg"></span></div>')
 
 
+def _overview_paths(df: pd.DataFrame, bouts: pd.DataFrame) -> set:
+    """Recordings the overview's plots and examples point at."""
+    _, sf_song, sf_other, _ = _score_files(df)
+    return (set(df.loc[df["status"] == "song", "path"]) | set(bouts["path"]) | set(sf_song["path"])
+            | set(sf_other["path"]) | set(best_per_day(bouts, 60)["path"]))
+
+
 def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, reports_dir: Path,
-                  ref: dict | None = None) -> str:
+                  ref: dict | None = None, fidx: dict | None = None, has_map: bool = False) -> str:
     sources = sorted(df["source"].astype(str).unique())
     song = df[df["status"] == "song"]
     days = sorted(df["day"].unique())
     shift = int(cfg["report"]["day_start_hour"])
-    nav = _station_link(cfg)
+    nav = _station_link(cfg) + ('<a href="map.html">Sound map</a>' if has_map else "")
     parts = [f"<nav>{nav}</nav>" if nav else "", f"<h1>{_title_name(cfg)}ChirpWatcher overview</h1>",
              f'<div class="sub">{days[0]} &ndash; {days[-1]} &middot; {len(days)} days &middot; '
              f"{html.escape(', '.join(sources))} &middot; generated {dt.datetime.now():%Y-%m-%d %H:%M} "
@@ -1573,10 +1626,9 @@ def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, r
         bs = bouts[bouts["source"].astype(str) == src]
         parts.append(_heatmap(d, bs, days, shift, f"{src}: activity by day and time of day"))
     ex = best_per_day(bouts, 60)
-    _, sf_song, sf_other, _ = _score_files(df)
-    plotted = set(song["path"]) | set(bouts["path"]) | set(sf_song["path"]) | set(sf_other["path"]) | set(ex["path"])
-    fidx = write_recordings(reports_dir, sorted(plotted), cfg["watch"]["roots"])
-    parts.append(SPEC_BAR)
+    if fidx is None:
+        fidx = write_recordings(reports_dir, sorted(_overview_paths(df, bouts)), cfg["watch"]["roots"])
+    parts.append(SPEC_BAR.format(where="the raster or score plot"))
     parts.append(_raster(song, bouts, days, shift, fidx))
     parts.append(_score_plot(df, bouts, days, _threshold(cfg, df), fidx))
 
@@ -1590,6 +1642,95 @@ def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, r
     parts.append("<h2>Days</h2>" + _summary_table(df, link_days=True))
     parts.append(BOUT_NOTE.format(gap=cfg["song"]["bout_gap_seconds"]))
     return _page("ChirpWatcher overview", "".join(parts), ref=ref, bird=cfg.bird)
+
+
+# --------------------------------------------------------------- sound map --
+CLUSTER_COLORS = ["#4e79a7", "#f28e2b", "#59a14f", "#e15759", "#76b7b2", "#edc948", "#b07aa1", "#ff9da7",
+                  "#9c755f", "#2f4b7c", "#a05195", "#665191", "#d45087", "#003f5c", "#7a5195", "#ffa600"]
+
+
+def _cluster_name(c: int) -> str:
+    return f"cluster {c + 1}" if c >= 0 else "between clusters"
+
+
+def map_page(m: pd.DataFrame, cfg, thr: float, fidx: dict, ref: dict | None = None) -> str:
+    """Every sampled window as a dot, placed by similarity; colour switchable; one trace per cluster
+    (click the legend to hide or isolate clusters)."""
+    meta = m.attrs.get("meta", {})
+    win = float(meta.get("window", cfg["perch"]["window_seconds"]))
+    days = sorted(m["time"].dt.date.unique())
+    d0 = pd.Timestamp(days[0])
+    m = m.assign(dayn=((m["time"] - d0) / pd.Timedelta(days=1)).astype(np.float32))
+    groups = [(c, g) for c, g in m.groupby("cluster")]
+    groups = [x for x in groups if x[0] >= 0] + [x for x in groups if x[0] < 0]
+    fig = go.Figure()
+    for c, g in groups:
+        idx = np.array([fidx[p] for p in g["path"]], np.float64)
+        cd = np.column_stack([idx, g["start"].to_numpy(np.float64), g["start"].to_numpy(np.float64) + win,
+                              np.ones(len(g))])
+        text = [f"{t:%Y-%m-%d %H:%M:%S} · song {s:.2f} · bird sound {v:.2f} · {_cluster_name(c)}"
+                for t, s, v in zip(g["time"], g["score"].fillna(np.nan), g["vocal"].fillna(np.nan))]
+        fig.add_scattergl(x=g["x"].to_numpy(np.float32), y=g["y"].to_numpy(np.float32), mode="markers",
+                          name=_cluster_name(c), customdata=cd, text=text, hovertemplate="%{text}<extra></extra>",
+                          marker=dict(size=4, opacity=0.6, color=g["score"].to_numpy(np.float32),
+                                      coloraxis="coloraxis", line=dict(width=0)))
+    score_scale = [[0, "#c9ccd1"], [0.5, "#f0b8bf"], [1, SONG_C]]
+    def colour(col, scale, lo, hi, title):
+        return dict(method="update", label=title,
+                    args=[{"marker.color": [g[col].to_numpy(np.float32).tolist() for _, g in groups]},
+                          {"coloraxis": dict(colorscale=scale, cmin=lo, cmax=hi, showscale=True,
+                                             colorbar=dict(title=title, thickness=12))}])
+    tick_days = days[::max(1, len(days) // 8)]
+    day_btn = colour("dayn", "Viridis", 0, max(1.0, float(m["dayn"].max())), "day")
+    day_btn["args"][1]["coloraxis"]["colorbar"].update(
+        tickvals=[(pd.Timestamp(d) - d0).days + 0.5 for d in tick_days], ticktext=[f"{d:%b %d}" for d in tick_days])
+    cl_btn = dict(method="update", label="cluster",
+                  args=[{"marker.color": [CLUSTER_COLORS[c % len(CLUSTER_COLORS)] if c >= 0 else "#b8bcc2"
+                                          for c, _ in groups]},
+                        {"coloraxis.showscale": False}])
+    song_btn = dict(method="update", label=f"song (score ≥ {thr:g})",
+                    args=[{"marker.color": [[SONG_C if s >= thr else "#b8bcc2" for s in g["score"].fillna(-1)]
+                                            for _, g in groups]},
+                          {"coloraxis.showscale": False}])
+    buttons = [colour("score", score_scale, 0, 1, "song score"), song_btn,
+               colour("vocal", "Blues", 0, 1, "bird-sound score"), day_btn, cl_btn]
+    menus = [dict(type="buttons", direction="right", x=0, y=1.01, xanchor="left", yanchor="bottom", showactive=True,
+                  active=0, pad=dict(r=2, t=2), font=dict(size=11), buttons=buttons)]
+    fig.update_layout(height=780, updatemenus=menus,
+                      legend=dict(itemsizing="constant", font=dict(size=11), orientation="h", y=-0.02, x=0),
+                      coloraxis=dict(colorscale=score_scale, cmin=0, cmax=1,
+                                     colorbar=dict(title="song score", thickness=12)),
+                      xaxis=dict(showticklabels=False, title="", zeroline=False),
+                      yaxis=dict(showticklabels=False, title="", zeroline=False, scaleanchor="x"),
+                      dragmode="zoom")
+
+    rows = []
+    for c, g in groups:
+        sc = g["score"]
+        rows.append(f'<tr><td class="l">{_cluster_name(c)}</td><td>{len(g):,}</td>'
+                    f"<td>{100 * (sc >= thr).mean():.0f}%</td><td>{sc.median():.2f}</td>"
+                    f"<td>{g['vocal'].median():.2f}</td><td>{g['sound_sec'].median():.1f}</td>"
+                    f"<td>{g['time'].min():%b %d} &ndash; {g['time'].max():%b %d}</td></tr>")
+    table = ('<h2>Clusters</h2><p class="note">Islands found automatically on the map. A cluster that is '
+             "mostly song is the bird&#39;s song; others are usually call types, cage noise or silence. "
+             "Listen to a few dots of each before trusting a label.</p>"
+             '<div class="tbl"><table><thead><tr><th class="l">cluster</th><th>windows</th><th>song windows</th>'
+             "<th>median song score</th><th>median bird-sound score</th><th>median sound (s)</th><th>days</th>"
+             f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>")
+    sub = (f'{len(m):,} windows ({win:g} s) with sound, of {meta.get("n_candidates", len(m)):,}, sampled evenly over '
+           f'{len(days)} days &middot; map built {html.escape(str(meta.get("built", "?")))} &middot; '
+           f"rebuilt when the data grows by {100 * float(cfg['map']['rebuild_growth']):.0f}% "
+           "(or GUI: Tools &gt; Rebuild sound map)")
+    parts = [f'<nav>{_station_link(cfg)}<a href="index.html">Overview</a></nav>',
+             f"<h1>{_title_name(cfg)}Sound map</h1>", f'<div class="sub">{sub}</div>',
+             '<p class="note">Each dot is one window of a recording, placed by how it sounds to Perch (UMAP of '
+             "its embedding): similar sounds land close together, so song, each call type and noise form "
+             "separate islands. Distances between islands mean little. Colour by song score, day (song "
+             "development), or cluster; click a legend entry to hide a cluster, double-click to show only it. "
+             "To use dots as song reference: GUI, the bird&#39;s Song reference tab, "
+             "<i>Choose clips&hellip;</i>.</p>",
+             SPEC_BAR.format(where="the map"), _fig_html(fig, top=60), table]
+    return _page("ChirpWatcher sound map", "".join(parts), ref=ref, bird=cfg.bird)
 
 
 # ------------------------------------------------------------------ write --
@@ -1620,5 +1761,26 @@ def write_reports(cfg, store, only_days: set | None = None, overview: bool = Tru
         page = daily_page(df[df["day"] == day], bouts[bouts["day"] == day], day, days, cfg, tags, out, ref)
         (out / f"{day}.html").write_text(page, encoding="utf-8")
     if overview or not (out / "index.html").exists():
-        (out / "index.html").write_text(overview_page(df, bouts, cfg, tags, out, ref), encoding="utf-8")
+        m = _sound_map(cfg, store)
+        paths = _overview_paths(df, bouts) | (set(m["path"]) if m is not None else set())
+        fidx = write_recordings(out, sorted(paths), cfg["watch"]["roots"])
+        if m is not None:
+            (out / "map.html").write_text(map_page(m, cfg, _threshold(cfg, df), fidx, ref), encoding="utf-8")
+        (out / "index.html").write_text(overview_page(df, bouts, cfg, tags, out, ref, fidx, has_map=m is not None),
+                                        encoding="utf-8")
     return out
+
+
+def _sound_map(cfg, store) -> pd.DataFrame | None:
+    """The sound map (rebuilt first when the data has grown enough), or None."""
+    if not cfg["map"].get("enabled", True):
+        return None
+    from chirpwatcher import embedmap
+    try:
+        if embedmap.needs_build(cfg, store):
+            embedmap.build(cfg, store)
+        m = embedmap.load(cfg, store)
+    except Exception as err:  # a map problem must not cost the reports
+        print(f"[map] not updated: {type(err).__name__}: {err}")
+        return None
+    return m if m is not None and len(m) else None

@@ -56,9 +56,25 @@ HTML reports, which it opens in your browser).
   * *Settings*: folder(s), species, on/off, output folder, then every other setting with an
     "override" tick box; unticked rows show (greyed) the value inherited from the defaults.
   * *Filenames*: how the newest files are parsed with this bird's (even unsaved) settings.
-  * *Song reference*: reference folders, threshold, re-score / re-flag, and the starter-clip
-    steps (make, open, "use as reference").
-  * *Tools*: analyse now, rewrite reports, re-run Perch, label/train.
+  * *Song reference*: what the bird is scored against now (its own songs, the species
+    library, or Perch's species score), reference folders, threshold, re-score / re-flag,
+    the species library, the starter-clip steps, and **Choose clips…** (below).
+  * *Tools*: analyse now, rewrite reports, re-run Perch, rebuild the sound map, label/train.
+
+**Choose clips…** (Song reference tab) is where song examples are picked, without another
+program. On the right, a list of clips, each with its spectrogram and a tick box: click a
+clip to hear it (a line follows the sound; arrow keys move, space ticks/unticks). Load the
+starter clips, the bird's current reference or the species library into it. On the left, the
+bird's **sound map** (below): point at a dot to see its spectrogram, click to hear it, draw
+around dots to add them to the list (up to N, spread over the days), or add N windows of a
+cluster. Then untick what is not song and
+
+* **Save ticked as this bird's song reference**: written to `<bird output>/song_reference/`
+  (5 s WAV clips; added to or replacing what is there) and set as the bird's reference;
+  it offers to re-score.
+* **Add ticked to the species library**: shared by every bird of the species (below).
+* **Move unticked out of the folder**: when the list was loaded from a folder; the clips go
+  to a `_removed_clips` folder next to it, not to the bin.
 
 The watcher runs as its own background process: closing the GUI does not stop it, and
 reopening the GUI picks it up again (via `status.json` and `watcher.lock` in the station's
@@ -75,6 +91,8 @@ chirpwatcher report                      # rewrite reports from the databases
 chirpwatcher rescore --bird ZF_26251     # re-score song from stored embeddings after changing references
 chirpwatcher bouts --bird ZF_26251       # re-cut song bouts (after changing song.bout_* settings)
 chirpwatcher starter-reference --bird NG_152   # clips to review for a bird without reference songs
+chirpwatcher map --bird NG_152           # rebuild the sound map now (it also rebuilds itself as data grows)
+chirpwatcher species                     # the species song libraries and how many songs each has
 chirpwatcher setup-gpu                   # run Perch on the NVIDIA GPU (through WSL2): check, install, test
 chirpwatcher benchmark                   # how fast is Perch on this PC?
 ```
@@ -217,6 +235,23 @@ Every analysed window gets two scores:
   * **zero_shot**: the vocal score used as the song score. Not a song detector (for zebra and
     Bengalese finches it scores calls higher than song); only a fallback.
 
+### Species song libraries
+
+Every species has a song library shared by all its birds:
+`<station output folder>/species_songs/<species>/` (e.g. `species_songs/zebra finch/`;
+another place: `song.reference.species_dir`). It is created empty, with a README. Put song
+examples of the species in it: from the GUI's **Choose clips…** ("Add ticked to the species
+library"), or copy WAV/FLAC files (or archives) into it. Then
+
+* a bird **without its own reference** is scored against the library instead of Perch's
+  species score (`song.method: auto`; model tag `+ref:species`). Another bird's song
+  scores lower than the bird's own, so the default threshold is then 0.4 (see "What to
+  expect" below). Re-score the birds after changing the library; the watcher picks up the
+  change for new files within a minute;
+* starter clips for a new bird are seeded from the library (as with `--like`);
+* a bird with its own reference ignores the library. `song.reference.use_species: false`
+  turns the library off.
+
 ### A bird whose songs you do not have yet
 
 ```powershell
@@ -226,13 +261,14 @@ chirpwatcher starter-reference --bird NG_152 --like path/to/one_song.wav
 
 This picks the bird's own most song-like 5 s clips from what has already been analysed
 and writes them to `<bird output>/starter_reference/<bird>/` (GUI: the bird's Song
-reference tab). Listen to them, delete anything that is not song, make the folder the
-bird's reference (GUI: "Use starter clips as reference"; CLI:
-`chirpwatcher edit-bird NG_152 --reference <folder>`) and run `chirpwatcher rescore
---bird NG_152` (seconds). With a single-bird config, point `song.reference.by_source` at the
+reference tab). Check them in the GUI ("2. Choose the song clips…": untick what is not song,
+save as the bird's reference, re-score), or by hand: listen, delete anything that is not
+song, make the folder the bird's reference (`chirpwatcher edit-bird NG_152 --reference
+<folder>`) and run `chirpwatcher rescore --bird NG_152` (seconds). With a single-bird config, point `song.reference.by_source` at the
 folder instead. Nothing
 is scored with these clips until you do. By default it seeds from the windows with the most
-bird sound; with `--like` it seeds from windows similar to example recordings you give.
+bird sound; with `--like` (or when the species library has songs) it seeds from windows
+similar to those examples.
 
 What to expect, from a test on 2 zebra finches, 2 Bengalese finches and 2 nightingales:
 
@@ -285,8 +321,20 @@ the same by hand).
   **raster** with one dot per bout (size = bout length) or per song file, time of day going
   up and dots spread sideways by density so busy hours are readable; a **song score** plot
   (score against date and time, one dot per bout or per file, song and not song, with the
-  threshold line: shows near misses and how the detector behaves over the days); and one
-  spectrogram example per day (the best-scored bout), each with a player.
+  threshold line: shows near misses and how the detector behaves over the days; zoomed in
+  to under three days its axis shows the time of day); and one spectrogram example per day
+  (the best-scored bout), each with a player.
+* **Sound map** (`reports/map.html`, linked from the overview): the bird's analysed 5 s
+  windows (with sound) as dots placed by how they sound to Perch (UMAP of the embeddings):
+  song, each call type and noise form separate islands. Colour by song score, song/not
+  song, bird-sound score, day (song development) or cluster (islands found automatically,
+  HDBSCAN); click legend entries to hide or isolate clusters. A table gives each cluster's
+  share of song windows. Dots show spectrograms and play like the other plots. The map is
+  a sample of at most `map.max_points` (15,000) windows spread evenly over the days, cached
+  in `<bird output>/models/embedding_map.npz` and rebuilt with the overview report when the
+  windows with sound have grown by 25% (about 15 s for 15,000 windows), or with
+  `chirpwatcher map`. Scores are not part of the cache, so re-scoring recolours it without
+  a rebuild. `map.enabled: false` turns it off.
 * **Per day** (`reports/YYYY-MM-DD.html`): song time, bouts and files through the day
   (bin size buttons), max song score per file, eight spectrogram examples spread over the
   day, and the files with the most song.
@@ -313,7 +361,7 @@ files (by a path relative to the reports folder), so they play only on a PC that
 recordings.
 
 **Spectrogram of any dot.** Tick "Show spectrograms" above the raster (off by default):
-with the pointer on a dot of the raster or the song score plot, a pop-up shows that bout's
+with the pointer on a dot of the raster, the song score plot or the sound map, a pop-up shows that bout's
 (or file's) spectrogram; click the dot to open the whole file with a player, the bouts
 shaded and a line following the sound (click the spectrogram to play from there; Esc
 closes). The page does this by itself, no extra program: it reads the WAV files it needs
