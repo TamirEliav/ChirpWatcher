@@ -1171,16 +1171,47 @@ SPEC_JS = r"""
   const SYL = 2, sylInfo = cd => (window.CW_SYL || {})[cd[6]] || {name: '?', color: '#d1495b'};
   // Strips above and below a spectrogram (nothing drawn over it): the syllable in its type's
   // colour, its bout as a thin grey line.
+  // Every syllable of each bout, from the syllable map's dots: "file|bout onset" -> [[on, off, type], ...]
+  let sylOf = null;
+  const rowsOf = t => {
+    const raw = t.customdata && (t.customdata._inputArray || t.customdata);
+    if (!raw || !raw.length) return [];
+    if (typeof raw[0] === 'object') return raw;
+    const m = +String(t.customdata.shape || '').split(',')[1] || 0;
+    return m ? Array.from({length: raw.length / m}, (_, i) => raw.slice(i * m, i * m + m)) : [];
+  };
+  const boutKey = (f, on) => Math.round(f) + '|' + (+on).toFixed(3);
+  const boutSyllables = cd => {
+    if (!sylOf) {
+      sylOf = new Map();
+      document.querySelectorAll('.js-plotly-plot').forEach(gd => (gd.data || []).forEach(t => {
+        for (const r of rowsOf(t)) {
+          if (r.length < 7 || +r[3] !== SYL) continue;
+          const k = boutKey(r[0], r[4]), l = sylOf.get(k) || [];
+          l.push([+r[1], +r[2], +r[6]]); sylOf.set(k, l);
+        }
+      }));
+    }
+    return sylOf.get(boutKey(cd[0], cd[4])) || [];
+  };
+  // Strips above and below a spectrogram (nothing drawn over it): every syllable of the bout as a
+  // thin bar in its type's colour, this one as a thick bar; the bout as a faint line at the edge.
   function marked(c, a, pps, cd) {
-    const S = 6, o = document.createElement('canvas');
+    const S = 7, o = document.createElement('canvas');
     o.width = c.width; o.height = c.height + 2 * S; o.style.background = 'transparent';
-    const g = o.getContext('2d'), x = t => (t - a) * pps;
+    const g = o.getContext('2d'), x = t => (t - a) * pps, B = o.height;
     g.fillStyle = '#fff'; g.fillRect(0, S, c.width, c.height); g.drawImage(c, 0, S);
-    g.fillStyle = 'rgba(128,128,128,.8)';
-    g.fillRect(x(cd[4]), S / 2, (cd[5] - cd[4]) * pps, 1); g.fillRect(x(cd[4]), o.height - S / 2 - 1, (cd[5] - cd[4]) * pps, 1);
+    g.fillStyle = 'rgba(128,128,128,.6)';
+    g.fillRect(x(cd[4]), 0, (cd[5] - cd[4]) * pps, 1); g.fillRect(x(cd[4]), B - 1, (cd[5] - cd[4]) * pps, 1);
+    for (const [on, off, ty] of boutSyllables(cd)) {
+      if (Math.abs(on - cd[1]) < 1e-4) continue;
+      g.fillStyle = ((window.CW_SYL || {})[ty] || {}).color || '#b8bcc2';
+      const w = Math.max(1, (off - on) * pps);
+      g.fillRect(x(on), S - 3, w, 2); g.fillRect(x(on), B - S + 1, w, 2);
+    }
     g.fillStyle = sylInfo(cd).color;
     const w = Math.max(3, (cd[2] - cd[1]) * pps);
-    g.fillRect(x(cd[1]), 0, w, S - 1); g.fillRect(x(cd[1]), o.height - S + 1, w, S - 1);
+    g.fillRect(x(cd[1]), 1, w, S - 1); g.fillRect(x(cd[1]), B - S, w, S - 1);
     return o;
   }
   const span = (cd, bouts, au) => cd[1] >= 0 ? [cd[1], cd[2]] : (bouts.length ? bouts[0] : [0, Math.min(au.dur, 5)]);
@@ -1293,8 +1324,9 @@ SPEC_JS = r"""
       '<button type="button" data-k="b">&#9654; whole bout <kbd>B</kbd></button> <label>speed <select>' +
       [1, 0.5, 0.25].map(v => `<option value="${v}"${v === rate ? ' selected' : ''}>${v === 1 ? '1&times;' : v === 0.5 ?
         '&frac12;&times; (an octave lower)' : '&frac14;&times; (two octaves lower)'}</option>`).join('') +
-      '</select></label> <span class="note">the syllable plays first; &#9654; below then plays on from the start of ' +
-      'the bout; click the spectrogram to play from any point</span></div>' : '';
+      '</select></label> <span class="note">the syllable plays first; &#9654; below plays on from there; click the ' +
+      'spectrogram to play from any point. Bars above and below: this syllable (thick) and the others of the bout, ' +
+      'in their types&#39; colours</span></div>' : '';
     body.innerHTML = `<div class="ex" data-a="${a}" data-on="${on}" data-pps="${pps}"${syl ? ' data-pre="0.02"' : ''}>` +
       `<div class="exh">${head(cd, bouts, au)}</div>${ctl}<div class="exs"><div class="exw" style="width:${w}px">` +
       `${marks}${frame}<div class="exp" style="left:${px(on)}px"></div>` +
@@ -1307,24 +1339,38 @@ SPEC_JS = r"""
     wr.insertBefore(c, wr.firstChild);
     window.cwInitEx(ex);
     if (!syl) { au2.play().catch(() => {}); return; }
-    // syllable: play just it, then leave the player at the start of the bout
+    // Syllable: S plays just it (also on opening), B the whole bout; the player's own play button and
+    // a click on the spectrogram play on from there, without stopping. After S the playhead goes back
+    // to the syllable's start, so play continues from the syllable.
     const setRate = v => { rate = v; au2.playbackRate = v; au2.preservesPitch = au2.mozPreservesPitch = au2.webkitPreservesPitch = false; };
     setRate(rate);
-    let stopAt = null, after = null, fromBout = false;  // fromBout: the next plain play starts at the bout
-    const watch = () => {
-      if (stopAt === null) return;
-      if (au2.currentTime >= stopAt) { au2.pause(); stopAt = null; const f = after; after = null; if (f) f(); }
-      else if (!au2.paused) requestAnimationFrame(watch);
+    let stopAt = null, back = null, timer = 0, raf = 0, since = 0;
+    const s0 = Math.max(0, cd[1] - 0.02);
+    // Stop at stopAt: checked on every frame while visible, by a timer aimed at it (also in a background
+    // tab, where frames stop) and on timeupdate.
+    const check = () => {
+      clearTimeout(timer); cancelAnimationFrame(raf);
+      if (stopAt === null || au2.paused) return;
+      const left = stopAt - au2.currentTime;
+      if (left <= 0.004) {
+        au2.pause(); stopAt = null;
+        if (back !== null) { au2.currentTime = back; ex.cwSeek(back); back = null; }  // (cwSeek alone skips small moves)
+        return;
+      }
+      timer = setTimeout(check, Math.max(4, Math.min(250, 1000 * left / (au2.playbackRate || 1) - 8)));
+      raf = requestAnimationFrame(check);
     };
-    const part = (s, e, then) => {
-      fromBout = false; stopAt = e; after = then || null; ex.cwPlay(Math.max(0, s)); requestAnimationFrame(watch);
+    const part = (s, e, ret) => {
+      since = performance.now(); stopAt = e; back = ret; au2.currentTime = Math.max(0, s); ex.cwPlay(Math.max(0, s)); check();
     };
-    const sylPlay = () => part(cd[1] - 0.02, cd[2] + 0.02, () => { fromBout = true; });  // the view stays on the syllable
-    const boutPlay = () => part(cd[4] - 0.05, cd[5] + 0.05);
-    wr.addEventListener('click', () => { stopAt = null; fromBout = false; });  // from a point: play on
-    au2.addEventListener('play', () => {
-      if (fromBout && stopAt === null) { fromBout = false; ex.cwSeek(Math.max(0, cd[4] - 0.05)); }
-      requestAnimationFrame(watch);
+    const sylPlay = () => part(s0, cd[2] + 0.02, s0);
+    const boutPlay = () => part(cd[4] - 0.05, cd[5] + 0.05, null);
+    const free = () => { stopAt = null; back = null; clearTimeout(timer); cancelAnimationFrame(raf); };
+    wr.addEventListener('click', free);  // from a point: play on
+    ['playing', 'seeked', 'timeupdate', 'ratechange'].forEach(n => au2.addEventListener(n, check));
+    // paused by the user in the middle of S / B: play then goes on freely (a pause from before S / B is not that)
+    au2.addEventListener('pause', e => {
+      if (stopAt !== null && e.timeStamp > since && au2.currentTime < stopAt - 0.004) free();
     });
     ex.querySelector('[data-k=s]').addEventListener('click', sylPlay);
     ex.querySelector('[data-k=b]').addEventListener('click', boutPlay);
@@ -1333,6 +1379,9 @@ SPEC_JS = r"""
       if (e.target && /^(SELECT|INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
       if (e.key === 's' || e.key === 'S') { e.preventDefault(); sylPlay(); }
       else if (e.key === 'b' || e.key === 'B') { e.preventDefault(); boutPlay(); }
+      else if (e.key === ' ' && !(e.target && e.target.tagName === 'BUTTON')) {  // space: play on / pause
+        e.preventDefault(); if (au2.paused) { free(); au2.play(); } else au2.pause();
+      }
     };
     sylPlay();
   }

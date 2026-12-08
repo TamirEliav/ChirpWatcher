@@ -478,12 +478,14 @@ off with `development.enabled: false`, GUI: Settings, *Song development*):
   the syllable map (colour by type, day or duration), the share of each type per day, each
   type's duration and mean frequency over the days, and a table with each type's average
   spectrogram.
-  * Pointing at a dot shows the syllable zoomed in, marked by bars in its type's colour
-    above and below the spectrogram (nothing drawn over it), its bout by a thin grey line.
-  * Clicking a dot opens the player on the bout: it plays just the syllable, then ▶ plays on
-    from the start of the bout; **S** / **B** (or the buttons) play the syllable or the whole
-    bout again, clicking the spectrogram plays from that point, and *speed* slows it down to
-    ½ or ¼ (an octave or two lower, as on a slowed tape).
+  * Pointing at a dot shows the syllable zoomed in. Bars above and below the spectrogram
+    (nothing is drawn over it) mark this syllable (thick, in its type's colour) and the
+    bout's other syllables (thin, each in its own type's colour).
+  * Clicking a dot opens the player on the bout: it plays just the syllable and goes back to
+    its start; the player's ▶ (or space) then plays on from there without stopping. **S** /
+    **B** (or the buttons) play the syllable or the whole bout, clicking the spectrogram plays
+    from that point, and *speed* slows it down to ½ or ¼ (an octave or two lower, as on a
+    slowed tape).
 * **Syntax** (the order of the syllables within bouts): a transition matrix (for each
   syllable, how often each type comes next, plus the bout's first and last syllable; types
   in song order, so a fixed song is a diagonal; a slider shows one day at a time), per day
