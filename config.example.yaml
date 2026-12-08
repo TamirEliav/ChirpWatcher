@@ -105,8 +105,8 @@ digest:                        # daily summary of every bird, <station output>/d
   email: {to: [], from: null, smtp_host: null, smtp_port: 587, starttls: true, username: null,
           password_env: CHIRPWATCHER_SMTP_PASSWORD}   # the password comes from this env variable
 
-development:                   # song development (advanced, optional)
-  enabled: false
+development:                   # song development: similarity, variability, syllable types and syntax
+  enabled: true
   per_day: 300                 # song windows per day in the sample
   target_days: 3               # similarity to the song of the last N days (when no tutor song)
   tutor: []                    # folders of tutor / adult song: similarity to it instead

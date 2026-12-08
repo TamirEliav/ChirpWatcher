@@ -350,7 +350,7 @@ the same by hand).
   in `<bird output>/models/embedding_map.npz` and rebuilt with the overview report when the
   windows with sound have grown by 25% (about 15 s for 15,000 windows), or with
   `chirpwatcher map`. Scores are not part of the cache, so re-scoring recolours it without
-  a rebuild. `map.enabled: false` turns it off. With song development on, a **day slider**
+  a rebuild. `map.enabled: false` turns it off. With song development (on by default), a **day slider**
   under the map shows one day's windows in red over the earlier days in grey (later days
   hidden); ▶ play steps through the days, so the song island can be seen forming.
 * **Per day** (`reports/YYYY-MM-DD.html`): song time, bouts and files through the day
@@ -453,8 +453,8 @@ are rewritten with every overview. `chirpwatcher export-clips` (GUI: Tools, *Exp
 WAV files, N per day spread over the day, with padding, optional minimum score/length and a
 `clips.csv` index; it reads from archives too.
 
-**Song development (advanced, off by default).** Switch on with `development.enabled: true`
-(GUI: Settings, *Song development*). The overview then gets a *Song development* section:
+**Song development (on by default).** The overview has a *Song development* section (switch it
+off with `development.enabled: false`, GUI: Settings, *Song development*):
 
 * **Similarity to the target song**, per day (median and middle 50% of a sample of up to
   `per_day` song windows; cosine similarity of Perch embeddings). The target is the
@@ -464,16 +464,33 @@ WAV files, N per day spread over the day, with padding, optional minimum score/l
 * **Variability within the day** (distance of each window from the day's average: falls as
   the song becomes stereotyped) and **change from the day before**.
 * The **day slider** on the sound map.
-* **Syllables** (`chirpwatcher development --syllables`, GUI: Tools, *Syllables*): a sample of
-  bouts (`syllables.bouts_per_day` per day) is cut into syllables where the sound rises
-  `threshold_db` above the bout's quiet; syllables that look alike (spectrogram shape and
-  length) are grouped into types A, B, ... (UMAP + HDBSCAN). Plots: the syllable map (colour
-  by type, day or duration; hover a dot for its spectrogram), the share of each type per
-  day, each type's duration and mean frequency over the days, and a table with each type's
-  average spectrogram. Saved in `<bird output>/models/syllables.npz`; rerun to update.
+* **Syllables**: a sample of bouts (`syllables.bouts_per_day` per day) is cut into syllables
+  where the sound rises `threshold_db` above the bout's quiet; syllables that look alike
+  (spectrogram shape and length) are grouped into types A, B, ... (UMAP + HDBSCAN). Plots:
+  the syllable map (colour by type, day or duration), the share of each type per day, each
+  type's duration and mean frequency over the days, and a table with each type's average
+  spectrogram.
+  * Pointing at a dot shows the syllable zoomed in, marked by bars in its type's colour
+    above and below the spectrogram (nothing drawn over it), its bout by a thin grey line.
+  * Clicking a dot opens the player on the bout: it plays just the syllable, then ▶ plays on
+    from the start of the bout; **S** / **B** (or the buttons) play the syllable or the whole
+    bout again, clicking the spectrogram plays from that point, and *speed* slows it down to
+    ½ or ¼ (an octave or two lower, as on a slowed tape).
+* **Syntax** (the order of the syllables within bouts): a transition matrix (for each
+  syllable, how often each type comes next, plus the bout's first and last syllable; types
+  in song order, so a fixed song is a diagonal; a slider shows one day at a time), per day
+  the **entropy** of the next syllable (bits; falls as the order becomes fixed),
+  **consistency** (share of each syllable's usual transition), **linearity**, the **change
+  from the day before** and the **difference from the last `target_days` days**
+  (Jensen-Shannon divergence of the transitions), and the most common runs of 4 syllables
+  with their share on the first and the latest day.
 
-The sample is updated incrementally from the stored embeddings (seconds), so it costs little
-once switched on.
+The embedding sample is updated incrementally (seconds). The syllables are redone with the
+report when a new day of song has come in or the bouts grew by a quarter; bouts cut before
+are kept in `<bird output>/models/syllable_cache.npz`, so only new bouts are read (a rebuild
+of a few hundred bouts takes seconds plus the new bouts' audio).
+`chirpwatcher development --syllables` (GUI: Tools, *Redo syllables now*) redoes them at once,
+e.g. after changing the syllable settings.
 
 ## Filenames
 

@@ -92,10 +92,11 @@ SECTIONS = [
         ("map.max_points", "Windows on the map", "int", (500, 100000),
          "A sample spread evenly over the days. More = slower to build (about 30 s for 15000)."),
     ]),
-    ("Song development (advanced)", True, [
+    ("Song development", False, [
         ("development.enabled", "Song development analyses", "bool", None,
          "Adds a Song development section to the overview: day-by-day similarity to the final (or tutor) song, "
-         "song variability, change from the day before, and (after Tools > Syllables) syllable types per day."),
+         "song variability, change from the day before, syllable types per day and their order (syntax). "
+         "The syllables are redone with the report when a new day of song has come in."),
         ("development.per_day", "Song windows per day", "int", (20, 5000), "Sample size per day."),
         ("development.target_days", "Compare with the last N days", "int", (1, 30),
          "Without a tutor: similarity to the bird's song of its last N days."),

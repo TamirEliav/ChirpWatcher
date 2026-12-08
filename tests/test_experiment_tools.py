@@ -216,13 +216,36 @@ def test_syllable_segmentation():
     assert got[1]["freq"] < got[0]["freq"] < got[2]["freq"]  # stack < whistle < upsweep
 
 
+def test_syntax_measures():
+    from chirpwatcher import syllables as sy
+    fixed = [[0, 1, 2]] * 10                                 # always A B C: no uncertainty
+    c = sy.transition_counts(fixed, 3)
+    st = sy.syntax_stats(c)
+    assert st["entropy"] == 0 and st["consistency"] == 1 and st["linearity"] == 1
+    assert c[3, 0] == 10 and c[0, 1] == 10 and c[2, 3] == 10  # start -> A, A -> B, C -> end
+    loose = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [0, 1, -1, 2]] * 5
+    assert sy.syntax_stats(sy.transition_counts(loose, 3))["entropy"] > 0.5
+    assert sy.syntax_distance(c, c) == 0
+    assert sy.syntax_distance(c, sy.transition_counts([[0, 2, 1]] * 10, 3)) > 0.5
+    assert sy.ngrams([[0, 1, -1, 2, 0, 1]], 2) == {(0, 1): 2, (2, 0): 1}
+    t = pd.DataFrame({"bout": np.repeat(np.arange(10), 4), "onset": np.tile(np.arange(4.0), 10),
+                      "type": np.tile([2, 0, 3, 1], 10), "day": np.repeat(DAYS[:2], 20)})
+    assert sy.position_order(t) == [2, 0, 3, 1]              # the order of the song
+    d, per = sy.day_syntax(t, 1)
+    assert list(d["day"]) == DAYS[:2] and d["entropy"].eq(0).all() and d["change"].iloc[1] == 0
+
+
 def test_syllable_types_in_the_report(tmp_path):
     from chirpwatcher import syllables as sy
     from chirpwatcher.report import write_reports
-    cfg = _cfg(tmp_path, development={"enabled": True})
+    cfg = _cfg(tmp_path)  # song development is on by default
     store = _store(tmp_path, cfg)
+    assert sy.needs_build(cfg, store)
     meta = sy.build(cfg, store, progress=lambda *_: None)
     assert meta["syllables"] == 4 * 2 * 9 and meta["types"] >= 3
+    assert not sy.needs_build(cfg, store)
+    again = sy.build(cfg, store, progress=lambda *_: None)  # every bout from the cache: same result
+    assert again["syllables"] == meta["syllables"] and again["types"] == meta["types"]
     t, mean, _ = sy.load(cfg)
     # the three kinds of syllable land in different types
     t["kind"] = np.tile(list("abc"), len(t) // 3)
@@ -231,4 +254,7 @@ def test_syllable_types_in_the_report(tmp_path):
     assert mean.shape[1:] == (sy.NF, sy.NT)
     idx = (write_reports(cfg, store) / "index.html").read_text(encoding="utf-8")
     assert 'id="syllables"' in idx and "Share of each syllable type per day" in idx and "data:image/png" in idx
+    assert 'id="syntax"' in idx and "Entropy of the next syllable" in idx and "window.CW_SYL" in idx
+    seq = sy.sequences(t)["seq"]
+    assert sy.syntax_stats(sy.transition_counts(seq, int(t["type"].max()) + 1))["consistency"] > 0.85  # every C but the last of a bout goes on to A
     store.close()

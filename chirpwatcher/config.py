@@ -100,8 +100,8 @@ DEFAULTS: dict[str, Any] = {
         "email": {"to": [], "from": None, "smtp_host": None, "smtp_port": 587, "starttls": True,
                   "username": None, "password_env": "CHIRPWATCHER_SMTP_PASSWORD"},
     },
-    "development": {                 # optional song-development analyses (see development.py, syllables.py)
-        "enabled": False,
+    "development": {                 # song-development analyses (see development.py, syllables.py)
+        "enabled": True,
         "per_day": 300,              # song windows per day in the sample
         "target_days": 3,            # similarity to the song of the last N days (when no tutor)
         "tutor": [],                 # folders of tutor/adult song: similarity to it instead

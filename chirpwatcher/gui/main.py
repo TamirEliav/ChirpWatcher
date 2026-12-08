@@ -919,9 +919,9 @@ class BirdPage(QWidget):
                  "Similarity to the final / tutor song, variability and day-to-day change, then the reports."),
                 ("Compute tutor similarity", lambda: self.run(["development", "--tutor"]),
                  "Embed the tutor / adult song folders (Settings > Song development) with Perch once."),
-                ("Syllables", lambda: self.run(["development", "--syllables"]),
-                 "Cut a sample of song bouts into syllables, group them into syllable types and plot each type "
-                 "per day. Takes minutes (reads the recordings)."))):
+                ("Redo syllables now", lambda: self.run(["development", "--syllables"]),
+                 "Syllable types and syntax are redone with the report when a new day of song comes in; this "
+                 "redoes them now (e.g. after changing the syllable settings). Bouts cut before are reused."))):
             b = QPushButton(text)
             b.setToolTip(tip)
             b.clicked.connect(fn)

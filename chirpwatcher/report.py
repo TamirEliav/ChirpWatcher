@@ -254,6 +254,9 @@ SPEC_CSS = """
 #cwmodal .x { position:absolute; right:8px; top:4px; font-size:20px; background:none; border:0; color:var(--fg);
               cursor:pointer; }
 #cwmodal .ex { margin-top:16px; }
+#cwmodal .exc { margin:4px 0 6px; font-size:12px; }
+#cwmodal .exc button { font-size:12px; margin-right:4px; cursor:pointer; }
+#cwmodal .exc kbd { font-size:10px; border:1px solid var(--line); border-radius:3px; padding:0 3px; color:var(--muted); }
 #cwspec .msg { color:#d1495b; }
 #cwspec { position:sticky; top:0; z-index:10; }
 #cwspec .cwchip { display:inline-flex; align-items:center; border:1px solid var(--line); border-radius:10px;
@@ -1030,10 +1033,33 @@ SPEC_JS = r"""
     }
     return boutsOf.get(i) || [];
   };
+  // [file, on, off, kind (0 bout, 1 window, 2 syllable), and for syllables: bout on, bout off, type]
   const norm = cd => typeof cd === 'number' ? [cd, -1, -1, 0]
-    : (cd && cd.length >= 3 ? [Math.round(cd[0]), +cd[1], +cd[2], +(cd[3] || 0)] : null);
+    : (cd && cd.length >= 3 ? [Math.round(cd[0]), +cd[1], +cd[2], +(cd[3] || 0), ...Array.from(cd).slice(4).map(Number)]
+       : null);
+  const SYL = 2, sylInfo = cd => (window.CW_SYL || {})[cd[6]] || {name: '?', color: '#d1495b'};
+  // Strips above and below a spectrogram (nothing drawn over it): the syllable in its type's
+  // colour, its bout as a thin grey line.
+  function marked(c, a, pps, cd) {
+    const S = 6, o = document.createElement('canvas');
+    o.width = c.width; o.height = c.height + 2 * S; o.style.background = 'transparent';
+    const g = o.getContext('2d'), x = t => (t - a) * pps;
+    g.fillStyle = '#fff'; g.fillRect(0, S, c.width, c.height); g.drawImage(c, 0, S);
+    g.fillStyle = 'rgba(128,128,128,.8)';
+    g.fillRect(x(cd[4]), S / 2, (cd[5] - cd[4]) * pps, 1); g.fillRect(x(cd[4]), o.height - S / 2 - 1, (cd[5] - cd[4]) * pps, 1);
+    g.fillStyle = sylInfo(cd).color;
+    const w = Math.max(3, (cd[2] - cd[1]) * pps);
+    g.fillRect(x(cd[1]), 0, w, S - 1); g.fillRect(x(cd[1]), o.height - S + 1, w, S - 1);
+    return o;
+  }
   const span = (cd, bouts, au) => cd[1] >= 0 ? [cd[1], cd[2]] : (bouts.length ? bouts[0] : [0, Math.min(au.dur, 5)]);
   function head(cd, bouts, au) {
+    if (cd[3] === SYL) {
+      const n = bouts.length, k = bouts.findIndex(b => Math.abs(b[0] - cd[4]) < 1e-3), s = sylInfo(cd);
+      return `syllable <b style="color:${s.color}">${esc(s.name)}</b> (${Math.round((cd[2] - cd[1]) * 1000)} ms at ` +
+        `${cd[1].toFixed(2)} s) in ${n > 1 && k >= 0 ? `bout ${k + 1} of ${n}` : 'its bout'} ` +
+        `(${(cd[5] - cd[4]).toFixed(1)} s) &middot; ${esc(au.file.name)} (${au.dur.toFixed(0)} s)`;
+    }
     const n = bouts.length, [a] = span(cd, bouts, au), k = bouts.findIndex(b => Math.abs(b[0] - a) < 1e-3);
     const what = cd[3] === 1 ? `window ${cd[1].toFixed(1)}&ndash;${cd[2].toFixed(1)} s` + (n ? ` (${n} song bout${n === 1 ? '' : 's'} in the file)` : '')
       : cd[1] >= 0 ? (n > 1 ? `bout ${k + 1} of ${n}` : 'the only bout') +
@@ -1071,9 +1097,14 @@ SPEC_JS = r"""
     timer = setTimeout(() => audio(cd[0]).then(au => {
       if (t !== tok) return;
       const bouts = fileBouts(cd[0]), [on, off] = span(cd, bouts, au);
-      const a = Math.max(0, on - 1), b = Math.min(au.dur, Math.max(off + 1, a + 4), a + 12);
       pop.innerHTML = '<div class="pt">' + head(cd, bouts, au) + '</div>';
-      pop.appendChild(spectrogram(au, a, b, 60, 110));
+      if (cd[3] === SYL) {  // zoomed in: half a second either side, at 300 px/s
+        const a = Math.max(0, on - 0.5), b = Math.min(au.dur, off + 0.5);
+        pop.appendChild(marked(spectrogram(au, a, b, 300, 110), a, 300, cd));
+      } else {
+        const a = Math.max(0, on - 1), b = Math.min(au.dur, Math.max(off + 1, a + 4), a + 12);
+        pop.appendChild(spectrogram(au, a, b, 60, 110));
+      }
       pop.style.display = 'block'; place();
     }).catch(e => { if (t === tok) say(esc(e.message)); }), 100);
   }
@@ -1083,8 +1114,10 @@ SPEC_JS = r"""
   modal.innerHTML = '<div class="box"><button class="x" title="Close (Esc)">&times;</button><div class="body"></div></div>';
   document.body.appendChild(modal);
   const body = modal.querySelector('.body');
-  let url = null;
+  let url = null, keys = null, rate = 1;
+  document.addEventListener('keydown', e => { if (keys && modal.style.display === 'flex') keys(e); });
   function close() {
+    keys = null;
     body.querySelectorAll('audio').forEach(a => a.pause());
     body.innerHTML = ''; modal.style.display = 'none';
     if (url) { URL.revokeObjectURL(url); url = null; }
@@ -1110,27 +1143,67 @@ SPEC_JS = r"""
       showFolder();
       return;
     }
-    const bouts = fileBouts(cd[0]), [on, off] = span(cd, bouts, au), pps = 90, H = 140, M = 60, d = au.dur;
+    const syl = cd[3] === SYL, bouts = fileBouts(cd[0]), [on, off] = span(cd, bouts, au), d = au.dur;
+    const pps = syl ? 300 : 90, H = 140, M = syl ? 30 : 60;
     let a = 0, b = d;
-    if (d > M) { a = Math.floor(Math.min(Math.max(0, (on + off) / 2 - M / 2), d - M)); b = Math.min(d, a + M); }
+    if (syl) { a = Math.max(0, cd[4] - 0.5); b = Math.min(d, cd[5] + 0.5); }
+    if (b - a > M) { a = Math.floor(Math.min(Math.max(0, (on + off) / 2 - M / 2), d - M)); b = Math.min(d, a + M); }
     const px = t => ((t - a) * pps).toFixed(0), w = Math.max(40, Math.round((b - a) * pps));
-    const marks = bouts.filter(x => x[1] > a && x[0] < b && Math.abs(x[0] - on) > 1e-3)
+    const marks = syl ? '' : bouts.filter(x => x[1] > a && x[0] < b && Math.abs(x[0] - on) > 1e-3)
       .map(x => `<div class="exo" style="left:${px(x[0])}px;width:${Math.max(2, (x[1] - x[0]) * pps).toFixed(0)}px"></div>`).join('');
-    const frame = (cd[1] >= 0 || bouts.length)
+    const frame = !syl && (cd[1] >= 0 || bouts.length)
       ? `<div class="exb" style="left:${px(on)}px;width:${Math.max(2, (off - on) * pps).toFixed(0)}px"></div>` : '';
+    const step = syl ? 0.5 : 5, tick = syl ? pps / 10 : pps;  // ruler: labels every step s, ticks every 0.1 / 1 s
     let ticks = '';
-    for (let t = Math.ceil(a / 5) * 5; t <= b + 1e-9; t += 5) ticks += `<span style="left:${px(t)}px">${t}s</span>`;
+    for (let t = Math.ceil(a / step) * step; t <= b + 1e-9; t += step)
+      ticks += `<span style="left:${px(t)}px">${syl ? t.toFixed(1) : t}s</span>`;
     url = URL.createObjectURL(au.file);
-    body.innerHTML = `<div class="ex" data-a="${a}" data-on="${on}" data-pps="${pps}">` +
-      `<div class="exh">${head(cd, bouts, au)}</div><div class="exs"><div class="exw" style="width:${w}px">` +
+    const ctl = syl ? '<div class="exc"><button type="button" data-k="s">&#9654; syllable <kbd>S</kbd></button> ' +
+      '<button type="button" data-k="b">&#9654; whole bout <kbd>B</kbd></button> <label>speed <select>' +
+      [1, 0.5, 0.25].map(v => `<option value="${v}"${v === rate ? ' selected' : ''}>${v === 1 ? '1&times;' : v === 0.5 ?
+        '&frac12;&times; (an octave lower)' : '&frac14;&times; (two octaves lower)'}</option>`).join('') +
+      '</select></label> <span class="note">the syllable plays first; &#9654; below then plays on from the start of ' +
+      'the bout; click the spectrogram to play from any point</span></div>' : '';
+    body.innerHTML = `<div class="ex" data-a="${a}" data-on="${on}" data-pps="${pps}"${syl ? ' data-pre="0.02"' : ''}>` +
+      `<div class="exh">${head(cd, bouts, au)}</div>${ctl}<div class="exs"><div class="exw" style="width:${w}px">` +
       `${marks}${frame}<div class="exp" style="left:${px(on)}px"></div>` +
-      `<div class="exr" style="background-position:${(-(a % 1) * pps).toFixed(0)}px 0">${ticks}</div></div></div>` +
+      `<div class="exr" style="background-position:${(-(a % (tick / pps)) * pps).toFixed(0)}px 0;` +
+      `background-size:${tick}px 4px">${ticks}</div></div></div>` +
       `<audio controls preload="auto" src="${url}"></audio></div>`;
-    const ex = body.querySelector('.ex'), wr = ex.querySelector('.exw'), c = spectrogram(au, a, b, pps, H);
+    const ex = body.querySelector('.ex'), wr = ex.querySelector('.exw'), au2 = ex.querySelector('audio');
+    const c = syl ? marked(spectrogram(au, a, b, pps, H - 12), a, pps, cd) : spectrogram(au, a, b, pps, H);
     c.title = '0-12 kHz; click to play from here';
     wr.insertBefore(c, wr.firstChild);
     window.cwInitEx(ex);
-    ex.querySelector('audio').play().catch(() => {});
+    if (!syl) { au2.play().catch(() => {}); return; }
+    // syllable: play just it, then leave the player at the start of the bout
+    const setRate = v => { rate = v; au2.playbackRate = v; au2.preservesPitch = au2.mozPreservesPitch = au2.webkitPreservesPitch = false; };
+    setRate(rate);
+    let stopAt = null, after = null, fromBout = false;  // fromBout: the next plain play starts at the bout
+    const watch = () => {
+      if (stopAt === null) return;
+      if (au2.currentTime >= stopAt) { au2.pause(); stopAt = null; const f = after; after = null; if (f) f(); }
+      else if (!au2.paused) requestAnimationFrame(watch);
+    };
+    const part = (s, e, then) => {
+      fromBout = false; stopAt = e; after = then || null; ex.cwPlay(Math.max(0, s)); requestAnimationFrame(watch);
+    };
+    const sylPlay = () => part(cd[1] - 0.02, cd[2] + 0.02, () => { fromBout = true; });  // the view stays on the syllable
+    const boutPlay = () => part(cd[4] - 0.05, cd[5] + 0.05);
+    wr.addEventListener('click', () => { stopAt = null; fromBout = false; });  // from a point: play on
+    au2.addEventListener('play', () => {
+      if (fromBout && stopAt === null) { fromBout = false; ex.cwSeek(Math.max(0, cd[4] - 0.05)); }
+      requestAnimationFrame(watch);
+    });
+    ex.querySelector('[data-k=s]').addEventListener('click', sylPlay);
+    ex.querySelector('[data-k=b]').addEventListener('click', boutPlay);
+    ex.querySelector('select').addEventListener('change', e => setRate(+e.target.value));
+    keys = e => {
+      if (e.target && /^(SELECT|INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
+      if (e.key === 's' || e.key === 'S') { e.preventDefault(); sylPlay(); }
+      else if (e.key === 'b' || e.key === 'B') { e.preventDefault(); boutPlay(); }
+    };
+    sylPlay();
   }
 
   // ---- gallery examples whose relative link does not reach the recording: play from the folder
@@ -2281,8 +2354,10 @@ SYL_NOTE = ("A sample of song bouts ({bouts} from {ndays} days) cut into syllabl
             "{thr:g} dB above the bout&#39;s quiet; syllables that look alike (spectrogram shape and length) are "
             "grouped into <b>types</b>, lettered by how common they are. Early in development types are "
             "blurred and shift; as the song crystallises they sharpen into the few syllables of the motif. "
-            "Hover a dot for its spectrogram; click a legend entry to hide a type. Built {built}; rebuilt on "
-            "<code>chirpwatcher development --syllables</code> (GUI: Tools &gt; Syllables).")
+            "Hover a dot for its spectrogram (the syllable marked in its type&#39;s colour); click it to "
+            "hear the syllable, then its bout. Click a legend entry to hide a type. Built {built}; redone "
+            "with the report when a new day of song comes in, or now with <code>chirpwatcher development "
+            "--syllables</code> (GUI: Tools &gt; Redo syllables now).")
 
 
 def _type_colour(c: int) -> str:
@@ -2296,8 +2371,8 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
     head = '<h3 id="syllables">Syllables</h3>'
     got = sy.load(cfg)
     if got is None:
-        return head + ('<p class="note">Not cut into syllables yet: run <code>chirpwatcher development '
-                       "--syllables</code> (GUI: Tools &gt; Syllables).</p>")
+        return head + ('<p class="note">Not cut into syllables yet (it needs at least '
+                       f"{sy.MIN_BOUTS} song bouts and {sy.MIN_SYLLABLES} syllables).</p>")
     t, mean, meta = got
     t = t[t["day"].isin(set(days))].reset_index(drop=True)
     if t.empty:
@@ -2317,18 +2392,23 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
     # 1. syllable map
     fig = go.Figure()
     order = [-1] + [c for c in types if c >= 0] if -1 in types else types  # unsorted drawn first, underneath
+    groups = []
     for c in order:
         g = t[t["type"] == c]
         g = g.iloc[rng.permutation(len(g))]  # random drawing order: no day hides another
+        groups.append(g)
         idx = np.array([fidx.get(p, -1) for p in g["path"]], np.float64)
-        cd = np.column_stack([idx, g["onset"].to_numpy(np.float64), g["offset"].to_numpy(np.float64)])
+        # [file, syllable on, off, 2 = syllable, bout on, off, type]: the page marks the syllable in its
+        # type's colour and plays the syllable or its bout
+        cd = np.column_stack([idx, g["onset"].to_numpy(np.float64), g["offset"].to_numpy(np.float64),
+                              np.full(len(g), 2.0), g["bout_on"].to_numpy(np.float64),
+                              g["bout_off"].to_numpy(np.float64), np.full(len(g), float(c))])
         text = [f"{sy.type_name(c)} · {tm:%Y-%m-%d %H:%M:%S} · {ms:.0f} ms · {f / 1000:.1f} kHz"
                 for tm, ms, f in zip(g["time"], g["ms"], g["freq"])]
         fig.add_scattergl(x=g["x"].to_numpy(np.float32), y=g["y"].to_numpy(np.float32), mode="markers",
                           name=f"{sy.type_name(c)} ({len(g):,})", customdata=cd if (idx >= 0).all() else None,
                           text=text, hovertemplate="%{text}<extra></extra>", legendrank=c + 1 if c >= 0 else 100000,
                           marker=dict(size=4, opacity=0.7, color=_type_colour(c), line=dict(width=0)))
-    groups = [t[t["type"] == c] for c in order]
     tick = sdays[::max(1, len(sdays) // 8)]
     cbar_day = dict(title="day", thickness=12, tickvals=[dpos[d] for d in tick], ticktext=[f"{d:%b %d}" for d in tick])
     buttons = [dict(method="update", label="type", args=[{"marker.color": [_type_colour(c) for c in order]},
@@ -2404,7 +2484,110 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
              f"<th>days</th><th>share {first:%b %d}</th><th>share {last:%b %d}</th></tr></thead>"
              f"<tbody>{''.join(rows)}</tbody></table></div>")
     sub = (f'<div class="sub">{len(t):,} syllables, {len([c for c in types if c >= 0])} types</div>')
-    return head + sub + note + _fig_html(fig, top=60) + _fig_html(f2) + table
+    pal = {int(c): {"name": sy.type_name(c), "color": _type_colour(c)} for c in types}
+    script = f"<script>window.CW_SYL = {json.dumps(pal)};</script>"
+    return (head + sub + note + _fig_html(fig, top=60) + _fig_html(f2) + table
+            + _syntax_section(t, sdays, days, cfg, shift, events) + script)
+
+
+SYNTAX_NOTE = ("The order of the syllable types within each bout. <b>Transitions</b>: for each syllable (row), "
+               "how often each type comes next (column); <i>start</i> = first syllable of a bout, <i>end</i> = "
+               "last. Types are ordered by where they usually come in the bout, so a fixed song shows as a "
+               "diagonal; the slider shows one day at a time. <b>Entropy</b>: bits of uncertainty about the "
+               "next syllable (0 = always the same order; it falls as the song crystallises). "
+               "<b>Consistency</b>: share of transitions that are each syllable&#39;s usual one. "
+               "<b>Change</b>: how differently the syllables are followed than the day before, and than in "
+               "the last {n} days (Jensen-Shannon divergence of each syllable&#39;s next-syllable "
+               "distribution, weighted by how common it is; 0 = the same, 1 = nothing in common).")
+
+
+def _type_label(c: int) -> str:
+    from chirpwatcher import syllables as sy
+    return f'<b style="color:{_type_colour(c)}">{sy.type_name(c)}</b>'
+
+
+def _syntax_section(t: pd.DataFrame, sdays: list, days: list, cfg, shift: int, events=()) -> str:
+    """Syllable order: transition matrix (all days, or one day by slider), entropy, consistency and
+    change of the syntax over the days, and the most common sequences."""
+    from chirpwatcher import syllables as sy
+    ntd = int(cfg["development"]["target_days"])
+    st, per = sy.day_syntax(t, ntd)
+    if st.empty or not (t["type"] >= 0).any():
+        return ""
+    k = int(t["type"].max()) + 1
+    order = sy.position_order(t)
+    ri, ci = [k] + order, order + [k]
+    rlab = ["start"] + [sy.type_name(c) for c in order]
+    clab = [sy.type_name(c) for c in order] + ["end"]
+
+    def mat(c):
+        sub = c[np.ix_(ri, ci)]
+        n = sub.sum(axis=1, keepdims=True)
+        pct = np.where(n > 0, 100 * sub / np.maximum(n, 1), np.nan)
+        lab = [["" if not (v >= 5) else f"{v:.0f}" for v in row] for row in pct]
+        cnt = np.column_stack([sub.ravel(), np.repeat(n.ravel(), sub.shape[1])]).reshape(sub.shape + (2,))
+        return np.round(pct, 1), lab, cnt
+    total = sum(per.values())
+    z, lab, cnt = mat(total)
+    h = go.Figure(go.Heatmap(z=z, x=clab, y=rlab, text=lab, texttemplate="%{text}", customdata=cnt,
+                             colorscale=[[0, "rgba(209,73,91,0)"], [1, "rgba(209,73,91,1)"]],  # rare = faint
+                             zmin=0, zmax=100, xgap=1, ygap=1,
+                             colorbar=dict(title="% of next", thickness=12),
+                             hovertemplate="%{y} → %{x}: %{z:.0f}% (%{customdata[0]} of %{customdata[1]})"
+                                           "<extra></extra>"))
+    steps = [dict(method="restyle", label="all days", args=[{"z": [z], "text": [lab], "customdata": [cnt]}])]
+    for d in sdays:
+        zd, ld, cd = mat(per[d])
+        steps.append(dict(method="restyle", label=f"{d:%b %d}", args=[{"z": [zd], "text": [ld], "customdata": [cd]}]))
+    side = max(420, 26 * len(rlab) + 160)
+    h.update_layout(height=side, width=None, xaxis=dict(title="next syllable", side="top", type="category"),
+                    yaxis=dict(title="syllable", autorange="reversed", type="category"),
+                    sliders=[dict(active=0, steps=steps, pad=dict(t=30), currentvalue=dict(prefix="Transitions: "),
+                                  len=1.0)] if len(sdays) > 1 else [],
+                    margin=dict(t=60))
+
+    x = _noon(st["day"])
+    f = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.08,
+                      subplot_titles=("Entropy of the next syllable (lower = more fixed order)",
+                                      "Consistency (usual transitions)", "Change of syntax"))
+    hov = [f"{r.day}: entropy {r.entropy:.2f} bits · consistency {100 * r.consistency:.0f}% · linearity "
+           f"{r.linearity:.2f} · {r.bouts} bouts, {r.syllables_per_bout:.1f} syllables per bout" for r in st.itertuples()]
+    f.add_scatter(x=x, y=st["entropy"], mode="lines+markers", line=dict(color=SONG_C, width=2), showlegend=False,
+                  text=hov, hovertemplate="%{text}<extra></extra>", row=1, col=1)
+    f.add_scatter(x=x, y=100 * st["consistency"], mode="lines+markers", line=dict(color="#4f8fc0", width=2),
+                  showlegend=False, text=hov, hovertemplate="%{text}<extra></extra>", row=2, col=1)
+    f.add_scatter(x=x, y=st["change"], mode="lines+markers", name="from the day before",
+                  line=dict(color="#8a9097", width=2), row=3, col=1,
+                  hovertemplate="%{x|%b %d}: %{y:.3f} from the day before<extra></extra>")
+    f.add_scatter(x=x, y=st["from_last"], mode="lines+markers", name=f"from the last {ntd} days",
+                  line=dict(color=EVENT_C, width=2, dash="dash"), row=3, col=1,
+                  hovertemplate="%{x|%b %d}: %{y:.3f} from the last days<extra></extra>")
+    x0, x1 = _day_range(days)
+    ax = _day_axis(x0, x1, len(days))
+    f.update_xaxes(**{kk: v for kk, v in ax.items() if kk != "title"})
+    f.update_xaxes(title="day", row=3, col=1)
+    f.update_yaxes(title_text="bits", rangemode="tozero", row=1, col=1)
+    f.update_yaxes(title_text="%", range=[0, 100], row=2, col=1)
+    f.update_yaxes(title_text="divergence", rangemode="tozero", row=3, col=1)
+    f.update_layout(height=720, meta=dict(dayaxes=["xaxis", "xaxis2", "xaxis3"]),
+                    legend=dict(orientation="h", y=-0.08, x=0))
+    _add_events(f, events, shift)
+
+    sq = sy.sequences(t)
+    first, last = sdays[0], sdays[-1]
+    n = 4
+    allg = sy.ngrams(sq["seq"], n)
+    tot = sum(allg.values())
+    by_day = {d: sy.ngrams(sq.loc[sq["day"] == d, "seq"], n) for d in (first, last)}
+    tot_d = {d: max(1, sum(v.values())) for d, v in by_day.items()}
+    rows = [f'<tr><td class="l">{" ".join(_type_label(c) for c in w)}</td><td>{m:,}</td>'
+            f"<td>{100 * m / max(1, tot):.1f}%</td><td>{100 * by_day[first][w] / tot_d[first]:.1f}%</td>"
+            f"<td>{100 * by_day[last][w] / tot_d[last]:.1f}%</td></tr>" for w, m in allg.most_common(12)]
+    table = ('<div class="tbl"><table><thead><tr><th class="l">most common runs of 4 syllables</th><th>times</th>'
+             f"<th>share</th><th>share {first:%b %d}</th><th>share {last:%b %d}</th></tr></thead>"
+             f"<tbody>{''.join(rows)}</tbody></table></div>") if rows else ""
+    note = '<p class="note">' + SYNTAX_NOTE.format(n=ntd) + "</p>"
+    return ('<h3 id="syntax">Syntax (syllable order)</h3>' + note + _fig_html(h, top=60) + _fig_html(f) + table)
 
 
 # ------------------------------------------------------------------ write --
@@ -2438,6 +2621,7 @@ def write_reports(cfg, store, only_days: set | None = None, overview: bool = Tru
         m = _sound_map(cfg, store)
         paths = _overview_paths(df, bouts) | (set(m["path"]) if m is not None else set())
         if cfg["development"].get("enabled"):
+            _update_syllables(cfg, store, bouts)
             paths |= _syllable_paths(cfg)
         fidx = write_recordings(out, sorted(paths), cfg["watch"]["roots"])
         (out / "map.html").unlink(missing_ok=True)  # the map was a page of its own before 0.4.1
@@ -2451,6 +2635,16 @@ def write_reports(cfg, store, only_days: set | None = None, overview: bool = Tru
         (out / "index.html").write_text(overview_page(df, bouts, cfg, tags, out, ref, fidx, m=m, dev=dev),
                                         encoding="utf-8")
     return out
+
+
+def _update_syllables(cfg, store, bouts: pd.DataFrame):
+    """Redo the syllable analysis when a new day of song came in (or the bouts grew by a quarter)."""
+    from chirpwatcher import syllables as sy
+    try:
+        if sy.needs_build(cfg, store, bouts):
+            sy.build(cfg, store, bouts=bouts)
+    except Exception as err:  # an analysis problem must not cost the reports
+        print(f"[syllables] not updated: {type(err).__name__}: {err}")
 
 
 def _syllable_paths(cfg) -> set:

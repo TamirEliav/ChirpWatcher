@@ -1,4 +1,4 @@
-"""Syllable-level analysis (optional, part of song development; ``chirpwatcher development --syllables``).
+"""Syllable-level analysis (part of song development, on by default).
 
 A sample of song bouts (``development.syllables.bouts_per_day`` per day, spread over the day,
 at most ``max_bouts`` in all) is cut into syllables: runs of band energy at least
@@ -8,9 +8,14 @@ spectrogram (stretched to a fixed size, so the shape counts and not the length) 
 duration; these are reduced (PCA), placed in 2-D (UMAP) and grouped into syllable types
 (HDBSCAN, the sound map's clustering). Types are lettered A, B, ... by size.
 
-Saved to ``<output>/models/syllables.npz``; the report's Song development section plots it
-(syllable map, share of each type per day, duration and pitch per type over days, and the
-average spectrogram of each type). Rebuilt in full each time it is run.
+Syntax: the order of the types within each bout gives transition probabilities (what follows
+what), their entropy and consistency per day, how much they change from day to day, and the
+most common sequences.
+
+Saved to ``<output>/models/syllables.npz`` and rebuilt with the overview report when a new day
+of song has come in or the bouts grew by a quarter (``needs_build``), or on
+``chirpwatcher development --syllables``. Bouts already cut are kept in
+``syllable_cache.npz``, so a rebuild reads only the new bouts' audio.
 """
 from __future__ import annotations
 
@@ -19,16 +24,21 @@ import json
 import os
 import string
 import time
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 NAME = "syllables.npz"
+CACHE = "syllable_cache.npz"
 NF, NT = 40, 32          # spectrogram patch size (frequency bins x time bins)
 NFFT, HOP = 512, 64      # finer time steps than tier 1: syllables are tens of ms long
 PAD = 0.3                # s read around each bout, so its quiet floor is found
 MIN_SYLLABLES = 50
+MIN_BOUTS = 5
+REBUILD_GROWTH = 0.25
+PARAMS = ("bouts_per_day", "max_bouts", "min_syllable_ms", "min_gap_ms", "threshold_db")
 
 
 def path(cfg) -> Path:
@@ -42,13 +52,25 @@ def type_name(c: int) -> str:
     return letters[c] if c < 26 else letters[c // 26 - 1] + letters[c % 26]
 
 
-def pick_bouts(cfg, store) -> pd.DataFrame:
+def _signature(cfg) -> str:
+    sc = cfg["development"]["syllables"]
+    return json.dumps({"p": {k: sc[k] for k in PARAMS}, "band": list(cfg["tier1"]["band_hz"]),
+                       "shift": int(cfg["report"]["day_start_hour"]), "v": 1}, sort_keys=True)
+
+
+def _song_bouts(cfg, store, bouts: pd.DataFrame | None = None) -> pd.DataFrame:
+    if bouts is None:
+        from chirpwatcher.exports import prepared
+        _, bouts = prepared(cfg, store)
+    return bouts[(bouts["offset"] - bouts["onset"]) >= 0.2]
+
+
+def pick_bouts(cfg, store, bouts: pd.DataFrame | None = None) -> pd.DataFrame:
     """Song bouts to cut: per day `bouts_per_day` spread over the day, fewer per day when
     there are more days than `max_bouts` allows."""
-    from chirpwatcher.exports import pick_spread, prepared
+    from chirpwatcher.exports import pick_spread
     sc = cfg["development"]["syllables"]
-    _, b = prepared(cfg, store)
-    b = b[(b["offset"] - b["onset"]) >= 0.2]
+    b = _song_bouts(cfg, store, bouts)
     if b.empty:
         return b
     n_days = b["day"].nunique()
@@ -57,18 +79,51 @@ def pick_bouts(cfg, store) -> pd.DataFrame:
     return pd.concat(picks).reset_index(drop=True)
 
 
+def meta(cfg) -> dict | None:
+    p = path(cfg)
+    if not p.exists():
+        return None
+    try:
+        with np.load(p, allow_pickle=False) as z:
+            return json.loads(str(z["meta"]))
+    except Exception:
+        return None
+
+
+def needs_build(cfg, store, bouts: pd.DataFrame | None = None) -> bool:
+    """True when there is no analysis yet, its settings changed, a new day of song came in, or
+    the song bouts grew by REBUILD_GROWTH since it was built."""
+    b = _song_bouts(cfg, store, bouts)
+    if len(b) < MIN_BOUTS:
+        return False
+    m = meta(cfg)
+    if not m or m.get("sig") != _signature(cfg):
+        return True
+    last = str(max(b["day"]))
+    return last > str(m.get("last_day", "")) or len(b) >= (1 + REBUILD_GROWTH) * float(m.get("all_bouts") or 0)
+
+
+# ------------------------------------------------------------------ cutting --
 def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
     d = np.diff(np.concatenate(([0], mask.astype(np.int8), [0])))
     return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
 
 
+def _interp_matrix(n_in: int, n_out: int) -> np.ndarray:
+    """(n_out x n_in) linear interpolation weights."""
+    pos = np.linspace(0, n_in - 1, n_out)
+    lo = np.floor(pos).astype(int)
+    hi = np.minimum(lo + 1, n_in - 1)
+    w = pos - lo
+    m = np.zeros((n_out, n_in))
+    m[np.arange(n_out), lo] += 1 - w
+    m[np.arange(n_out), hi] += w
+    return m
+
+
 def _resize(a: np.ndarray, rows: int, cols: int) -> np.ndarray:
     """Linear resampling of a 2-D array to rows x cols."""
-    r0, c0 = a.shape
-    ri = np.linspace(0, r0 - 1, rows)
-    ci = np.linspace(0, c0 - 1, cols)
-    tmp = np.array([np.interp(ci, np.arange(c0), row) for row in a]) if c0 > 1 else np.repeat(a, cols, axis=1)
-    return np.array([np.interp(ri, np.arange(r0), col) for col in tmp.T]).T if r0 > 1 else np.repeat(tmp, rows, 0)
+    return _interp_matrix(a.shape[0], rows) @ a @ _interp_matrix(a.shape[1], cols).T
 
 
 def segment(x: np.ndarray, sr: int, band, sc: dict, onset: float, offset: float, t0: float) -> list[dict]:
@@ -112,67 +167,125 @@ def segment(x: np.ndarray, sr: int, band, sc: dict, onset: float, offset: float,
     return out
 
 
-def build(cfg, store, progress=print) -> dict | None:
-    """Cut the sampled bouts into syllables, place them in 2-D and find syllable types; saves NAME."""
+def _bout_key(p: str, onset: float) -> str:
+    return f"{p}|{float(onset):.3f}"
+
+
+SYL_COLS = ("onset", "offset", "dur", "freq", "peak", "entropy")
+
+
+def _load_cache(cfg) -> tuple[pd.DataFrame, np.ndarray, set]:
+    """Bouts cut before (same settings): (syllables with their bout 'key', uint8 patches, keys of
+    every bout cut, with or without syllables)."""
+    p = cfg.output_dir / "models" / CACHE
+    empty = pd.DataFrame(columns=["key", *SYL_COLS]), np.zeros((0, NF, NT), np.uint8), set()
+    if not p.exists():
+        return empty
+    try:
+        with np.load(p, allow_pickle=False) as z:
+            if str(z["sig"]) != _signature(cfg):
+                return empty
+            t = pd.DataFrame({"key": z["key"].astype(str), **{c: z[c] for c in SYL_COLS}})
+            return t, z["patch"], set(z["done"].astype(str))
+    except Exception:
+        return empty
+
+
+def _save_cache(cfg, t: pd.DataFrame, patches: np.ndarray, done_keys: list[str]):
+    """Keeps the bouts of this build; `done_keys` includes bouts without syllables (so they are
+    not read again)."""
+    p = cfg.output_dir / "models" / CACHE
+    tmp = p.with_suffix(".tmp.npz")
+    np.savez_compressed(tmp, sig=_signature(cfg), key=t["key"].to_numpy(str), patch=patches,
+                        done=np.array(done_keys, str), **{c: t[c].to_numpy(np.float64) for c in SYL_COLS})
+    os.replace(tmp, p)
+
+
+def build(cfg, store, progress=print, bouts: pd.DataFrame | None = None) -> dict | None:
+    """Cut the sampled bouts into syllables (reusing bouts cut before), place them in 2-D and
+    find syllable types; saves NAME."""
     from chirpwatcher import audio
     sc = cfg["development"]["syllables"]
     band = cfg["tier1"]["band_hz"]
     t_start = time.time()
-    b = pick_bouts(cfg, store)
+    allb = _song_bouts(cfg, store, bouts)
+    b = pick_bouts(cfg, store, bouts)
     if b.empty:
         progress("[syllables] no song bouts yet")
         return None
-    progress(f"[syllables] cutting {len(b)} bouts from {b['day'].nunique()} days into syllables")
-    rows, patches = [], []
-    done = 0
-    for p, g in b.groupby("path", sort=False):
+    b = b.assign(key=[_bout_key(p, o) for p, o in zip(b["path"], b["onset"])])
+    ct, cpatch, done_before = _load_cache(cfg)
+    todo = b[~b["key"].isin(done_before)]
+    progress(f"[syllables] {len(b)} bouts from {b['day'].nunique()} days; cutting {len(todo)} new ones")
+    rows, patches, n = [], [], 0
+    for p, g in todo.groupby("path", sort=False):
         try:
             x, sr = audio.load_mono(p, cfg["perch"].get("channel", "mean"))
         except Exception as err:
             progress(f"[syllables] skipped {p}: {type(err).__name__}: {err}")
             continue
-        for k, r in enumerate(g.itertuples()):
+        for r in g.itertuples():
             a = max(0.0, float(r.onset) - PAD)
             z = min(len(x) / sr, float(r.offset) + PAD)
             for s in segment(x[int(a * sr):int(z * sr)], sr, band, sc, float(r.onset), float(r.offset), a):
-                patches.append(s.pop("patch"))
-                s.update(path=str(p), day=str(r.day), bout=int(r.Index),
-                         time=(r.time + pd.Timedelta(seconds=s["onset"] - float(r.onset))).isoformat())
+                patches.append(np.round(255 * s.pop("patch")).astype(np.uint8))
+                s["key"] = r.key
                 rows.append(s)
-        done += len(g)
-        if done % 50 < len(g):
-            progress(f"[syllables] {done}/{len(b)} bouts, {len(rows):,} syllables")
-    if len(rows) < MIN_SYLLABLES:
-        progress(f"[syllables] only {len(rows)} syllables found; need at least {MIN_SYLLABLES}")
+            done_before.add(r.key)
+        n += len(g)
+        if n % 100 < len(g):
+            progress(f"[syllables] {n}/{len(todo)} bouts cut, {len(rows):,} syllables")
+    new = pd.DataFrame(rows, columns=["key", *SYL_COLS])
+    keep = set(b["key"])
+    old_rows = ct["key"].isin(keep).to_numpy()
+    t = pd.concat([ct[old_rows], new], ignore_index=True).astype({c: np.float64 for c in SYL_COLS})
+    P8 = np.concatenate([cpatch[old_rows], np.stack(patches) if patches else np.zeros((0, NF, NT), np.uint8)])
+    cfg.output_dir.joinpath("models").mkdir(parents=True, exist_ok=True)
+    _save_cache(cfg, t, P8, sorted(done_before & keep))
+
+    info = {"built": dt.datetime.now().isoformat(timespec="seconds"), "sig": _signature(cfg),
+            "all_bouts": int(len(allb)), "last_day": str(max(allb["day"])), "bouts": int(len(b)),
+            "days": int(b["day"].nunique()), "syllables": int(len(t)), "band_hz": list(band),
+            "params": {k: sc[k] for k in PARAMS}}
+    p = path(cfg)
+    tmp = p.with_suffix(".tmp.npz")
+    if len(t) < MIN_SYLLABLES:
+        progress(f"[syllables] only {len(t)} syllables found; need at least {MIN_SYLLABLES}")
+        info.update(types=0, seconds=round(time.time() - t_start, 1))
+        np.savez_compressed(tmp, meta=json.dumps(info))  # remembered, so it is not retried until the data grows
+        os.replace(tmp, p)
         return None
-    t = pd.DataFrame(rows)
-    X = np.stack(patches)
+    bk = b.set_index("key")
+    t = t.join(bk[["path", "day", "time", "onset", "offset"]].rename(
+        columns={"onset": "bout_on", "offset": "bout_off", "time": "bout_time"}), on="key")
+    t["bout"] = t["key"].map({k: i for i, k in enumerate(b["key"])}).astype(np.int32)
+    X = P8.astype(np.float32) / 255
     xy, cl = _types(X, t["dur"].to_numpy())
+    order = np.lexsort((t["onset"].to_numpy(), t["bout"].to_numpy()))  # bouts in time, syllables in order
+    t, X, xy, cl = t.iloc[order].reset_index(drop=True), X[order], xy[order], cl[order]
     mean = np.stack([X[cl == c].mean(axis=0) for c in range(int(cl.max()) + 1)]) if cl.max() >= 0 \
         else np.zeros((0, NF, NT), np.float32)
-    meta = {"built": dt.datetime.now().isoformat(timespec="seconds"), "bouts": int(len(b)),
-            "days": int(b["day"].nunique()), "syllables": int(len(t)), "types": int(cl.max() + 1),
-            "band_hz": list(band), "params": {k: sc[k] for k in ("bouts_per_day", "max_bouts", "min_syllable_ms",
-                                                                  "min_gap_ms", "threshold_db")},
-            "seconds": round(time.time() - t_start, 1)}
-    p = path(cfg)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp.npz")
-    np.savez_compressed(tmp, path=t["path"].to_numpy(str), day=t["day"].to_numpy(str),
-                        time=t["time"].to_numpy(str), bout=t["bout"].to_numpy(np.int32),
+    times = [(bt + pd.Timedelta(seconds=float(o) - float(bo))).isoformat()
+             for bt, o, bo in zip(t["bout_time"], t["onset"], t["bout_on"])]
+    info.update(types=int(cl.max() + 1), seconds=round(time.time() - t_start, 1))
+    np.savez_compressed(tmp, path=t["path"].to_numpy(str), day=t["day"].astype(str).to_numpy(str),
+                        time=np.array(times, str), bout=t["bout"].to_numpy(np.int32),
                         onset=t["onset"].to_numpy(np.float64), offset=t["offset"].to_numpy(np.float64),
+                        bout_on=t["bout_on"].to_numpy(np.float64), bout_off=t["bout_off"].to_numpy(np.float64),
                         dur=t["dur"].to_numpy(np.float32), freq=t["freq"].to_numpy(np.float32),
                         peak=t["peak"].to_numpy(np.float32), entropy=t["entropy"].to_numpy(np.float32),
                         x=xy[:, 0].astype(np.float32), y=xy[:, 1].astype(np.float32), type=cl.astype(np.int32),
-                        mean_patch=mean.astype(np.float32), meta=json.dumps(meta))
+                        mean_patch=mean.astype(np.float32), meta=json.dumps(info))
     os.replace(tmp, p)
-    progress(f"[syllables] {len(t):,} syllables from {len(b)} bouts, {meta['types']} types, "
-             f"in {meta['seconds']:.0f}s -> {p}")
-    return meta
+    progress(f"[syllables] {len(t):,} syllables from {len(b)} bouts, {info['types']} types, "
+             f"in {info['seconds']:.0f}s -> {p}")
+    return info
 
 
 def _types(X: np.ndarray, dur: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """2-D placement (UMAP) and types (HDBSCAN) from the patches and log duration."""
+    import warnings
+
     from sklearn.decomposition import PCA
 
     from chirpwatcher.embedmap import _umap_class, clusters
@@ -182,7 +295,6 @@ def _types(X: np.ndarray, dur: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     ld = np.log(np.maximum(dur, 1e-3))
     ld = (ld - ld.mean()) / (ld.std() or 1.0) * pcs[:, 0].std() * 1.5  # duration weighs like a strong component
     F = np.column_stack([pcs, ld])
-    import warnings
     with warnings.catch_warnings():  # umap's notes on its future defaults and on random_state
         warnings.simplefilter("ignore", FutureWarning)
         warnings.simplefilter("ignore", UserWarning)
@@ -191,22 +303,27 @@ def _types(X: np.ndarray, dur: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def load(cfg) -> tuple[pd.DataFrame, np.ndarray, dict] | None:
-    """(syllables table, mean patch per type, meta), or None when not built."""
+    """(syllables table in bout and time order, mean patch per type, meta), or None when not built."""
     p = path(cfg)
     if not p.exists():
         return None
     try:
         with np.load(p, allow_pickle=False) as z:
-            cols = ("path", "day", "time", "bout", "onset", "offset", "dur", "freq", "peak", "entropy", "x", "y", "type")
-            t = pd.DataFrame({c: z[c] for c in cols})
+            if "type" not in z:
+                return None
+            cols = ("path", "day", "time", "bout", "onset", "offset", "bout_on", "bout_off", "dur", "freq", "peak",
+                    "entropy", "x", "y", "type")
+            t = pd.DataFrame({c: z[c] for c in cols if c in z})
             mean = z["mean_patch"]
-            meta = json.loads(str(z["meta"]))
+            info = json.loads(str(z["meta"]))
     except Exception:
         return None
+    if "bout_on" not in t:  # built by 0.5.0
+        t["bout_on"], t["bout_off"] = t["onset"], t["offset"]
     t["path"] = t["path"].astype(str)
     t["time"] = pd.to_datetime(t["time"].astype(str), format="ISO8601", errors="coerce")
     t["day"] = pd.to_datetime(t["day"].astype(str)).dt.date
-    return t, mean, meta
+    return t, mean, info
 
 
 def patch_png(patch: np.ndarray, width: int, height: int = 64) -> str:
@@ -219,3 +336,120 @@ def patch_png(patch: np.ndarray, width: int, height: int = 64) -> str:
     buf = io.BytesIO()
     Image.fromarray(img, "L").resize((max(8, width), height), Image.BILINEAR).save(buf, "PNG", optimize=True)
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+# ------------------------------------------------------------------- syntax --
+def sequences(t: pd.DataFrame) -> pd.DataFrame:
+    """One row per bout: its day and its syllable types in order (-1 = unsorted)."""
+    g = t.sort_values(["bout", "onset"]).groupby("bout", sort=True)
+    return pd.DataFrame({"day": g["day"].first(), "seq": g["type"].agg(list)}).reset_index()
+
+
+def transition_counts(seqs, k: int) -> np.ndarray:
+    """(k+1) x (k+1) counts: row i = from type i, row k = bout start; column j = to type j,
+    column k = bout end. Transitions to or from an unsorted syllable are left out."""
+    c = np.zeros((k + 1, k + 1))
+    for s in seqs:
+        s = [int(v) for v in s]
+        if not s:
+            continue
+        if s[0] >= 0:
+            c[k, s[0]] += 1
+        if s[-1] >= 0:
+            c[s[-1], k] += 1
+        for a, b in zip(s[:-1], s[1:]):
+            if a >= 0 and b >= 0:
+                c[a, b] += 1
+    return c
+
+
+def syntax_stats(c: np.ndarray) -> dict:
+    """Of a transition-count matrix (start row and end column included): `entropy`, the bits of
+    uncertainty about the next syllable (0 = always the same order); `consistency`, the share of
+    transitions that are each syllable's most common one; `linearity`, syllable types per
+    transition type (1 = a fixed sequence)."""
+    rows = c[:-1]  # from syllables (not from the start)
+    n = rows.sum(axis=1)
+    used = n > 0
+    if not used.any():
+        return {"entropy": np.nan, "consistency": np.nan, "linearity": np.nan, "transitions": 0}
+    P = rows[used] / n[used, None]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        h = -np.nansum(np.where(P > 0, P * np.log2(P), 0), axis=1)
+    w = n[used] / n[used].sum()
+    return {"entropy": float((w * h).sum()), "consistency": float(rows[used].max(axis=1).sum() / n[used].sum()),
+            "linearity": float(used.sum() / max(1, int((rows[used] > 0).sum()))), "transitions": int(n.sum())}
+
+
+def syntax_distance(c1: np.ndarray, c2: np.ndarray, min_n: int = 5) -> float:
+    """How differently two transition matrices continue each syllable: the Jensen-Shannon
+    divergence (bits, 0 = same, 1 = nothing in common) of each row, weighted by how often the
+    row's syllable occurs; rows with fewer than `min_n` transitions in either are left out."""
+    n1, n2 = c1.sum(axis=1), c2.sum(axis=1)
+    ok = (n1 >= min_n) & (n2 >= min_n)
+    if not ok.any():
+        return float("nan")
+    p, q = c1[ok] / n1[ok, None], c2[ok] / n2[ok, None]
+    m = (p + q) / 2
+
+    def kl(a, b):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.nansum(np.where(a > 0, a * np.log2(a / b), 0), axis=1)
+    js = (kl(p, m) + kl(q, m)) / 2
+    w = n1[ok] + n2[ok]
+    return float((w * js).sum() / w.sum())
+
+
+def position_order(t: pd.DataFrame) -> list[int]:
+    """Syllable types in song order, so a fixed song shows as a diagonal in the transition matrix:
+    from the bout start, follow the most common next syllable not placed yet; when there is none,
+    go on with the remaining type that usually comes earliest in a bout (median relative position)."""
+    u = t[t["type"] >= 0].sort_values(["bout", "onset"])
+    if u.empty:
+        return []
+    k = u.groupby("bout").cumcount()
+    n = u.groupby("bout")["type"].transform("size")
+    pos = np.where(n > 1, k / (n - 1).clip(lower=1), 0.5)
+    med = pd.Series(pos, index=u.index).groupby(u["type"]).median().sort_values(kind="stable")
+    kk = int(t["type"].max()) + 1
+    c = transition_counts(sequences(t)["seq"], kk)
+    left = [int(x) for x in med.index]
+    order, cur = [], kk
+    while left:
+        best = max(left, key=lambda j: (c[cur, j], -left.index(j)))
+        if c[cur, best] <= 0:
+            best = left[0]
+        order.append(best)
+        left.remove(best)
+        cur = best
+    return order
+
+
+def day_syntax(t: pd.DataFrame, target_days: int = 3) -> tuple[pd.DataFrame, dict]:
+    """Per day: entropy, consistency, linearity, change from the day before and difference from
+    the last `target_days` days. Also returns the per-day transition counts {day: matrix}."""
+    k = int(t["type"].max()) + 1 if (t["type"] >= 0).any() else 0
+    sq = sequences(t)
+    per = {d: transition_counts(g["seq"], k) for d, g in sq.groupby("day")}
+    days = sorted(per)
+    last = sum((per[d] for d in days[-target_days:]), np.zeros((k + 1, k + 1)))
+    rows, prev = [], None
+    for d in days:
+        st = syntax_stats(per[d])
+        g = sq[sq["day"] == d]
+        rows.append({"day": d, "bouts": len(g), "syllables_per_bout": float(g["seq"].map(len).mean()), **st,
+                     "change": syntax_distance(per[d], prev) if prev is not None else np.nan,
+                     "from_last": syntax_distance(per[d], last)})
+        prev = per[d]
+    return pd.DataFrame(rows), per
+
+
+def ngrams(seqs, n: int) -> Counter:
+    """Counts of runs of n sorted syllables (runs across an unsorted one are left out)."""
+    out = Counter()
+    for s in seqs:
+        for i in range(len(s) - n + 1):
+            w = tuple(int(v) for v in s[i:i + n])
+            if min(w) >= 0:
+                out[w] += 1
+    return out

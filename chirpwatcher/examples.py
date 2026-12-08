@@ -190,7 +190,8 @@ GALLERY_CSS = """
 GALLERY_JS = r"""
 window.cwInitEx = function (ex) {
   const au = ex.querySelector('audio'), sc = ex.querySelector('.exs'), wr = ex.querySelector('.exw'),
-        ph = ex.querySelector('.exp'), a = +ex.dataset.a, on = +ex.dataset.on, pps = +ex.dataset.pps;
+        ph = ex.querySelector('.exp'), a = +ex.dataset.a, on = +ex.dataset.on, pps = +ex.dataset.pps,
+        pre = ex.dataset.pre !== undefined ? +ex.dataset.pre : 0.3;  // the first play starts this much early
   let started = false, raf = 0;
   sc.scrollLeft = Math.max(0, (on - a) * pps - 60);
   // A seek before the audio has loaded (preload="none"), or past what a server without range
@@ -211,7 +212,7 @@ window.cwInitEx = function (ex) {
     if (!au.paused) raf = requestAnimationFrame(draw);
   };
   au.addEventListener('play', () => {
-    if (!started) { started = true; seek(Math.max(a, on - 0.3)); }
+    if (!started) { started = true; seek(Math.max(a, on - pre)); }
     document.querySelectorAll('.ex audio').forEach(o => { if (o !== au) o.pause(); });
     ex.classList.add('on'); cancelAnimationFrame(raf); raf = requestAnimationFrame(draw);
   });
@@ -220,11 +221,9 @@ window.cwInitEx = function (ex) {
     draw();
   });
   au.addEventListener('pause', () => cancelAnimationFrame(raf));
-  wr.addEventListener('click', e => {
-    const r = wr.getBoundingClientRect();
-    started = true; ex.classList.add('on');
-    au.play(); seek(a + (e.clientX - r.left) / pps);  // after play(): play() on an ended clip rewinds
-  });
+  const playFrom = t => { started = true; ex.classList.add('on'); au.play(); seek(t); };  // seek after play(): play() on an ended clip rewinds
+  wr.addEventListener('click', e => playFrom(a + (e.clientX - wr.getBoundingClientRect().left) / pps));
+  ex.cwSeek = seek; ex.cwPlay = playFrom;
 };
 document.querySelectorAll('.gallery .ex[data-a]').forEach(window.cwInitEx);
 """
