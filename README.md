@@ -51,6 +51,9 @@ file. Without one, the toolbar's **On start** menu decides, and is remembered:
 
 If the choice can't be followed (e.g. the file is gone), the status bar says what was opened instead.
 
+**Open** (Ctrl+O) opens a file dialog; its arrow lists the last 10 stations opened or saved
+(newest first, the open one ticked; files that were moved or deleted drop off), with *Clear the list*.
+
 * **Top bar**: start/stop the one watcher that serves all birds, and open the station dashboard.
 * **Bird list** (left): a dot per bird (green = new files arriving, amber/red = none for a
   while, grey = off or no files), a tick to switch watching on/off, **Add...** (a small
@@ -397,7 +400,7 @@ that point. Images are cached in `reports/examples/`. The players link to the or
 files (by a path relative to the reports folder), so they play only on a PC that has the
 recordings.
 
-**Spectrogram of any dot.** Tick "Show spectrograms" above the raster (off by default):
+**Spectrogram of any dot.** "Show spectrograms" above the raster (on by default; untick it to turn the pop-ups off):
 with the pointer on a dot of the raster, the song score plot or the sound map, a pop-up shows that bout's
 (or file's) spectrogram; click the dot to open the whole file with a player, the bouts
 shaded and a line following the sound (click the spectrogram to play from there; Esc
@@ -524,6 +527,32 @@ off with `development.enabled: false`, GUI: Settings, *Song development*):
       pick is ringed on the map and the one playing has a blue ring.
     * Double-click a spectrogram (or *open in its bout*) for the full player; *◀ back to the
       region* returns to the same pick. Double-click the map to clear the region.
+* **Correcting the types** (*✎ Correct the types…* above the map). The clustering tends to
+  split one syllable into several types more often than it merges two; here you put that right,
+  and it holds for the days to come:
+  * *Merge* one type into another (or into *not a syllable*), *Rename* a type, or draw a box
+    or lasso on the map and *move* the syllables in it to a type, a new type, *not a syllable*
+    or *unsorted*. Each change recolours the map at once and is listed (× undoes it); they are
+    kept in the browser until saved.
+  * *Save corrections* writes `syllable_corrections.json` into the bird's output folder (Chrome
+    and Edge write it there, after you choose the folder once; other browsers download it, to be
+    moved there): the type of every syllable shown, as you now accept it.
+  * The next time the syllables are redone (the report, the watcher's next update, or GUI:
+    Tools, *Redo syllables now*), these become **reference examples**
+    (`models/syllable_reference.npz`, up to 600 per type), and every syllable, those of the days
+    to come included, is typed from its 7 nearest examples by sound (spectrogram shape and
+    length): it takes the type with most of the vote (each example's vote weighted by
+    1 / distance). It stays *unsorted* when no type has 60% of the vote (*unsure*), or when it is
+    **far from all examples**: farther from its nearest example than twice the usual spacing of
+    that example's type (the 95th percentile of each example's distance to its nearest other
+    example). Far syllables that form a group on the map (at least 1% of the syllables) appear
+    as a new type, *new 1*, *new 2*, …, for you to name or merge. Renamed types keep their colour.
+  * The hover text says how each syllable got its type (*your label*, *typed from your labels*,
+    *unsure*, *far*), and the line under the title counts them; *not a syllable* shows only on
+    the map and is left out of everything else.
+  * Save again after each round. Examples whose bouts later leave the sample are kept (and
+    follow your later merges and renames when they sound like a renamed type's examples). To
+    start over, delete `syllable_corrections.json` and `models/syllable_reference.npz`.
 * **Syntax** (the order of the syllables within bouts), looked at both ways: two transition
   matrices side by side, **next syllable** (for each syllable, how often each type comes
   next, or the bout ends) and **previous syllable** (for each syllable, how often each type
@@ -568,7 +597,8 @@ off with `development.enabled: false`, GUI: Settings, *Song development*):
 The embedding sample is updated incrementally (seconds). The syllables are redone with the
 report when a new day of song has come in or the bouts grew by a quarter; bouts cut before
 are kept in `<bird output>/models/syllable_cache.npz`, so only new bouts are read (a rebuild
-of a few hundred bouts takes seconds plus the new bouts' audio).
+of a few hundred bouts takes seconds plus the new bouts' audio). They are also redone when new
+corrections are saved, or the reference examples are removed.
 `chirpwatcher development --syllables` (GUI: Tools, *Redo syllables now*) redoes them at once,
 e.g. after changing the syllable settings.
 

@@ -13,6 +13,16 @@ Syntax: the order of the types within each bout gives transition probabilities (
 what), their entropy and consistency per day, how much they change from day to day, and the
 most common sequences.
 
+Corrections: the report's syllable map lets the user merge, rename and move types and mark
+noise; *Save corrections* writes ``<output>/syllable_corrections.json`` (a label for every
+syllable shown). The next build takes it in as **reference examples**
+(``models/syllable_reference.npz``: each labelled syllable's patch, duration and label, kept even
+after its bout leaves the sample) and from then on types come from the labels instead of the
+clustering: each syllable gets the label of its nearest reference examples in the features
+(``_assign``). A syllable far from every example (see ``_assign``) is not forced into a type:
+groups of such syllables become provisional types ("new 1", ...), the rest stay unsorted.
+Type names then stay as saved (letters only for analyses without corrections).
+
 Saved to ``<output>/models/syllables.npz`` and rebuilt with the overview report when a new day
 of song has come in or the bouts grew by a quarter (``needs_build``), or on
 ``chirpwatcher development --syllables``. Bouts already cut are kept in
@@ -33,6 +43,14 @@ import pandas as pd
 
 NAME = "syllables.npz"
 CACHE = "syllable_cache.npz"
+REFERENCE = "syllable_reference.npz"     # labelled examples, from the user's corrections
+CORRECTIONS = "syllable_corrections.json"  # written by the report page, in the bird's output folder
+NOISE = -2                               # type of a sound marked "not a syllable"
+NOISE_LABEL = "noise"
+KNN = 7                                  # reference examples consulted per syllable
+NEAR = 2.0                               # "near": within NEAR x the 95th percentile of a type's spacing
+SURE = 0.6                               # the winning label's share of the neighbours' (weighted) votes
+REF_CAP = 600                            # reference examples kept per label
 NF, NT = 40, 32          # spectrogram patch size (frequency bins x time bins)
 NFFT, HOP = 512, 64      # finer time steps than tier 1: syllables are tens of ms long
 PAD = 0.3                # s read around each bout, so its quiet floor is found
@@ -46,11 +64,26 @@ def path(cfg) -> Path:
     return cfg.output_dir / "models" / NAME
 
 
+# The loaded analysis' type names and colour slots (set by `load`); None = letters A, B, ... and
+# colours by type number (an analysis without corrections).
+_NAMES: list[str] | None = None
+_COLOURS: list[int] | None = None
+
+
 def type_name(c: int) -> str:
+    if c == NOISE:
+        return "not a syllable"
     if c < 0:
         return "unsorted"
+    if _NAMES is not None and c < len(_NAMES):
+        return _NAMES[c]
     letters = string.ascii_uppercase
     return letters[c] if c < 26 else letters[c // 26 - 1] + letters[c % 26]
+
+
+def colour_slot(c: int) -> int:
+    """A type's place in the colour list: fixed per name once corrections exist."""
+    return _COLOURS[c] if _COLOURS is not None and 0 <= c < len(_COLOURS) else c
 
 
 def _signature(cfg) -> str:
@@ -101,7 +134,220 @@ def needs_build(cfg, store, bouts: pd.DataFrame | None = None) -> bool:
     if not m or m.get("sig") != _signature(cfg):
         return True
     last = str(max(b["day"]))
+    if corrections_pending(cfg) or m.get("reference", "") != _ref_stamp(load_reference(cfg)):
+        return True  # new corrections, or the reference was removed or replaced
     return last > str(m.get("last_day", "")) or len(b) >= (1 + REBUILD_GROWTH) * float(m.get("all_bouts") or 0)
+
+
+# -------------------------------------------------------------- corrections --
+def corrections_path(cfg) -> Path:
+    return cfg.output_dir / CORRECTIONS
+
+
+def _ref_path(cfg) -> Path:
+    return cfg.output_dir / "models" / REFERENCE
+
+
+def read_corrections(cfg) -> dict | None:
+    p = corrections_path(cfg)
+    if not p.exists():
+        return None
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) and isinstance(d.get("labels"), list) else None
+    except Exception:
+        return None
+
+
+def load_reference(cfg) -> dict | None:
+    """The reference examples: {path, onset, dur, patch (uint8), label, day, names (in the order
+    first seen: their colour slots), absorbed (the "saved" stamp of the last corrections taken in)}."""
+    p = _ref_path(cfg)
+    if not p.exists():
+        return None
+    try:
+        with np.load(p, allow_pickle=False) as z:
+            if str(z["sig"]) != _signature(cfg):
+                return None  # cut with other settings: the examples' patches would not match
+            return {"path": z["path"].astype(str), "onset": z["onset"], "dur": z["dur"], "patch": z["patch"],
+                    "label": z["label"].astype(str), "day": z["day"].astype(str),
+                    "names": [str(x) for x in z["names"]], "absorbed": str(z["absorbed"])}
+    except Exception:
+        return None
+
+
+def _save_reference(cfg, ref: dict):
+    p = _ref_path(cfg)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp.npz")
+    np.savez_compressed(tmp, sig=_signature(cfg), path=np.asarray(ref["path"], str),
+                        onset=np.asarray(ref["onset"], np.float64), dur=np.asarray(ref["dur"], np.float32),
+                        patch=np.asarray(ref["patch"], np.uint8), label=np.asarray(ref["label"], str),
+                        day=np.asarray(ref["day"], str), names=np.asarray(ref["names"], str),
+                        absorbed=str(ref["absorbed"]))
+    os.replace(tmp, p)
+
+
+def corrections_pending(cfg) -> bool:
+    """A corrections file saved after the last one taken in."""
+    c = read_corrections(cfg)
+    if c is None:
+        return False
+    r = load_reference(cfg)
+    return str(c.get("saved", "")) != (r["absorbed"] if r else None)
+
+
+def _ref_stamp(ref: dict | None) -> str:
+    """Which reference a build used: the save it took in last ("" without one)."""
+    return str(ref["absorbed"]) if ref is not None and len(ref["label"]) else ""
+
+
+def _ids(paths, onsets) -> list[tuple[str, float]]:
+    return [(str(p), round(float(o), 3)) for p, o in zip(paths, onsets)]
+
+
+def _match_labels(rows, paths, onsets, ids, tol: float = 0.002) -> dict:
+    """{syllable id: saved label} for the syllables the saved labels name: same file, onset within
+    ``tol`` seconds (the page rounds onsets, so exact keys would miss some)."""
+    by_path: dict[str, list[tuple[float, str]]] = {}
+    for row in rows:
+        try:
+            by_path.setdefault(str(row[0]), []).append((float(row[1]), str(row[2])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    found = {}
+    for p, o, k in zip(paths, onsets, ids):
+        cand = by_path.get(str(p))
+        if not cand:
+            continue
+        d, name = min((abs(on - float(o)), n) for on, n in cand)
+        if d <= tol:
+            found[k] = name
+    return found
+
+
+def _spacing(F: np.ndarray, labels: np.ndarray) -> dict:
+    """Per label, how far "near" reaches: NEAR x the 95th percentile of its examples' distance to
+    their nearest other example (of any label). Labels with fewer than 3 examples use all examples."""
+    from sklearn.neighbors import NearestNeighbors
+    if len(F) < 2:
+        return {}
+    d, _ = NearestNeighbors(n_neighbors=2).fit(F).kneighbors(F)
+    sp = d[:, 1]
+    allq = float(np.percentile(sp, 95))
+    out = {}
+    for n in set(labels.tolist()):
+        m = labels == n
+        out[n] = NEAR * (float(np.percentile(sp[m], 95)) if m.sum() >= 3 else allq)
+    return out
+
+
+def _absorb(corr: dict, t: pd.DataFrame, P8: np.ndarray, F: np.ndarray, ref: dict | None,
+            Fr: np.ndarray) -> tuple[dict, np.ndarray]:
+    """The reference after a save: the saved labels of this sample's syllables, plus earlier
+    examples whose bouts left the sample, relabelled from the save when near one of its examples
+    (so merges and renames carry over to them) and kept as they were otherwise."""
+    from sklearn.neighbors import NearestNeighbors
+    ids = _ids(t["path"], t["onset"])
+    lab = _match_labels(corr["labels"], t["path"], t["onset"], ids)
+    rows = [i for i, k in enumerate(ids) if k in lab]
+    got = {ids[i] for i in rows}
+    new = {"path": [ids[i][0] for i in rows], "onset": t["onset"].to_numpy()[rows].tolist(),
+           "dur": t["dur"].to_numpy()[rows].tolist(), "patch": list(P8[rows]),
+           "label": [lab[ids[i]] for i in rows], "day": t["day"].astype(str).to_numpy()[rows].tolist()}
+    Fn = [F[rows]]
+    if ref is not None and len(ref["label"]):
+        old = [j for j, k in enumerate(_ids(ref["path"], ref["onset"])) if k not in got]
+        if old:
+            olab = ref["label"][old].copy()
+            if rows:
+                nl = np.array(new["label"])
+                tau = _spacing(F[rows], nl)
+                d, ix = NearestNeighbors(n_neighbors=1).fit(F[rows]).kneighbors(Fr[old])
+                near = d[:, 0] <= np.array([tau.get(nl[i], 0.0) for i in ix[:, 0]])
+                olab[near] = nl[ix[near, 0]]
+            for key in ("path", "onset", "dur", "patch", "day"):
+                new[key] += list(np.asarray(ref[key])[old])
+            new["label"] += olab.tolist()
+            Fn.append(Fr[old])
+    Fn = np.concatenate(Fn) if Fn else np.zeros((0, F.shape[1]))
+    # at most REF_CAP examples per label: those of the save first, then a spread of the rest
+    labels = np.array(new["label"])
+    keep = []
+    for n in dict.fromkeys(labels.tolist()):
+        ix = np.flatnonzero(labels == n)
+        keep += ix[np.linspace(0, len(ix) - 1, REF_CAP).astype(int)].tolist() if len(ix) > REF_CAP else ix.tolist()
+    keep = sorted(set(keep))
+    if ref is not None:
+        names = list(ref["names"])
+    else:  # the first save: the page's types in colour order, so the colours stay as they were
+        names = [str(n) for n in (corr.get("names") or []) if isinstance(n, str)]
+    for e in corr.get("edits") or []:  # a renamed type keeps its place (and so its colour)
+        if isinstance(e, dict) and e.get("op") == "rename" and e.get("from") in names and e.get("to") not in names:
+            names[names.index(e["from"])] = str(e["to"])
+    order_seen = [str(r[2]) for r in corr["labels"] if len(r) > 2]
+    for n in dict.fromkeys(order_seen + labels.tolist()):
+        if n not in names:
+            names.append(n)
+    out = {k: [new[k][i] for i in keep] for k in ("path", "onset", "dur", "patch", "label", "day")}
+    out["patch"] = np.stack(out["patch"]) if keep else np.zeros((0, NF, NT), np.uint8)
+    out["names"], out["absorbed"] = names, str(corr.get("saved", ""))
+    return {k: (np.asarray(v) if k not in ("names", "absorbed", "patch") else v) for k, v in out.items()}, Fn[keep]
+
+
+def _assign(t: pd.DataFrame, F: np.ndarray, ref: dict, Fr: np.ndarray, cl: np.ndarray,
+            min_new: int) -> tuple[np.ndarray, np.ndarray, list[str], list[int]]:
+    """Types from the reference examples. A syllable that is an example keeps its label (how 1).
+    Any other gets the label of its KNN nearest examples (votes weighted by 1 / distance; how 2),
+    unless
+      - it is *far*: its nearest example is further than that example's label reaches ("near" =
+        within NEAR x the 95th percentile of the distances between neighbouring examples of that
+        label, so tight types reach less far than loose ones) -> how 4; far syllables that share a
+        cluster of the map (at least `min_new` of them) become a provisional type "new 1", ...;
+        the others stay unsorted;
+      - or *unsure*: the winning label has less than SURE of the votes -> unsorted (how 3).
+    Returns (type codes, how, names, colour slots); "noise" becomes NOISE."""
+    from sklearn.neighbors import NearestNeighbors
+    labels = np.asarray(ref["label"]).astype(str)
+    names = [n for n in ref["names"] if n != NOISE_LABEL and (labels == n).any()]
+    slots = [ref["names"].index(n) for n in names]
+    code = {n: i for i, n in enumerate(names)}
+    code[NOISE_LABEL] = NOISE
+    n = len(t)
+    typ, how = np.full(n, -1, np.int32), np.full(n, 3, np.int8)
+    own = {k: j for j, k in enumerate(_ids(ref["path"], ref["onset"]))}
+    tau = _spacing(Fr, labels)
+    d, ix = NearestNeighbors(n_neighbors=min(KNN, len(labels))).fit(Fr).kneighbors(F)
+    far = np.zeros(n, bool)
+    for i, k in enumerate(_ids(t["path"], t["onset"])):
+        if k in own:
+            typ[i], how[i] = code[labels[own[k]]], 1
+            continue
+        if d[i, 0] > tau.get(labels[ix[i, 0]], np.inf):
+            far[i], how[i] = True, 4
+            continue
+        w = 1.0 / (d[i] + 1e-6)
+        votes = {}
+        for wj, j in zip(w, ix[i]):
+            votes[labels[j]] = votes.get(labels[j], 0.0) + wj
+        best = max(votes, key=votes.get)
+        if votes[best] / sum(votes.values()) >= SURE:
+            typ[i], how[i] = code[best], 2
+    # far syllables that group together on the map: provisional new types, biggest first
+    groups = pd.Series(cl[far]).value_counts()
+    taken, j = set(names) | set(ref["names"]), 1
+    for c, m in groups.items():
+        if c < 0 or m < min_new:
+            continue
+        while f"new {j}" in taken:
+            j += 1
+        nm = f"new {j}"
+        taken.add(nm)
+        code[nm] = len(names)
+        names.append(nm)
+        slots.append(len(ref["names"]) + len(slots))
+        typ[far & (cl == c)] = code[nm]
+    return typ, how, names, slots
 
 
 # ------------------------------------------------------------------ cutting --
@@ -260,15 +506,33 @@ def build(cfg, store, progress=print, bouts: pd.DataFrame | None = None) -> dict
     t = t.join(bk[["path", "day", "time", "onset", "offset"]].rename(
         columns={"onset": "bout_on", "offset": "bout_off", "time": "bout_time"}), on="key")
     t["bout"] = t["key"].map({k: i for i, k in enumerate(b["key"])}).astype(np.int32)
-    X = P8.astype(np.float32) / 255
-    xy, cl = _types(X, t["dur"].to_numpy())
     order = np.lexsort((t["onset"].to_numpy(), t["bout"].to_numpy()))  # bouts in time, syllables in order
-    t, X, xy, cl = t.iloc[order].reset_index(drop=True), X[order], xy[order], cl[order]
-    mean = np.stack([X[cl == c].mean(axis=0) for c in range(int(cl.max()) + 1)]) if cl.max() >= 0 \
-        else np.zeros((0, NF, NT), np.float32)
+    t, P8 = t.iloc[order].reset_index(drop=True), P8[order]
+    X = P8.astype(np.float32) / 255
+    # the user's corrections: reference examples, featured together with the sample
+    ref, corr = load_reference(cfg), read_corrections(cfg)
+    nr = len(ref["label"]) if ref is not None else 0
+    Xa = np.concatenate([X, ref["patch"].astype(np.float32) / 255]) if nr else X
+    da = np.concatenate([t["dur"].to_numpy(), ref["dur"]]) if nr else t["dur"].to_numpy()
+    Fa = _features(Xa, da)
+    F, Fr = Fa[:len(X)], Fa[len(X):]
+    if corr is not None and str(corr.get("saved", "")) != (ref["absorbed"] if ref else None):
+        ref, Fr = _absorb(corr, t, P8, F, ref, Fr)
+        _save_reference(cfg, ref)
+        progress(f"[syllables] took in the corrections saved {corr.get('saved', '?')}: "
+                 f"{len(ref['label']):,} reference examples, {len(set(ref['label'].tolist()))} labels")
+    xy, cl = _types(X, t["dur"].to_numpy(), F)
+    names, slots, how = None, None, np.zeros(len(t), np.int8)
+    if ref is not None and len(ref["label"]):
+        cl, how, names, slots = _assign(t, F, ref, Fr, cl, max(15, len(t) // 100))
+        info.update(names=names, colours=slots, assigned={str(h): int((how == h).sum()) for h in range(1, 5)})
+    info["reference"] = _ref_stamp(ref)
+    kk = len(names) if names is not None else int(cl.max()) + 1
+    mean = np.stack([X[cl == c].mean(axis=0) if (cl == c).any() else np.zeros((NF, NT), np.float32)
+                     for c in range(kk)]) if kk > 0 else np.zeros((0, NF, NT), np.float32)
     times = [(bt + pd.Timedelta(seconds=float(o) - float(bo))).isoformat()
              for bt, o, bo in zip(t["bout_time"], t["onset"], t["bout_on"])]
-    info.update(types=int(cl.max() + 1), seconds=round(time.time() - t_start, 1))
+    info.update(types=int(kk), seconds=round(time.time() - t_start, 1))
     np.savez_compressed(tmp, path=t["path"].to_numpy(str), day=t["day"].astype(str).to_numpy(str),
                         time=np.array(times, str), bout=t["bout"].to_numpy(np.int32),
                         onset=t["onset"].to_numpy(np.float64), offset=t["offset"].to_numpy(np.float64),
@@ -276,6 +540,7 @@ def build(cfg, store, progress=print, bouts: pd.DataFrame | None = None) -> dict
                         dur=t["dur"].to_numpy(np.float32), freq=t["freq"].to_numpy(np.float32),
                         peak=t["peak"].to_numpy(np.float32), entropy=t["entropy"].to_numpy(np.float32),
                         x=xy[:, 0].astype(np.float32), y=xy[:, 1].astype(np.float32), type=cl.astype(np.int32),
+                        how=how.astype(np.int8),
                         mean_patch=mean.astype(np.float32), meta=json.dumps(info))
     os.replace(tmp, p)
     progress(f"[syllables] {len(t):,} syllables from {len(b)} bouts, {info['types']} types, "
@@ -283,19 +548,26 @@ def build(cfg, store, progress=print, bouts: pd.DataFrame | None = None) -> dict
     return info
 
 
-def _types(X: np.ndarray, dur: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """2-D placement (UMAP) and types (HDBSCAN) from the patches and log duration."""
-    import warnings
-
+def _features(X: np.ndarray, dur: np.ndarray) -> np.ndarray:
+    """Each syllable's features: the patch's main components (PCA) plus its log duration, weighed
+    like a strong component. The reference examples are passed in with the sample, so both share
+    the same features."""
     from sklearn.decomposition import PCA
-
-    from chirpwatcher.embedmap import _umap_class, clusters
     flat = X.reshape(len(X), -1)
     k = int(min(20, len(X) - 1, flat.shape[1]))
     pcs = PCA(n_components=k, random_state=0).fit_transform(flat - flat.mean(axis=0))
     ld = np.log(np.maximum(dur, 1e-3))
     ld = (ld - ld.mean()) / (ld.std() or 1.0) * pcs[:, 0].std() * 1.5  # duration weighs like a strong component
-    F = np.column_stack([pcs, ld])
+    return np.column_stack([pcs, ld])
+
+
+def _types(X: np.ndarray, dur: np.ndarray, F: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """2-D placement (UMAP) and clusters (HDBSCAN) from the features."""
+    import warnings
+
+    from chirpwatcher.embedmap import _umap_class, clusters
+    if F is None:
+        F = _features(X, dur)
     with warnings.catch_warnings():  # umap's notes on its future defaults and on random_state
         warnings.simplefilter("ignore", FutureWarning)
         warnings.simplefilter("ignore", UserWarning)
@@ -313,7 +585,7 @@ def load(cfg) -> tuple[pd.DataFrame, np.ndarray, dict] | None:
             if "type" not in z:
                 return None
             cols = ("path", "day", "time", "bout", "onset", "offset", "bout_on", "bout_off", "dur", "freq", "peak",
-                    "entropy", "x", "y", "type")
+                    "entropy", "x", "y", "type", "how")
             t = pd.DataFrame({c: z[c] for c in cols if c in z})
             mean = z["mean_patch"]
             info = json.loads(str(z["meta"]))
@@ -324,7 +596,16 @@ def load(cfg) -> tuple[pd.DataFrame, np.ndarray, dict] | None:
     t["path"] = t["path"].astype(str)
     t["time"] = pd.to_datetime(t["time"].astype(str), format="ISO8601", errors="coerce")
     t["day"] = pd.to_datetime(t["day"].astype(str)).dt.date
-    t, mean = song_letters(t, mean)
+    if "how" not in t:
+        t["how"] = 0
+    global _NAMES, _COLOURS
+    names, slots = info.get("names"), info.get("colours")
+    t, mean, perm = song_letters(t, mean, with_order=True)
+    if names:  # corrected: names stay as saved, only the numbering follows the song
+        _NAMES = [names[o] for o in perm]
+        _COLOURS = [int(slots[o]) for o in perm] if slots else None
+    else:
+        _NAMES, _COLOURS = None, None
     return t, mean, info
 
 
@@ -544,20 +825,22 @@ def _fewer_backward(order: list[int], c: np.ndarray, window: int, passes: int = 
     return o
 
 
-def song_letters(t: pd.DataFrame, mean: np.ndarray | None = None):
-    """Types renumbered in song order (0 = A = usually first; -1 stays unsorted), and the mean
-    patches to match. Renumbering an already ordered table changes nothing."""
+def song_letters(t: pd.DataFrame, mean: np.ndarray | None = None, with_order: bool = False):
+    """Types renumbered in song order (0 = A = usually first; unsorted and noise stay as they are),
+    and the mean patches to match. Renumbering an already ordered table changes nothing. With
+    `with_order`, also the old number of each new one."""
+    k = max(int(t["type"].max()) + 1, len(mean) if mean is not None else 0) if len(t) else 0
     if not (t["type"] >= 0).any():
-        return t, mean
-    k = int(t["type"].max()) + 1
-    order = position_order(t)
+        return (t, mean, list(range(k))) if with_order else (t, mean)
+    order = position_order(t[t["type"] != NOISE])
     old = order + [c for c in range(k) if c not in order]
-    lut = np.full(k + 1, -1, np.int32)          # the last entry: -1 (unsorted) stays -1
+    lut = np.arange(k, dtype=np.int32)
     lut[old] = np.arange(k)
-    t = t.assign(type=lut[t["type"].to_numpy()])
+    ty = t["type"].to_numpy()
+    t = t.assign(type=np.where(ty >= 0, lut[np.clip(ty, 0, None)], ty))
     if mean is not None and len(mean) == k:
         mean = mean[old]
-    return t, mean
+    return (t, mean, old) if with_order else (t, mean)
 
 
 def day_syntax(t: pd.DataFrame, target_days: int = 3) -> tuple[pd.DataFrame, dict]:

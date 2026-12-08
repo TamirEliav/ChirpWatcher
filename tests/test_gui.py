@@ -1,4 +1,5 @@
 """GUI smoke tests (off-screen). Skipped when PyQt5 is not installed."""
+import json
 import os
 
 import pytest
@@ -163,4 +164,36 @@ def test_what_opens_on_start(app, tmp_path, monkeypatch):
     prefs["start_mode"] = "empty"
     w = MainWindow(None)
     assert w.path is None and w.list.count() == 2  # overview and defaults only
+    w.close()
+
+
+def test_recent_stations(app, tmp_path, monkeypatch):
+    from chirpwatcher.gui.main import RECENT_N, recent_add, recent_read
+    assert recent_read(None) == [] and recent_read("not json") == [] and recent_read('{"a": 1}') == []
+    files = [str((tmp_path / f"s{i}.yaml").resolve()) for i in range(RECENT_N + 2)]
+    r = []
+    for f in files:
+        r = recent_add(r, f)
+    assert r[0] == files[-1] and len(r) == RECENT_N  # newest first, at most RECENT_N
+    r = recent_add(r, files[-3].upper() if os.name == "nt" else files[-3])
+    assert len(r) == RECENT_N and len({os.path.normcase(f) for f in r}) == RECENT_N  # the same file once
+    # the window: opening or saving puts the station first; the menu lists those still there
+    prefs = {}
+    monkeypatch.setattr("chirpwatcher.gui.main.QSettings.value", lambda self, k, *a, **kw: prefs.get(k))
+    monkeypatch.setattr("chirpwatcher.gui.main.QSettings.setValue", lambda self, k, v: prefs.__setitem__(k, v))
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    sa, sb = _write_station(a), _write_station(b)
+    w = MainWindow(str(sa))
+    w.load(str(sb))
+    assert recent_read(prefs["recent"]) == [str(sb.resolve()), str(sa.resolve())]
+    assert prefs["last_config"] == str(sb.resolve())
+    prefs["recent"] = json.dumps([str(sb.resolve()), str(tmp_path / "gone.yaml"), str(sa.resolve())])
+    w._recent_menu_update()
+    items = [x for x in w.recent_menu.actions() if x.isCheckable()]
+    assert [x.toolTip() for x in items] == [str(sb.resolve()), str(sa.resolve())]  # the missing one dropped
+    assert items[0].isChecked() and not items[1].isChecked()  # the open one is ticked
+    items[1].trigger()
+    assert w.path == str(sa.resolve()) and recent_read(prefs["recent"])[0] == str(sa.resolve())
     w.close()

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import json
 import os
 import shutil
 import subprocess
@@ -63,6 +64,32 @@ def startup_choice(mode: str | None, start_file: str | None, last: str | None, c
     if ok(last):
         return str(last), (note + "opened the last station used.") if note else ""
     return None, (note or "No station used before; ") + "started with an empty station."
+
+
+RECENT_N = 10  # station files kept in Open > recent
+
+
+def recent_read(v) -> list[str]:
+    """The recent station files as kept in the settings (a JSON list; tolerant of anything else)."""
+    if isinstance(v, (list, tuple)):
+        return [str(x) for x in v if x]
+    try:
+        got = json.loads(v) if v else []
+    except (TypeError, ValueError):
+        return []
+    return [str(x) for x in got if x] if isinstance(got, list) else []
+
+
+def recent_add(recent: list[str], path, n: int = RECENT_N) -> list[str]:
+    """``path`` first, then the others (each once, the same file in any spelling counted once), at most n."""
+    key = lambda f: os.path.normcase(os.path.abspath(f))
+    out = [str(Path(path).resolve())]
+    for f in recent:
+        if key(f) not in {key(o) for o in out}:
+            out.append(f)
+    return out[:n]
+
+
 SPARK = "▁▂▃▄▅▆▇█"
 
 
@@ -1449,7 +1476,17 @@ class MainWindow(QMainWindow):
             if key:
                 a.setShortcut(key)
             a.triggered.connect(fn)
-            tb.addAction(a)
+            if fn == self.open:  # Open...: click for a file dialog, the arrow for the recent stations
+                self.open_btn = QToolButton()
+                self.open_btn.setDefaultAction(a)
+                self.open_btn.setPopupMode(QToolButton.MenuButtonPopup)
+                self.recent_menu = QMenu(self)
+                self.recent_menu.aboutToShow.connect(self._recent_menu_update)
+                self.open_btn.setMenu(self.recent_menu)
+                a.setToolTip("Open a station file (Ctrl+O); the arrow: the recent ones")
+                tb.addWidget(self.open_btn)
+            else:
+                tb.addAction(a)
         self.start_btn = QToolButton()
         self.start_btn.setText("On start")
         self.start_btn.setPopupMode(QToolButton.InstantPopup)
@@ -1611,6 +1648,47 @@ class MainWindow(QMainWindow):
         self._start_menu_update()
         self.statusBar().showMessage("On start: " + self.start_actions[mode].text(), 8000)
 
+    # ------------------------------------------------------ recent stations --
+    def recent(self) -> list[str]:
+        return recent_read(self.prefs.value("recent"))
+
+    def _remember(self, path: str):
+        """The station just opened or saved: the last used, and first of the recent ones."""
+        self.prefs.setValue("last_config", path)
+        self.prefs.setValue("recent", json.dumps(recent_add(self.recent(), path)))
+
+    def _recent_menu_update(self):
+        m = self.recent_menu
+        m.clear()
+        there = [f for f in self.recent() if Path(f).is_file()]  # moved or deleted ones drop out
+        self.prefs.setValue("recent", json.dumps(there))
+        if not there:
+            m.addAction("No recent stations").setEnabled(False)
+        cur = os.path.normcase(self.path) if self.path else None
+        for i, f in enumerate(there):
+            a = m.addAction(f"{'&' + str(i + 1) if i < 9 else ' '}  {Path(f).name}  —  {Path(f).parent}")
+            a.setToolTip(f)
+            a.setCheckable(True)
+            a.setChecked(os.path.normcase(f) == cur)
+            a.triggered.connect(lambda _=False, f=f: self.open_recent(f))
+        m.addSeparator()
+        m.addAction("Open other...", self.open)
+        c = m.addAction("Clear the list", lambda: self.prefs.setValue("recent", "[]"))
+        c.setEnabled(bool(there))
+
+    def open_recent(self, path: str):
+        if self.path and os.path.normcase(path) == os.path.normcase(self.path):
+            return
+        if not Path(path).is_file():
+            QMessageBox.warning(self, "Not there", f"{path}\n\nis not there any more; it is taken off the list.")
+            self.prefs.setValue("recent", json.dumps([f for f in self.recent() if f != path]))
+            return
+        if not self._maybe_discard():
+            return
+        self.load(path)
+        self.refresh()
+        self.refresh_slow()
+
     # ---------------------------------------------------------- birds ops --
     def add_bird(self, template: dict | None = None):
         if self.station.legacy is not None:
@@ -1709,7 +1787,7 @@ class MainWindow(QMainWindow):
                 self.save_as()
                 return
         self.path, self.station, self.dirty = str(Path(path).resolve()), st, False
-        self.prefs.setValue("last_config", self.path)
+        self._remember(self.path)
         self._title()
         self._rebuild_list()
         self.defaults_page.load(self.station)
@@ -1739,7 +1817,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Cannot save", str(e))
             return False
         self.dirty = False
-        self.prefs.setValue("last_config", self.path)
+        self._remember(self.path)
         self._title()
         self.refresh()
         return True

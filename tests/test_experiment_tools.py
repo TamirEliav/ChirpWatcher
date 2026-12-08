@@ -303,4 +303,41 @@ def test_syllable_types_in_the_report(tmp_path):
     assert "window.CW_SYLDAYS" in idx and '"dragmode":"lasso"' in idx and "plotly_selected" in idx  # a region of the map
     seq = sy.sequences(t)["seq"]
     assert sy.syntax_stats(sy.transition_counts(seq, int(t["type"].max()) + 1))["consistency"] > 0.85  # every C but the last of a bout goes on to A
+    assert 'id="cwcorr"' in idx and "window.CW_CORR" in idx and "Save corrections" in idx
+
+    # corrections: the first day labelled by hand (kind b called "beta", kind a "alpha", kind c not a
+    # syllable); the other days get their types from these labels when the syllables are redone
+    import json
+    first = t["day"] == t["day"].min()
+    names = {"a": "alpha", "b": "beta", "c": "noise"}
+    labels = [[p, round(float(o), 4), names[k]] for p, o, k in zip(t.loc[first, "path"], t.loc[first, "onset"], t.loc[first, "kind"])]
+    sy.corrections_path(cfg).write_text(json.dumps({"version": 1, "saved": "2026-01-01T00:00:00Z", "labels": labels,
+                                                    "names": ["", "beta", "alpha"]}))  # the page's colour order
+    assert sy.corrections_pending(cfg) and sy.needs_build(cfg, store)
+    m2 = sy.build(cfg, store, progress=lambda *_: None)
+    assert not sy.corrections_pending(cfg) and not sy.needs_build(cfg, store)
+    assert m2["names"] == ["beta", "alpha"] and m2["colours"] == [1, 2] and m2["assigned"]["1"] == len(labels)
+    t2, _, _ = sy.load(cfg)
+    t2["kind"] = np.tile(list("abc"), len(t2) // 3)
+    later = t2["day"] != t2["day"].min()
+    assert (t2.loc[later, "how"] == 2).all()  # typed from the labels, none unsure or far
+    got = t2.groupby("kind")["type"].agg(lambda s: set(s.tolist()))
+    assert got["c"] == {sy.NOISE} and len(got["a"]) == 1 and len(got["b"]) == 1
+    assert {sy.type_name(next(iter(got["a"]))), sy.type_name(next(iter(got["b"])))} == {"alpha", "beta"}
+    ref = sy.load_reference(cfg)
+    assert len(ref["label"]) == len(labels) and ref["absorbed"] == "2026-01-01T00:00:00Z"
+    # a second round: beta renamed; the reference follows, names stay as saved
+    t2["name"] = [sy.type_name(c) if c >= 0 else "noise" for c in t2["type"]]
+    labels2 = [[p, float(o), "B-song" if n == "beta" else n] for p, o, n in zip(t2["path"], t2["onset"], t2["name"])]
+    sy.corrections_path(cfg).write_text(json.dumps({"version": 1, "saved": "2026-01-02T00:00:00Z", "labels": labels2,
+                                                    "edits": [{"op": "rename", "from": "beta", "to": "B-song"}]}))
+    m3 = sy.build(cfg, store, progress=lambda *_: None)
+    assert m3["names"] == ["B-song", "alpha"] and m3["assigned"]["1"] == len(t2)
+    assert m3["colours"] == m2["colours"]  # renamed, same colour
+    idx = (write_reports(cfg, store) / "index.html").read_text(encoding="utf-8")
+    assert "B-song" in idx and "typed from your corrections" in idx and "not syllables" in idx
+    # starting over: without the corrections and their reference the syllables are redone from scratch
+    sy.corrections_path(cfg).unlink(); sy._ref_path(cfg).unlink()
+    assert sy.needs_build(cfg, store)
+    assert "names" not in sy.build(cfg, store, progress=lambda *_: None)
     store.close()

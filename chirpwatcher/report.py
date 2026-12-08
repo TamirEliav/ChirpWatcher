@@ -433,7 +433,7 @@ SPEC_JS = r"""
         arcBtn = bar.querySelector('.cwarc');
   const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
   let on = false;
-  cb.checked = false;
+  cb.checked = true;  // on by default; switched on below, once everything is set up
 
   // ---- the page's recordings list (reports/recordings.js, loaded when first needed)
   let files = null, hasArc = false;
@@ -1845,6 +1845,7 @@ SPEC_JS = r"""
   }
   hook();
   window.addEventListener('load', hook);
+  if (cb.checked) cb.dispatchEvent(new Event('change'));
 })();
 """
 
@@ -2994,7 +2995,249 @@ SYL_NOTE = ("A sample of song bouts ({bouts} from {ndays} days) cut into syllabl
 
 
 def _type_colour(c: int) -> str:
-    return CLUSTER_COLORS[c % len(CLUSTER_COLORS)] if c >= 0 else "#b8bcc2"
+    from chirpwatcher import syllables as sy
+    if c == sy.NOISE:
+        return "#6b6f75"
+    return CLUSTER_COLORS[sy.colour_slot(c) % len(CLUSTER_COLORS)] if c >= 0 else "#b8bcc2"
+
+
+HOW = {1: "your label", 2: "typed from your labels", 3: "unsure: between your types", 4: "far from your labelled syllables"}
+
+CORR_CSS = """
+.cwcorr { margin:2px 0 6px; font-size:12px; color:var(--muted); }
+.cwcorr > button { font-size:12px; cursor:pointer; }
+.cwcorr > button.open { font-weight:600; }
+.cwcorr .ccbody { border:1px solid var(--line); border-radius:6px; padding:6px 8px; margin-top:4px; }
+.cwcorr .ccrow { margin:3px 0; display:flex; flex-wrap:wrap; gap:4px 8px; align-items:center; }
+.cwcorr .ccrow b { color:var(--fg); }
+.cwcorr select, .cwcorr input, .cwcorr .ccrow button { font-size:12px; }
+.cwcorr .cce { display:inline-flex; align-items:center; gap:2px; border:1px solid var(--line); border-radius:10px;
+               padding:0 2px 0 8px; }
+.cwcorr .cce button { border:0; background:none; color:var(--muted); cursor:pointer; font-size:14px; padding:0 4px; }
+.cwcorr .cce button:hover { color:#d1495b; }
+.cwcorr [data-c=st] { color:var(--fg); }
+"""
+
+CORR_HTML = """<div class="cwcorr" id="cwcorr"><button type="button" data-c="on" title="merge, rename and move syllable
+types, mark sounds that are not syllables; the corrections also type the syllables of the days to come">&#9998; Correct
+the types&hellip;</button> <span data-c="st"></span><div class="ccbody" hidden>
+<div class="ccrow"><b>Merge</b> <select data-c="mfrom"></select> into <select data-c="mto"></select>
+<button type="button" data-c="merge">merge</button> &middot; <b>Rename</b> <select data-c="rfrom"></select> to
+<input type="text" data-c="rto" size="10" placeholder="new name"> <button type="button" data-c="rename">rename</button></div>
+<div class="ccrow"><b>Selected</b> <span data-c="nsel"></span> &rarr; <select data-c="mvto"></select>
+<input type="text" data-c="mvnew" size="10" placeholder="its name" hidden> <button type="button" data-c="move">move</button></div>
+<div class="ccrow"><b>Changes</b> <span data-c="list"></span></div>
+<div class="ccrow"><button type="button" data-c="save">&#128190; Save corrections</button>
+<button type="button" data-c="reset">undo all</button></div>
+<p class="note">Changes recolour the map at once (the legend keeps the old names until the syllables are redone) and are
+kept in this browser until saved. <b>Save corrections</b> writes <code>syllable_corrections.json</code> into the bird&#39;s
+output folder (Chrome, Edge: choose the folder once; other browsers download the file, to be moved there): a label for
+every syllable shown, i.e. the types as you accept them now. When the syllables are next redone, these become
+<i>reference examples</i>, and every syllable, today&#39;s and the days to come, gets the type of its nearest reference
+examples by sound (spectrogram shape and length). A syllable far from all of them is not forced into a type: groups of
+such syllables appear as new types (&ldquo;new 1&rdquo;, &hellip;) for you to name or merge, the rest stay unsorted.
+Save again after each round of corrections.</p></div></div>"""
+
+CORR_JS = r"""
+(function () {
+  const box = document.getElementById('cwcorr'), C = window.CW_CORR;
+  if (!box || !C) return;
+  const q = s => box.querySelector(s), esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+  const anchor = document.getElementById('syl-map'), gd = anchor && anchor.nextElementSibling && anchor.nextElementSibling.querySelector('.js-plotly-plot');
+  if (!gd) return;
+  const SYL = window.CW_SYL || {}, NOISE = 'noise', show = l => l === null ? 'unsorted' : l === NOISE ? 'not a syllable' : l;
+  // every syllable dot: [trace, point, file, onset, its type's name as built]
+  const arr = v => v && v._inputArray ? v._inputArray : v;
+  const rows = t => {
+    const raw = arr(t.customdata);
+    if (!raw || !raw.length) return [];
+    if (typeof raw[0] === 'object') return raw;
+    const m = +String(t.customdata.shape || '').split(',')[1] || 0;
+    return m ? Array.from({length: raw.length / m}, (_, i) => raw.slice(i * m, i * m + m)) : [];
+  };
+  const dots = [], traces = new Set();
+  gd.data.forEach((t, ti) => rows(t).forEach((r, pi) => {
+    if (r.length < 7 || +r[3] !== 2) return;
+    const c = Math.round(+r[6]), base = c === -2 ? NOISE : c < 0 ? null : (SYL[c] || {}).name || null;
+    dots.push({ti, pi, f: Math.round(+r[0]), on: +r[1], base});
+    traces.add(ti);
+  }));
+  const key = d => d.ti + ':' + d.pi;
+  // colours: the types' own; a new name gets the next colour slot (as the build will give it)
+  const colour = {}, slot = Object.assign({}, C.slots || {});
+  Object.values(SYL).forEach(s => { colour[s.name] = s.color; });
+  let next = Math.max(-1, ...Object.values(slot)) + 1;
+  const colourOf = l => {
+    if (l === null) return '#b8bcc2';
+    if (l === NOISE) return '#6b6f75';
+    if (!colour[l]) { slot[l] = next++; colour[l] = C.palette[slot[l] % C.palette.length]; }
+    return colour[l];
+  };
+  // the type names in colour order, renames in place, for the build (keeps the colours you see)
+  const colourNames = () => {
+    const out = [];
+    Object.entries(slot).forEach(([n, i]) => { out[i] = n; });
+    for (const e of edits) if (e.op === 'rename') { const i = out.indexOf(e.from); if (i >= 0 && !out.includes(e.to)) { out[i] = e.to; slot[e.to] = i; } }
+    for (let i = 0; i < out.length; i++) if (out[i] === undefined) out[i] = '';
+    return out;
+  };
+  // the changes, in order; kept in this browser until saved
+  const store = 'cwcorr:' + (typeof CW_BIRD === 'string' ? CW_BIRD : '') + ':' + C.built;
+  let edits = [];
+  try { edits = (JSON.parse(localStorage.getItem(store) || '[]') || []).map(e => e.op === 'move' ? Object.assign(e, {pts: new Set(e.pts)}) : e); } catch (e) { edits = []; }
+  const keep = () => { try { localStorage.setItem(store, JSON.stringify(edits.map(e => e.op === 'move' ? Object.assign({}, e, {pts: [...e.pts]}) : e))); } catch (e) {} };
+  const label = d => {
+    let l = d.base;
+    for (const e of edits) {
+      if (e.op === 'move') { if (e.pts.has(key(d))) l = e.to; }
+      else if (l === e.from) l = e.to;
+    }
+    return l;
+  };
+  const names = () => {
+    const s = new Set();
+    Object.keys(SYL).map(Number).filter(c => c >= 0).sort((a, b) => a - b).forEach(c => s.add(SYL[c].name));
+    dots.forEach(d => { const l = label(d); if (l !== null && l !== NOISE) s.add(l); });
+    edits.forEach(e => { if (e.to && e.to !== NOISE) s.add(e.to); });
+    return [...s].filter(n => dots.some(d => label(d) === n));
+  };
+  const opts = (sel, list, extra) => {
+    const v = sel.value;
+    sel.innerHTML = list.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('') + (extra || '');
+    if ([...sel.options].some(o => o.value === v)) sel.value = v;
+  };
+  let selected = [];
+  function refresh() {
+    const ns = names();
+    opts(q('[data-c=mfrom]'), ns); opts(q('[data-c=mto]'), ns, '<option value="noise">not a syllable</option>');
+    opts(q('[data-c=rfrom]'), ns);
+    opts(q('[data-c=mvto]'), ns, '<option value="+new">new type&hellip;</option><option value="noise">not a syllable</option>' +
+      '<option value="+none">unsorted</option>');
+    q('[data-c=mvnew]').hidden = q('[data-c=mvto]').value !== '+new';
+    q('[data-c=nsel]').textContent = selected.length ? `${selected.length} syllable${selected.length === 1 ? '' : 's'}` : 'none (draw a box or lasso on the map)';
+    q('[data-c=move]').disabled = !selected.length;
+    const list = q('[data-c=list]');
+    list.innerHTML = edits.length ? edits.map((e, i) => `<span class="cce">${e.op === 'move' ? `${e.n} moved to <b>${esc(show(e.to))}</b>`
+      : e.op === 'rename' ? `<b>${esc(e.from)}</b> renamed <b>${esc(e.to)}</b>` : `<b>${esc(e.from)}</b> merged into <b>${esc(show(e.to))}</b>`}` +
+      `<button type="button" data-u="${i}" title="undo this">&times;</button></span>`).join('') : 'none yet';
+    list.querySelectorAll('[data-u]').forEach(b => b.addEventListener('click', () => { edits.splice(+b.dataset.u, 1); changed(); }));
+    q('[data-c=save]').disabled = false;
+  }
+  function recolour() {
+    const by = {};
+    dots.forEach(d => { (by[d.ti] = by[d.ti] || [])[d.pi] = colourOf(label(d)); });
+    const tis = [...traces];
+    Plotly.restyle(gd, {'marker.color': tis.map(ti => by[ti])}, tis);
+  }
+  function changed() { keep(); refresh(); recolour(); }
+  // a renamed type keeps its colour (and its place in the colour list)
+  const carry = e => { if (e.op === 'rename' && colour[e.from] && !colour[e.to]) { colour[e.to] = colour[e.from]; slot[e.to] = slot[e.from]; } };
+  edits.forEach(carry);
+  const add = e => { carry(e); edits.push(e); changed(); };
+  q('[data-c=merge]').addEventListener('click', () => {
+    const a = q('[data-c=mfrom]').value, b = q('[data-c=mto]').value;
+    if (a && b && a !== b) add({op: 'merge', from: a, to: b});
+  });
+  q('[data-c=rename]').addEventListener('click', () => {
+    const a = q('[data-c=rfrom]').value, b = q('[data-c=rto]').value.trim();
+    if (!a || !b || a === b) return;
+    if (/^(noise|unsorted|not a syllable)$/i.test(b)) { status('That name is taken by the page; choose another.'); return; }
+    add({op: 'rename', from: a, to: b}); q('[data-c=rto]').value = '';
+  });
+  q('[data-c=mvto]').addEventListener('change', refresh);
+  q('[data-c=move]').addEventListener('click', () => {
+    let to = q('[data-c=mvto]').value;
+    if (to === '+none') to = null;
+    else if (to === '+new') {
+      to = q('[data-c=mvnew]').value.trim();
+      if (!to || /^(noise|unsorted|not a syllable)$/i.test(to)) { status('Type a name for the new type.'); return; }
+    }
+    if (!selected.length) return;
+    add({op: 'move', to, pts: new Set(selected.map(key)), n: selected.length});
+    q('[data-c=mvnew]').value = '';
+  });
+  q('[data-c=reset]').addEventListener('click', () => { if (edits.length && confirm('Undo all the changes not saved yet?')) { edits = []; changed(); } });
+  const status = t => { q('[data-c=st]').innerHTML = t; };
+  // the selected region (box or lasso on the map)
+  gd.on('plotly_selected', ev => {
+    const pts = (ev && ev.points) || [], m = new Map(dots.map(d => [key(d), d]));
+    selected = pts.map(p => m.get(p.curveNumber + ':' + (p.pointNumber !== undefined ? p.pointNumber : p.pointIndex))).filter(Boolean);
+    refresh();
+  });
+  gd.on('plotly_deselect', () => { selected = []; refresh(); });
+  q('[data-c=on]').addEventListener('click', () => {
+    const b = q('.ccbody'); b.hidden = !b.hidden;
+    q('[data-c=on]').classList.toggle('open', !b.hidden);
+    if (!b.hidden) { refresh(); if (edits.length) recolour(); }
+  });
+
+  // ---- saving: syllable_corrections.json in the bird's output folder (Chrome, Edge: written there,
+  // the folder chosen once; other browsers: downloaded, to be put there)
+  const idb = (mode, fn) => new Promise((ok, bad) => {
+    const r = indexedDB.open('chirpwatcher_out', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('dirs');
+    r.onerror = () => bad(r.error);
+    r.onsuccess = () => {
+      try { const t = r.result.transaction('dirs', mode), x = fn(t.objectStore('dirs')); t.oncomplete = () => ok(x && x.result); t.onerror = () => bad(t.error); }
+      catch (e) { bad(e); }
+    };
+  });
+  const outName = C.out.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+  async function folder() {
+    let h = null;
+    try { h = await idb('readonly', s => s.get(C.out)); } catch (e) { h = null; }
+    if (h) {
+      let p = await h.queryPermission({mode: 'readwrite'});
+      if (p !== 'granted') p = await h.requestPermission({mode: 'readwrite'});
+      if (p === 'granted') return h;
+    }
+    status(`Choose the bird&#39;s output folder: <code>${esc(C.out)}</code>`);
+    h = await window.showDirectoryPicker({id: 'cwout', mode: 'readwrite'});
+    let models = true;
+    try { await h.getDirectoryHandle('models'); } catch (e) { models = false; }
+    if ((h.name !== outName || !models) && !confirm(`"${h.name}" does not look like the bird's output folder (${C.out}). Save there anyway?`)) return null;
+    try { await idb('readwrite', s => s.put(h, C.out)); } catch (e) {}
+    return h;
+  }
+  q('[data-c=save]').addEventListener('click', async () => {
+    const labels = [];
+    let n = 0;
+    for (const d of dots) {
+      const l = label(d), p = C.files[d.f];
+      if (l === null || !p) continue;
+      labels.push([p, Math.round(d.on * 10000) / 10000, l]); n++;
+    }
+    const summary = edits.map(e => ({op: e.op, from: e.from || null, to: e.to, n: e.n || dots.filter(d => d.base === e.from).length}));
+    const text = JSON.stringify({version: 1, bird: typeof CW_BIRD === 'string' ? CW_BIRD : '', built: C.built, saved: new Date().toISOString(),
+                                 labels, edits: summary, names: colourNames()});
+    const done = where => {
+      edits = []; keep();
+      status(`Saved: a label for each of ${n.toLocaleString()} syllables ${where}. They are taken in when the syllables are next ` +
+             'redone (<code>chirpwatcher report</code>, the watcher&#39;s next update, or GUI: Tools &gt; Redo syllables now); from ' +
+             'then on new syllables are typed from them. The map shows your changes until then.');
+    };
+    try {
+      if (window.showDirectoryPicker) {
+        const h = await folder();
+        if (!h) { status('Not saved.'); return; }
+        const f = await h.getFileHandle(C.file, {create: true}), w = await f.createWritable();
+        await w.write(text); await w.close();
+        done(`to <code>${esc(h.name)}/${esc(C.file)}</code>`);
+        return;
+      }
+    } catch (e) {
+      if (e && e.name === 'AbortError') { status('Not saved.'); return; }
+      status('Could not write to the folder (' + esc(e.message || e) + '); downloading instead.');
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], {type: 'application/json'})); a.download = C.file;
+    document.body.appendChild(a); a.click(); a.remove();
+    done(`as a download: move <code>${esc(C.file)}</code> into <code>${esc(C.out)}</code>`);
+  });
+  if (C.pending) status(`Corrections saved ${esc(C.pending)} are waiting to be taken in (next time the syllables are redone).`);
+  if (edits.length) { q('.ccbody').hidden = false; q('[data-c=on]').classList.add('open'); setTimeout(() => { refresh(); recolour(); }, 0); }
+})();
+"""
 
 
 def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
@@ -3017,6 +3260,7 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
     t["ms"] = t["dur"].astype(float) * 1000
     cnt = t["type"].value_counts()
     types = sorted(c for c in cnt.index if c >= 0) + ([-1] if -1 in cnt.index else [])  # A, B, ...: song order
+    noise = int(cnt.get(sy.NOISE, 0))
     rng = np.random.default_rng(0)
     note = '<p class="note">' + SYL_NOTE.format(bouts=meta.get("bouts", "?"), ndays=meta.get("days", "?"),
                                                  thr=float(meta.get("params", {}).get("threshold_db", 0)),
@@ -3025,6 +3269,8 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
     # 1. syllable map
     fig = go.Figure()
     order = [-1] + [c for c in types if c >= 0] if -1 in types else types  # unsorted drawn first, underneath
+    if noise:
+        order = [sy.NOISE] + order  # "not a syllable": on the map only (so it can be undone), left out of the rest
     groups = []
     for c in order:
         g = t[t["type"] == c]
@@ -3039,10 +3285,12 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
                               g["bout_off"].to_numpy(np.float64), np.full(len(g), float(c)),
                               g["dayi"].to_numpy(np.float64)])
         text = [f"{sy.type_name(c)} · {tm:%Y-%m-%d %H:%M:%S} · {ms:.0f} ms · {f / 1000:.1f} kHz"
-                for tm, ms, f in zip(g["time"], g["ms"], g["freq"])]
+                + (f" · {HOW[h]}" if h in HOW else "")
+                for tm, ms, f, h in zip(g["time"], g["ms"], g["freq"], g["how"].astype(int))]
         fig.add_scattergl(x=g["x"].to_numpy(np.float32), y=g["y"].to_numpy(np.float32), mode="markers",
                           name=f"{sy.type_name(c)} ({len(g):,})", customdata=cd if (idx >= 0).all() else None,
-                          text=text, hovertemplate="%{text}<extra></extra>", legendrank=c + 1 if c >= 0 else 100000,
+                          text=text, hovertemplate="%{text}<extra></extra>",
+                          legendrank=c + 1 if c >= 0 else 100000 - c,
                           marker=dict(size=4, opacity=0.7, color=_type_colour(c), line=dict(width=0)))
     tick = sdays[::max(1, len(sdays) // 8)]
     cbar_day = dict(title="day", thickness=12, tickvals=[dpos[d] for d in tick], ticktext=[f"{d:%b %d}" for d in tick])
@@ -3070,6 +3318,8 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
                       coloraxis=dict(showscale=False, colorscale="Viridis"),
                       xaxis=dict(showticklabels=False, title="", zeroline=False),
                       yaxis=dict(showticklabels=False, title="", zeroline=False, scaleanchor="x"), dragmode="zoom")
+
+    t = t[t["type"] != sy.NOISE].reset_index(drop=True)  # sounds marked "not a syllable": map only
 
     # 2. per day: share of each type, its duration and its pitch
     per = t.groupby(["day", "type"]).agg(n=("ms", "size"), ms=("ms", "median"), f=("freq", "median")).reset_index()
@@ -3149,14 +3399,26 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
              '(width ~ length)</th><th>syllables</th><th>median ms</th><th>mean kHz</th><th>entropy</th>'
              f"<th>days</th><th>share {first:%b %d}</th><th>share {last:%b %d}</th></tr></thead>"
              f"<tbody>{''.join(rows)}</tbody></table></div>")
-    sub = (f'<div class="sub">{len(t):,} syllables, {len([c for c in types if c >= 0])} types</div>')
+    asg = meta.get("assigned")
+    how = (f" &middot; typed from your corrections: {asg.get('1', 0):,} labelled by you, {asg.get('2', 0):,} from "
+           f"your labels, {asg.get('3', 0):,} unsure, {asg.get('4', 0):,} far from them"
+           + (f" &middot; {noise:,} not syllables" if noise else "") if asg else "")
+    sub = (f'<div class="sub">{len(t):,} syllables, {len([c for c in types if c >= 0])} types{how}</div>')
     pal = {int(c): {"name": sy.type_name(c), "color": _type_colour(c)} for c in types}
+    corr = sy.read_corrections(cfg)
+    files = {int(fidx[q]): q for q in set(t["path"]) | set(got[0]["path"]) if q in fidx}
+    cdata = {"out": str(cfg.output_dir), "file": sy.CORRECTIONS, "built": str(meta.get("built", "")),
+             "files": files, "palette": CLUSTER_COLORS,
+             "slots": {sy.type_name(c): sy.colour_slot(int(c)) for c in types if c >= 0},
+             "pending": str(corr.get("saved", "?")) if corr is not None and sy.corrections_pending(cfg) else ""}
     sdays_js = {"days": [f"{d:%b %d}" for d in sdays], "n": [int(tot.get(d, 0)) for d in sdays]}
-    script = f"<script>window.CW_SYL = {json.dumps(pal)};window.CW_SYLDAYS = {json.dumps(sdays_js)};</script>"
+    script = (f"<script>window.CW_SYL = {json.dumps(pal)};window.CW_SYLDAYS = {json.dumps(sdays_js)};"
+              f"window.CW_CORR = {json.dumps(cdata)};</script><script>{CORR_JS}</script>")
     mg = ('<label class="note" style="display:block;margin:2px 0 4px"><input type="checkbox" id="cwmapgraph"> '
           'show the main transitions on the map (the arrows the syntax graph below shows, with its cut-offs; '
           'from the middle of each type&#39;s island)</label>')
-    return (head + sub + note + mg + _anchor("syl-map", "Syllable map", 2) + _fig_html(fig, top=60)
+    corr_bar = f"<style>{CORR_CSS}</style>{CORR_HTML}"
+    return (head + sub + note + corr_bar + mg + _anchor("syl-map", "Syllable map", 2) + _fig_html(fig, top=60)
             + _anchor("syl-days", "Types per day", 2) + _fig_html(f2) + _anchor("syl-types", "Type table", 2) + table
             + _syntax_section(t, sdays, days, cfg, shift, events, fidx, mean) + script)
 
