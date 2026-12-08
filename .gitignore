@@ -18,3 +18,7 @@ models/
 
 .claude/settings.local.json
 .claude/launch.json
+
+# Local station file and its default output folder
+/station.yaml
+chirpwatcher_output/

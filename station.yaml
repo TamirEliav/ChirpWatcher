@@ -1,9 +1,0 @@
-# ChirpWatcher station: shared defaults + one entry per bird.
-# Any setting from config.example.yaml can go under defaults: or a bird's overrides:.
-output_root: D:\Tamir\Work\CODE\ChirpWatcher\chirpwatcher_output
-defaults: {}
-birds:
-- name: config
-  reference: ['D:/Tamir/Work/DATA/birds/24250/SAP_sound_rec/song_examples']
-  output: D:/Tamir/Work/CODE/ChirpWatcher/output
-  root: D:/Tamir/Work/DATA/birds/24250/SAP_sound_rec/by_dph/101
