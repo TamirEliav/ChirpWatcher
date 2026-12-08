@@ -1735,7 +1735,9 @@ def map_section(m: pd.DataFrame, cfg, thr: float, fidx: dict) -> str:
     d0 = pd.Timestamp(days[0])
     m = m.assign(dayn=((m["time"] - d0) / pd.Timedelta(days=1)).astype(np.float32))
     groups = [(c, g) for c, g in m.groupby("cluster")]
-    groups = [x for x in groups if x[0] >= 0] + [x for x in groups if x[0] < 0]
+    # Within a trace the points are in random order (embedmap.load). The scattered windows between
+    # clusters are drawn first, under the clusters; the legend still lists them last.
+    groups = [x for x in groups if x[0] < 0] + [x for x in groups if x[0] >= 0]
     fig = go.Figure()
     for c, g in groups:
         idx = np.array([fidx[p] for p in g["path"]], np.float64)
@@ -1745,7 +1747,7 @@ def map_section(m: pd.DataFrame, cfg, thr: float, fidx: dict) -> str:
                 for t, s, v in zip(g["time"], g["score"].fillna(np.nan), g["vocal"].fillna(np.nan))]
         fig.add_scattergl(x=g["x"].to_numpy(np.float32), y=g["y"].to_numpy(np.float32), mode="markers",
                           name=_cluster_name(c), customdata=cd, text=text, hovertemplate="%{text}<extra></extra>",
-                          marker=dict(size=4, opacity=0.6, color=g["score"].to_numpy(np.float32),
+                          legendrank=c + 1 if c >= 0 else 100000, marker=dict(size=4, opacity=0.6, color=g["score"].to_numpy(np.float32),
                                       coloraxis="coloraxis", line=dict(width=0)))
     score_scale = [[0, "#c9ccd1"], [0.5, "#f0b8bf"], [1, SONG_C]]
     def colour(col, scale, lo, hi, title):
@@ -1778,7 +1780,7 @@ def map_section(m: pd.DataFrame, cfg, thr: float, fidx: dict) -> str:
                       dragmode="zoom")
 
     rows = []
-    for c, g in groups:
+    for c, g in groups[1:] + groups[:1] if groups and groups[0][0] < 0 else groups:  # table: clusters, then the rest
         sc = g["score"]
         rows.append(f'<tr><td class="l">{_cluster_name(c)}</td><td>{len(g):,}</td>'
                     f"<td>{100 * (sc >= thr).mean():.0f}%</td><td>{sc.median():.2f}</td>"

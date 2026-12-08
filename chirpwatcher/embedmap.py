@@ -197,5 +197,9 @@ def load(cfg, store) -> pd.DataFrame | None:
     m = m.merge(sc.drop(columns="start"), on=["path", "k"], how="inner").drop(columns="k")
     m["rec_time"] = pd.to_datetime(m["rec_time"], format="ISO8601", errors="coerce")
     m["time"] = m["rec_time"] + pd.to_timedelta(m["start"], unit="s")
+    # Random drawing order (the same every time): in time order the latest windows would be
+    # drawn on top and hide earlier ones, so colouring by day would suggest a drift that is
+    # only overplotting.
+    m = m.sample(frac=1.0, random_state=0).reset_index(drop=True)
     m.attrs["meta"] = meta
     return m

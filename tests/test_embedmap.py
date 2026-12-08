@@ -109,6 +109,8 @@ def test_map_build_load_and_page(tmp_path):
     assert meta["n_points"] == 120 and not embedmap.needs_build(cfg, store)
     m = embedmap.load(cfg, store)
     assert len(m) == 120 and {"x", "y", "cluster", "score", "time"} <= set(m.columns)
+    # drawn in a fixed random order, not in time order (later windows would hide earlier ones)
+    assert not m["time"].is_monotonic_increasing and m["path"].tolist() == embedmap.load(cfg, store)["path"].tolist()
     # song and call windows end up apart: each cluster is (almost) one kind
     for _, g in m[m["cluster"] >= 0].groupby("cluster"):
         assert (g["score"] > 0.5).mean() in (0.0, 1.0)
