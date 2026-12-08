@@ -22,6 +22,14 @@ clustering: each syllable gets the label of its nearest reference examples in th
 (``_assign``). A syllable far from every example (see ``_assign``) is not forced into a type:
 groups of such syllables become provisional types ("new 1", ...), the rest stay unsorted.
 Type names then stay as saved (letters only for analyses without corrections).
+Following the song (``development.syllables.follow_song``): syllables typed surely from the
+labels become extra examples of half the weight, so a syllable that is unsure or far from the
+user's examples but close to recent syllables of a type (a type that drifts as the song
+develops) still gets that type (how 5).
+
+Review aids, kept with the analysis: each syllable's NBR nearest neighbours by sound (for
+`merge_suggestions`: two types that sound alike and sit in the same places in the song), its
+cluster on the map, and its distance from the user's examples (in units of their usual spacing).
 
 Saved to ``<output>/models/syllables.npz`` and rebuilt with the overview report when a new day
 of song has come in or the bouts grew by a quarter (``needs_build``), or on
@@ -51,6 +59,10 @@ KNN = 7                                  # reference examples consulted per syll
 NEAR = 2.0                               # "near": within NEAR x the 95th percentile of a type's spacing
 SURE = 0.6                               # the winning label's share of the neighbours' (weighted) votes
 REF_CAP = 600                            # reference examples kept per label
+FOLLOW_SURE = 0.8                        # following the song: a syllable typed this surely ...
+FOLLOW_W = 0.5                           # ... becomes an example of half the weight of the user's own
+FOLLOW_PASSES = 5                        # rounds of following (each can reach one step further)
+NBR = 10                                 # each syllable's nearest neighbours by sound, kept for merge suggestions
 NF, NT = 40, 32          # spectrogram patch size (frequency bins x time bins)
 NFFT, HOP = 512, 64      # finer time steps than tier 1: syllables are tens of ms long
 PAD = 0.3                # s read around each bout, so its quiet floor is found
@@ -296,17 +308,23 @@ def _absorb(corr: dict, t: pd.DataFrame, P8: np.ndarray, F: np.ndarray, ref: dic
 
 
 def _assign(t: pd.DataFrame, F: np.ndarray, ref: dict, Fr: np.ndarray, cl: np.ndarray,
-            min_new: int) -> tuple[np.ndarray, np.ndarray, list[str], list[int]]:
+            min_new: int, follow: bool = True) -> tuple[np.ndarray, np.ndarray, list[str], list[int], np.ndarray]:
     """Types from the reference examples. A syllable that is an example keeps its label (how 1).
     Any other gets the label of its KNN nearest examples (votes weighted by 1 / distance; how 2),
     unless
       - it is *far*: its nearest example is further than that example's label reaches ("near" =
         within NEAR x the 95th percentile of the distances between neighbouring examples of that
-        label, so tight types reach less far than loose ones) -> how 4; far syllables that share a
-        cluster of the map (at least `min_new` of them) become a provisional type "new 1", ...;
-        the others stay unsorted;
+        label, so tight types reach less far than loose ones) -> how 4;
       - or *unsure*: the winning label has less than SURE of the votes -> unsorted (how 3).
-    Returns (type codes, how, names, colour slots); "noise" becomes NOISE."""
+    With `follow` (a type that drifts as the song develops): the syllables typed with at least
+    FOLLOW_SURE of the votes and within 1.5 usual spacings of the examples that typed them join the
+    examples (weight FOLLOW_W, the reach of their label) and the far ones are voted again, up to
+    FOLLOW_PASSES times, each reaching a step further: those typed now are how 5. (Unsure ones,
+    between two of the user's types, stay unsorted: the user's call.)
+    Far syllables left that share a cluster of the map (at least `min_new` of them) become a
+    provisional type "new 1", ...; the others stay unsorted.
+    Returns (type codes, how, names, colour slots, distance from the user's examples in units of
+    the usual spacing of the nearest one's label: NEAR = far); "noise" becomes NOISE."""
     from sklearn.neighbors import NearestNeighbors
     labels = np.asarray(ref["label"]).astype(str)
     names = [n for n in ref["names"] if n != NOISE_LABEL and (labels == n).any()]
@@ -315,25 +333,63 @@ def _assign(t: pd.DataFrame, F: np.ndarray, ref: dict, Fr: np.ndarray, cl: np.nd
     code[NOISE_LABEL] = NOISE
     n = len(t)
     typ, how = np.full(n, -1, np.int32), np.full(n, 3, np.int8)
+    share = np.zeros(n)
     own = {k: j for j, k in enumerate(_ids(ref["path"], ref["onset"]))}
+    ownrow = np.array([own.get(k, -1) for k in _ids(t["path"], t["onset"])])
     tau = _spacing(Fr, labels)
-    d, ix = NearestNeighbors(n_neighbors=min(KNN, len(labels))).fit(Fr).kneighbors(F)
-    far = np.zeros(n, bool)
-    for i, k in enumerate(_ids(t["path"], t["onset"])):
-        if k in own:
-            typ[i], how[i] = code[labels[own[k]]], 1
-            continue
-        if d[i, 0] > tau.get(labels[ix[i, 0]], np.inf):
-            far[i], how[i] = True, 4
-            continue
-        w = 1.0 / (d[i] + 1e-6)
-        votes = {}
-        for wj, j in zip(w, ix[i]):
-            votes[labels[j]] = votes.get(labels[j], 0.0) + wj
-        best = max(votes, key=votes.get)
-        if votes[best] / sum(votes.values()) >= SURE:
-            typ[i], how[i] = code[best], 2
+
+    def vote(rows, E, lab, wt):
+        """Votes for `rows` among examples E (labels lab, weights wt): (label, share, far, distance
+        to the nearest in units of its label's usual spacing)."""
+        if not len(rows):
+            return []
+        d, ix = NearestNeighbors(n_neighbors=min(KNN, len(lab))).fit(E).kneighbors(F[rows])
+        reach = np.array([tau.get(x, np.inf) for x in lab[ix[:, 0]]])
+        out = []
+        for i in range(len(rows)):
+            w = wt[ix[i]] / (d[i] + 1e-6)
+            votes = {}
+            for wj, j in zip(w, ix[i]):
+                votes[lab[j]] = votes.get(lab[j], 0.0) + wj
+            best = max(votes, key=votes.get)
+            out.append((best, votes[best] / sum(votes.values()), d[i, 0] > reach[i], d[i, 0] / reach[i] * NEAR))
+        return out
+
+    dist = np.zeros(n, np.float32)
+    rest = np.flatnonzero(ownrow < 0)
+    for i in np.flatnonzero(ownrow >= 0):
+        typ[i], how[i], share[i] = code[labels[ownrow[i]]], 1, 1.0
+    for i, (best, sh, far, du) in zip(rest, vote(rest, Fr, labels, np.ones(len(labels)))):
+        dist[i] = du
+        if far:
+            how[i] = 4
+        elif sh >= SURE:
+            typ[i], how[i], share[i] = code[best], 2, sh
+    lab_of = {v: k for k, v in code.items()}
+    step = dist.copy()  # distance to the examples that typed it (the user's, or for how 5 the followers')
+    for _ in range(FOLLOW_PASSES if follow else 0):
+        fol = np.flatnonzero(np.isin(how, (2, 5)) & (share >= FOLLOW_SURE) & (step <= NEAR * 0.75))
+        todo = np.flatnonzero(how == 4)
+        if not len(fol) or not len(todo):
+            break
+        flab = np.array([lab_of[c] for c in typ[fol]])
+        keep = []
+        for nm in set(flab.tolist()):  # at most REF_CAP followers per label, spread over the sample
+            ix = np.flatnonzero(flab == nm)
+            keep += ix[np.linspace(0, len(ix) - 1, REF_CAP).astype(int)].tolist() if len(ix) > REF_CAP else ix.tolist()
+        fol, flab = fol[sorted(set(keep))], flab[sorted(set(keep))]
+        E = np.concatenate([Fr, F[fol]])
+        lab = np.concatenate([labels, flab])
+        wt = np.concatenate([np.ones(len(labels)), np.full(len(fol), FOLLOW_W)])
+        changed = 0
+        for i, (best, sh, far, du) in zip(todo, vote(todo, E, lab, wt)):
+            if not far and sh >= SURE:
+                typ[i], how[i], share[i], step[i] = code[best], 5, sh, du
+                changed += 1
+        if not changed:
+            break
     # far syllables that group together on the map: provisional new types, biggest first
+    far = how == 4
     groups = pd.Series(cl[far]).value_counts()
     taken, j = set(names) | set(ref["names"]), 1
     for c, m in groups.items():
@@ -347,7 +403,89 @@ def _assign(t: pd.DataFrame, F: np.ndarray, ref: dict, Fr: np.ndarray, cl: np.nd
         names.append(nm)
         slots.append(len(ref["names"]) + len(slots))
         typ[far & (cl == c)] = code[nm]
-    return typ, how, names, slots
+    return typ, how, names, slots, dist
+
+
+def _neighbours(F: np.ndarray) -> np.ndarray:
+    """Each syllable's NBR nearest other syllables by sound (row numbers)."""
+    from sklearn.neighbors import NearestNeighbors
+    k = min(NBR + 1, len(F))
+    _, ix = NearestNeighbors(n_neighbors=k).fit(F).kneighbors(F)
+    return ix[:, 1:].astype(np.int32)
+
+
+def neighbours(cfg) -> np.ndarray | None:
+    """The NBR nearest syllables by sound of each syllable of the analysis (row numbers in `load`'s
+    table), or None when built before they were kept."""
+    try:
+        with np.load(path(cfg), allow_pickle=False) as z:
+            return z["nbr"] if "nbr" in z else None
+    except Exception:
+        return None
+
+
+def _jsd(p: np.ndarray, q: np.ndarray) -> float:
+    """Jensen-Shannon divergence (bits, 0..1) of two count vectors."""
+    p, q = p / max(p.sum(), 1e-12), q / max(q.sum(), 1e-12)
+    m = (p + q) / 2
+    kl = lambda a: float(np.sum(a[a > 0] * np.log2(a[a > 0] / m[a > 0])))
+    return 0.5 * kl(p) + 0.5 * kl(q)
+
+
+def merge_suggestions(t: pd.DataFrame, nbr: np.ndarray, min_n: int = 10, min_sound: float = 0.02,
+                      min_context: float = 0.5, top: int = 12) -> list[dict]:
+    """Pairs of types that may be one syllable split in two: they **sound alike** (of the NBR
+    nearest syllables by sound of one type's syllables, the share that are of the other type; the
+    larger of the two ways round) and sit in the **same places in the song** (1 - the Jensen-
+    Shannon divergence of what follows them and of what precedes them, averaged; the two counted
+    as one where they follow each other). `t` is `load`'s table (all rows, in order), `nbr` from
+    `neighbours`. Best first (score = sound x context): [{a, b, na, nb, sound, context, score}]."""
+    ty = t["type"].to_numpy()
+    k = int(ty.max()) + 1 if (ty >= 0).any() else 0
+    cnt = np.bincount(ty[ty >= 0], minlength=k) if k else np.zeros(0, int)
+    if k < 2 or nbr is None or len(nbr) != len(t):
+        return []
+    # sound: neighbour shares, S[a, b] = share of a's syllables' neighbours that are b
+    S = np.zeros((k, k))
+    nt = ty[nbr]
+    for a in range(k):
+        rows = ty == a
+        if rows.any():
+            v = nt[rows].ravel()
+            v = v[v >= 0]
+            S[a] = np.bincount(v, minlength=k)[:k] / max(1, rows.sum() * nbr.shape[1])
+    # context: next / previous symbol counts (types, k = unsorted, k + 1 = start or end of the bout)
+    u = t.sort_values(["bout", "onset"], kind="stable")
+    u = u[u["type"] != NOISE]
+    b, y = u["bout"].to_numpy(), u["type"].to_numpy()
+    y = np.where(y < 0, k, y)
+    nxt, prv = np.zeros((k + 1, k + 2)), np.zeros((k + 1, k + 2))
+    for i in range(len(y)):
+        nx = y[i + 1] if i + 1 < len(y) and b[i + 1] == b[i] else k + 1
+        pv = y[i - 1] if i > 0 and b[i - 1] == b[i] else k + 1
+        nxt[y[i], nx] += 1
+        prv[y[i], pv] += 1
+    out = []
+    for a in range(k):
+        for c in range(a + 1, k):
+            if cnt[a] < min_n or cnt[c] < min_n:
+                continue
+            sound = max(S[a, c], S[c, a])
+            if sound < min_sound:
+                continue
+
+            def ctx(M):  # the two as one symbol: a -> c and c -> a count as "itself"
+                ra, rc = M[a].copy(), M[c].copy()
+                for r in (ra, rc):
+                    r[a] += r[c]
+                    r[c] = 0
+                return 1 - _jsd(ra, rc)
+            context = (ctx(nxt) + ctx(prv)) / 2
+            if context < min_context:
+                continue
+            out.append({"a": a, "b": c, "na": int(cnt[a]), "nb": int(cnt[c]), "sound": round(float(sound), 3),
+                        "context": round(float(context), 3), "score": round(float(sound * context), 4)})
+    return sorted(out, key=lambda r: -r["score"])[:top]
 
 
 # ------------------------------------------------------------------ cutting --
@@ -522,10 +660,14 @@ def build(cfg, store, progress=print, bouts: pd.DataFrame | None = None) -> dict
         progress(f"[syllables] took in the corrections saved {corr.get('saved', '?')}: "
                  f"{len(ref['label']):,} reference examples, {len(set(ref['label'].tolist()))} labels")
     xy, cl = _types(X, t["dur"].to_numpy(), F)
+    cluster = cl.copy()  # the map's own clusters, kept for the review of what the labels don't cover
     names, slots, how = None, None, np.zeros(len(t), np.int8)
+    refd = np.full(len(t), np.nan, np.float32)
     if ref is not None and len(ref["label"]):
-        cl, how, names, slots = _assign(t, F, ref, Fr, cl, max(15, len(t) // 100))
-        info.update(names=names, colours=slots, assigned={str(h): int((how == h).sum()) for h in range(1, 5)})
+        follow = bool(sc.get("follow_song", True))
+        cl, how, names, slots, refd = _assign(t, F, ref, Fr, cl, max(15, len(t) // 100), follow)
+        info.update(names=names, colours=slots, follow=follow,
+                    assigned={str(h): int((how == h).sum()) for h in range(1, 6)})
     info["reference"] = _ref_stamp(ref)
     kk = len(names) if names is not None else int(cl.max()) + 1
     mean = np.stack([X[cl == c].mean(axis=0) if (cl == c).any() else np.zeros((NF, NT), np.float32)
@@ -540,8 +682,8 @@ def build(cfg, store, progress=print, bouts: pd.DataFrame | None = None) -> dict
                         dur=t["dur"].to_numpy(np.float32), freq=t["freq"].to_numpy(np.float32),
                         peak=t["peak"].to_numpy(np.float32), entropy=t["entropy"].to_numpy(np.float32),
                         x=xy[:, 0].astype(np.float32), y=xy[:, 1].astype(np.float32), type=cl.astype(np.int32),
-                        how=how.astype(np.int8),
-                        mean_patch=mean.astype(np.float32), meta=json.dumps(info))
+                        how=how.astype(np.int8), cluster=cluster.astype(np.int32), refd=refd.astype(np.float32),
+                        nbr=_neighbours(F), mean_patch=mean.astype(np.float32), meta=json.dumps(info))
     os.replace(tmp, p)
     progress(f"[syllables] {len(t):,} syllables from {len(b)} bouts, {info['types']} types, "
              f"in {info['seconds']:.0f}s -> {p}")
@@ -585,7 +727,7 @@ def load(cfg) -> tuple[pd.DataFrame, np.ndarray, dict] | None:
             if "type" not in z:
                 return None
             cols = ("path", "day", "time", "bout", "onset", "offset", "bout_on", "bout_off", "dur", "freq", "peak",
-                    "entropy", "x", "y", "type", "how")
+                    "entropy", "x", "y", "type", "how", "cluster", "refd")
             t = pd.DataFrame({c: z[c] for c in cols if c in z})
             mean = z["mean_patch"]
             info = json.loads(str(z["meta"]))
@@ -598,6 +740,10 @@ def load(cfg) -> tuple[pd.DataFrame, np.ndarray, dict] | None:
     t["day"] = pd.to_datetime(t["day"].astype(str)).dt.date
     if "how" not in t:
         t["how"] = 0
+    if "cluster" not in t:
+        t["cluster"] = -1
+    if "refd" not in t:
+        t["refd"] = np.nan
     global _NAMES, _COLOURS
     names, slots = info.get("names"), info.get("colours")
     t, mean, perm = song_letters(t, mean, with_order=True)

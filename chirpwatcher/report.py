@@ -3001,7 +3001,8 @@ def _type_colour(c: int) -> str:
     return CLUSTER_COLORS[sy.colour_slot(c) % len(CLUSTER_COLORS)] if c >= 0 else "#b8bcc2"
 
 
-HOW = {1: "your label", 2: "typed from your labels", 3: "unsure: between your types", 4: "far from your labelled syllables"}
+HOW = {1: "your label", 2: "typed from your labels", 3: "unsure: between your types", 4: "far from your labelled syllables",
+       5: "typed by following the song (near recent syllables typed from your labels)"}
 
 CORR_CSS = """
 .cwcorr { margin:2px 0 6px; font-size:12px; color:var(--muted); }
@@ -3016,6 +3017,60 @@ CORR_CSS = """
 .cwcorr .cce button { border:0; background:none; color:var(--muted); cursor:pointer; font-size:14px; padding:0 4px; }
 .cwcorr .cce button:hover { color:#d1495b; }
 .cwcorr [data-c=st] { color:var(--fg); }
+"""
+
+REVIEW_CSS = """
+.cwrev { margin:4px 0 6px; font-size:12px; color:var(--muted); border:1px solid var(--line); border-radius:6px; padding:2px 8px; }
+.cwrev > summary { cursor:pointer; color:var(--fg); font-weight:600; padding:3px 0; }
+.cwrev > summary .n { font-weight:400; color:var(--muted); }
+.cwrev table { border-collapse:collapse; margin:4px 0; }
+.cwrev td, .cwrev th { padding:2px 8px; text-align:left; vertical-align:middle; border-bottom:1px solid var(--line); }
+.cwrev th { font-weight:600; color:var(--muted); }
+.cwrev td.num { text-align:right; font-variant-numeric:tabular-nums; }
+.cwrev img { vertical-align:middle; border-radius:3px; margin-right:4px; }
+.cwrev button { font-size:12px; cursor:pointer; }
+.cwrev .rs { color:var(--fg); }
+"""
+
+REVIEW_JS = r"""
+(function () {
+  const S = () => window.cwSpec, R = window.CW_REVIEW || {};
+  let playing = 0;
+  async function play(cds, btn, msg) {
+    const sp = S();
+    if (!sp || !sp.on()) { msg.textContent = 'Tick \u201cShow spectrograms\u201d at the top of the page to hear them.'; return; }
+    const me = ++playing;
+    msg.textContent = '';
+    btn.disabled = true;
+    try {
+      const ctx = sp.ctx();
+      if (ctx.state === 'suspended') await ctx.resume();
+      const clips = await Promise.all(cds.map(cd => sp.clip(cd)));
+      const rate = sp.rate ? sp.rate() : 1;
+      let t0 = ctx.currentTime + 0.05;
+      for (const c of clips) {
+        if (me !== playing) break;
+        const b = ctx.createBuffer(1, c.x.length, c.sr); b.copyToChannel(c.x, 0);
+        const s = ctx.createBufferSource(); s.buffer = b; s.playbackRate.value = rate; s.connect(ctx.destination);
+        s.start(t0);
+        t0 += c.x.length / c.sr / rate + 0.35;
+      }
+      setTimeout(() => { btn.disabled = false; }, Math.max(0, (t0 - ctx.currentTime) * 1000));
+    } catch (e) { msg.textContent = ' ' + (e && e.message || e); btn.disabled = false; }
+  }
+  document.querySelectorAll('.cwrev').forEach(box => {
+    const msg = box.querySelector('.rs');
+    box.querySelectorAll('[data-play]').forEach(b => b.addEventListener('click', () => play((R.play || {})[b.dataset.play] || [], b, msg)));
+    box.querySelectorAll('[data-merge]').forEach(b => b.addEventListener('click', () => {
+      if (!window.cwCorr) { msg.textContent = 'The map is needed for corrections.'; return; }
+      const [a, to] = JSON.parse(b.dataset.merge);
+      if (window.cwCorr.merge(a, to)) { b.disabled = true; b.textContent = 'merged \u2713'; }
+    }));
+    box.querySelectorAll('[data-sel]').forEach(b => b.addEventListener('click', () => {
+      if (window.cwCorr) window.cwCorr.select((R.sel || {})[b.dataset.sel] || [], b.dataset.what || '');
+    }));
+  });
+})();
 """
 
 CORR_HTML = """<div class="cwcorr" id="cwcorr"><button type="button" data-c="on" title="merge, rename and move syllable
@@ -3170,6 +3225,40 @@ CORR_JS = r"""
     q('[data-c=on]').classList.toggle('open', !b.hidden);
     if (!b.hidden) { refresh(); if (edits.length) recolour(); }
   });
+  // for the suggested merges and the review: merge two types, or select given syllables on the map
+  const openPanel = () => {
+    const b = q('.ccbody');
+    if (b.hidden) { b.hidden = false; q('[data-c=on]').classList.add('open'); refresh(); if (edits.length) recolour(); }
+  };
+  const near = (a, b) => Math.abs(a - b) < 0.002;
+  window.cwCorr = {
+    names: () => names(),
+    merge: (a, b) => {
+      openPanel();
+      const ns = names();
+      if (!ns.includes(a) || (b !== NOISE && !ns.includes(b))) {
+        status(`<b>${esc(!ns.includes(a) ? a : b)}</b> is not a type any more (merged or renamed above).`); return false;
+      }
+      add({op: 'merge', from: a, to: b});
+      status(`Merged <b>${esc(a)}</b> into <b>${esc(b)}</b> (not saved yet).`);
+      box.scrollIntoView({behavior: 'smooth', block: 'start'});
+      return true;
+    },
+    select: (ids, what) => {  // ids: [[file, onset], ...]
+      openPanel();
+      const by = new Map();
+      ids.forEach(([f, on]) => { (by.get(f) || by.set(f, []).get(f)).push(on); });
+      selected = dots.filter(d => (by.get(d.f) || []).some(on => near(on, d.on)));
+      const per = {};
+      selected.forEach(d => { (per[d.ti] = per[d.ti] || []).push(d.pi); });
+      const tis = [...traces];
+      Plotly.restyle(gd, {selectedpoints: tis.map(ti => per[ti] || [])}, tis);
+      refresh();
+      status(`${selected.length} syllables${what ? ' of ' + esc(what) : ''} selected on the map: move them (below) to a type, ` +
+             'a new type or <i>not a syllable</i>; double-click the map to clear.');
+      box.scrollIntoView({behavior: 'smooth', block: 'start'});
+    },
+  };
 
   // ---- saving: syllable_corrections.json in the bird's output folder (Chrome, Edge: written there,
   // the folder chosen once; other browsers: downloaded, to be put there)
@@ -3401,7 +3490,8 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
              f"<tbody>{''.join(rows)}</tbody></table></div>")
     asg = meta.get("assigned")
     how = (f" &middot; typed from your corrections: {asg.get('1', 0):,} labelled by you, {asg.get('2', 0):,} from "
-           f"your labels, {asg.get('3', 0):,} unsure, {asg.get('4', 0):,} far from them"
+           f"your labels" + (f", {asg.get('5', 0):,} by following the song" if asg.get("5") else "")
+           + f", {asg.get('3', 0):,} unsure, {asg.get('4', 0):,} far from them"
            + (f" &middot; {noise:,} not syllables" if noise else "") if asg else "")
     sub = (f'<div class="sub">{len(t):,} syllables, {len([c for c in types if c >= 0])} types{how}</div>')
     pal = {int(c): {"name": sy.type_name(c), "color": _type_colour(c)} for c in types}
@@ -3418,9 +3508,176 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
           'show the main transitions on the map (the arrows the syntax graph below shows, with its cut-offs; '
           'from the middle of each type&#39;s island)</label>')
     corr_bar = f"<style>{CORR_CSS}</style>{CORR_HTML}"
-    return (head + sub + note + corr_bar + mg + _anchor("syl-map", "Syllable map", 2) + _fig_html(fig, top=60)
+    review, rdata, drift = _syllable_review(cfg, got[0], t, meta, mean, fidx, sdays, days)
+    script += (f"<style>{REVIEW_CSS}</style><script>window.CW_REVIEW = {json.dumps(rdata)};</script>"
+               f"<script>{REVIEW_JS}</script>")
+    return (head + sub + note + review + corr_bar + mg + _anchor("syl-map", "Syllable map", 2) + _fig_html(fig, top=60)
+            + drift
             + _anchor("syl-days", "Types per day", 2) + _fig_html(f2) + _anchor("syl-types", "Type table", 2) + table
             + _syntax_section(t, sdays, days, cfg, shift, events, fidx, mean) + script)
+
+
+def _cd(x, fidx: dict, c: int) -> list | None:
+    """A syllable as the map's dots carry it: [file, on, off, 2, bout on, off, type, day number]."""
+    f = fidx.get(x["path"], -1)
+    if f < 0:
+        return None
+    return [f, round(float(x["onset"]), 4), round(float(x["offset"]), 4), 2, round(float(x["bout_on"]), 4),
+            round(float(x["bout_off"]), 4), int(c), float(x.get("dayi", 0))]
+
+
+def _syllable_review(cfg, tall: pd.DataFrame, t: pd.DataFrame, meta: dict, mean, fidx: dict, sdays: list,
+                     days: list) -> tuple[str, dict, str]:
+    """Two boxes above the syllable map, (html, data for the page, the drift plot's html):
+    *Suggested merges* (types that sound alike and sit in the same places in the song, from
+    `syllables.merge_suggestions`) and, once there are corrections, *Since your last correction*
+    (the days after the latest one you labelled: how their syllables were typed, new types, islands
+    of the map without any of your labels, and how far each type has moved from your examples)."""
+    from chirpwatcher import syllables as sy
+    fidx = fidx or {}
+    play, sel = {}, {}
+    rng = np.random.default_rng(1)
+    reps = sy.representatives(t)
+    img = lambda c, h=40: (f'<img src="{sy.patch_png(mean[c], int(min(160, max(12, ms_of(c)))), h)}" alt="" '
+                           f'title="average spectrogram of {html.escape(sy.type_name(c))}">'
+                           if mean is not None and 0 <= c < len(mean) else "")
+    med = t.groupby("type")["dur"].median()
+    ms_of = lambda c: float(med.get(c, 0.05)) * 1000
+    chip = lambda c: (f'<span style="color:{_type_colour(c)}">&#9632;</span> <b>{html.escape(sy.type_name(c))}</b>')
+
+    def cds(rows, c):
+        return [r for r in (_cd(t.iloc[i], fidx, c) for i in rows) if r]
+    out = []
+    # 1. suggested merges
+    sugg = sy.merge_suggestions(tall, sy.neighbours(cfg))
+    present = set(t["type"].unique())
+    sugg = [r for r in sugg if r["a"] in present and r["b"] in present]
+    if sy.neighbours(cfg) is None:
+        body = ('<p class="note">Redo the syllables (GUI: Tools, <i>Redo syllables now</i>, or '
+                '<code>chirpwatcher development --syllables</code>) to see suggestions.</p>')
+    elif not sugg:
+        body = '<p class="note">No two types both sound alike and sit in the same places in the song.</p>'
+    else:
+        trs = []
+        for i, r in enumerate(sugg):
+            a, b = r["a"], r["b"]
+            small, big = (a, b) if r["na"] <= r["nb"] else (b, a)
+            ra, rb = cds(reps.get(a, []), a), cds(reps.get(b, []), b)
+            play[f"m{i}"] = [x for pair in zip(ra[:3], rb[:3]) for x in pair]
+            trs.append(f"<tr><td>{img(a)}{chip(a)} <span class=n>({r['na']:,})</span></td>"
+                       f"<td>{img(b)}{chip(b)} <span class=n>({r['nb']:,})</span></td>"
+                       f'<td class="num">{100 * r["sound"]:.0f}%</td><td class="num">{100 * r["context"]:.0f}%</td>'
+                       f'<td><button type="button" data-play="m{i}" title="their most typical renditions, in turn: '
+                       f'{html.escape(sy.type_name(a))} {html.escape(sy.type_name(b))} ...">&#9654; in turn</button> '
+                       f"<button type=\"button\" data-merge='{html.escape(json.dumps([sy.type_name(small), sy.type_name(big)]))}'>"
+                       f"merge {html.escape(sy.type_name(small))} into {html.escape(sy.type_name(big))}</button></td></tr>")
+        body = ('<p class="note">Over-splitting leaves a trace: the two halves of one syllable <b>sound alike</b> (share '
+                'of one type&#39;s nearest syllables by sound that are of the other) and sit in <b>the same places in '
+                'the song</b> (how alike what comes before and after them is; 100% = the same). Listen, then merge: '
+                'the merge goes into <i>Correct the types</i> below, to be saved there.</p>'
+                '<table><thead><tr><th>type</th><th>type</th><th>sound alike</th><th>same place</th><th></th></tr>'
+                f"</thead><tbody>{''.join(trs)}</tbody></table>")
+    n_s = f' <span class="n">({len(sugg)})</span>' if sugg else ""
+    out.append(f'<details class="cwrev"{" open" if sugg else ""}><summary>Suggested merges{n_s}</summary>{body}'
+               '<span class="rs"></span></details>')
+
+    # 2. since your last correction (with corrections only)
+    drift = ""
+    if meta.get("names"):
+        lab_days = sorted(tall.loc[tall["how"] == 1, "day"].unique())
+        last_lab = lab_days[-1] if lab_days else None
+        new_days = [d for d in sdays if last_lab is None or d > last_lab]
+        scope = t[t["day"].isin(new_days)] if new_days else t
+        hc = scope["how"].value_counts()
+        when = (f"Your labels cover {len(lab_days)} day{'s' if len(lab_days) != 1 else ''} "
+                f"(to {last_lab:%b %d}); " if last_lab else "")
+        if new_days:
+            lead = (f"{when}<b>{len(new_days)} new day{'s' if len(new_days) != 1 else ''}</b> since "
+                    f"({new_days[0]:%b %d} &ndash; {new_days[-1]:%b %d}), {len(scope):,} syllables: ")
+        else:
+            lead = f"{when}no new days since, so this is about all {len(t):,} syllables: "
+        parts = [f"{int(hc.get(2, 0)):,} typed from your labels"]
+        if hc.get(5):
+            parts.append(f"{int(hc.get(5, 0)):,} by following the song")
+        parts += [f"{int(hc.get(3, 0)):,} unsure", f"{int(hc.get(4, 0)):,} far from your examples"]
+        items = []
+        # new types waiting for a name
+        for c in sorted(c for c in present if c >= 0 and sy.type_name(c).startswith("new ")):
+            rows = np.flatnonzero(t["type"].to_numpy() == c)
+            key = f"t{c}"
+            sel[key] = [[x[0], x[1]] for x in cds(rows, c)]
+            play[key] = cds(rng.permutation(rows)[:6].tolist(), c)
+            items.append(f"<tr><td>{img(c)}{chip(c)}</td><td class=num>{len(rows):,}</td>"
+                         f"<td>{t.loc[t['type'] == c, 'day'].min():%b %d} &ndash; {t.loc[t['type'] == c, 'day'].max():%b %d}</td>"
+                         "<td>a new type: far from all your examples, but grouped on the map. Name it, merge it or "
+                         "mark it <i>not a syllable</i>.</td>"
+                         f'<td><button type="button" data-play="{key}">&#9654; 6</button> <button type="button" '
+                         f'data-sel="{key}" data-what="{html.escape(sy.type_name(c))}">select on the map</button></td></tr>')
+        # islands of the map with none of your labels
+        lab_cl = set(tall.loc[tall["how"] == 1, "cluster"].unique())
+        min_n = max(15, len(tall) // 100)
+        isl = t[(t["cluster"] >= 0) & ~t["cluster"].isin(lab_cl)]
+        for cl, g in sorted(isl.groupby("cluster"), key=lambda kv: -len(kv[1])):
+            if len(g) < min_n:
+                continue
+            rows = [t.index.get_loc(i) for i in g.index]
+            tc = g["type"].value_counts()
+            mix = ", ".join(f"{html.escape(sy.type_name(int(c)))} {n:,}" for c, n in tc.head(3).items())
+            key = f"i{int(cl)}"
+            sel[key] = [[x[0], x[1]] for x in (_cd(t.iloc[r], fidx, int(t.iloc[r]["type"])) for r in rows) if x]
+            play[key] = [x for x in (_cd(t.iloc[r], fidx, int(t.iloc[r]["type"])) for r in rng.permutation(rows)[:6]) if x]
+            items.append(f"<tr><td>an island of the map</td><td class=num>{len(g):,}</td>"
+                         f"<td>{g['day'].min():%b %d} &ndash; {g['day'].max():%b %d}</td>"
+                         f"<td>none of your labels in it; typed now as {mix}. Check it is what they say.</td>"
+                         f'<td><button type="button" data-play="{key}">&#9654; 6</button> <button type="button" '
+                         f'data-sel="{key}" data-what="this island">select on the map</button></td></tr>')
+        look = (('<p><b>To look at</b></p><table><thead><tr><th></th><th>syllables</th><th>days</th><th></th><th></th>'
+                 f"</tr></thead><tbody>{''.join(items)}</tbody></table>") if items else
+                '<p>Nothing new to look at: no new types, and every island of the map holds some of your labels.</p>')
+        # drift: how far each type's syllables are from your examples, per day
+        d = t[(t["type"] >= 0) & (t["how"] != 1) & t["refd"].notna()]
+        moved = []
+        if not d.empty:
+            per = d.groupby(["type", "day"])["refd"].agg(["median", "size"]).reset_index()
+            per = per[per["size"] >= 5]
+            fig = go.Figure()
+            for c, g in per.groupby("type"):
+                if len(g) < 2:
+                    continue
+                g = g.sort_values("day")
+                nm = sy.type_name(int(c))
+                fig.add_scatter(x=_noon(g["day"]), y=g["median"], mode="lines+markers", name=nm,
+                                line=dict(color=_type_colour(int(c)), width=1.5), marker=dict(size=5),
+                                text=[f"{nm} {dd}: {v:.2f} ({n} syllables)" for dd, v, n in zip(g["day"], g["median"], g["size"])],
+                                hovertemplate="%{text}<extra></extra>")
+                lab = g[g["day"] <= last_lab] if last_lab else g.iloc[:0]
+                if len(lab) and g["day"].iloc[-1] > (last_lab or g["day"].iloc[0]):
+                    moved.append((float(g["median"].iloc[-1] - lab["median"].median()), int(c), float(g["median"].iloc[-1])))
+            x0, x1 = _day_range(days)
+            fig.add_hline(y=sy.NEAR, line=dict(color="#d1495b", dash="dash", width=1),
+                          annotation_text="far", annotation_position="top left")
+            if last_lab:
+                fig.add_vline(x=_noon([last_lab])[0], line=dict(color="#888", dash="dot", width=1))
+            fig.update_layout(height=340, title="Distance of each type from your examples (median per day)",
+                              yaxis=dict(title="usual spacings", rangemode="tozero"),
+                              xaxis={k: v for k, v in _day_axis(x0, x1, len(days)).items()},
+                              legend=dict(font=dict(size=11)))
+            drift = (_anchor("syl-drift", "Distance from your examples", 2) + _fig_html(fig)
+                     + '<p class="note">For each type, how far its syllables (not those you labelled) are from your '
+                       'nearest example, in units of the usual spacing between your examples of that type: up to 1 is '
+                       'as close as your examples are to each other, 2 (dashed) is where &ldquo;far&rdquo; starts. A '
+                       'type that rises over the days is changing as the song develops; following the song (types '
+                       'typed surely become extra examples) keeps it typed, but it is worth a listen and, now and then, '
+                       'a new round of corrections. Dotted: the last day you labelled.</p>')
+        mv = sorted([m for m in moved if m[0] > 0.25], reverse=True)[:5]
+        mtxt = ("<p><b>Moved most</b> since your labels (distance from your examples, in usual spacings): "
+                + ", ".join(f"{chip(c)} +{dv:.1f} (now {now:.1f})" for dv, c, now in mv)
+                + ' &middot; <a href="#syl-drift">see the plot</a></p>') if mv else ""
+        open_ = " open" if (new_days or items) else ""
+        out.append(f'<details class="cwrev"{open_}><summary>Since your last correction '
+                   f'<span class="n">({len(items)} to look at)</span></summary><p>{lead}{", ".join(parts)}.</p>{look}'
+                   f'{mtxt}<span class="rs"></span></details>')
+    return "".join(out), {"play": play, "sel": sel}, drift
 
 
 GRAPH_CSS = """

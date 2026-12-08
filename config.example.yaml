@@ -116,6 +116,7 @@ development:                   # song development: similarity, variability, syll
     min_syllable_ms: 15
     min_gap_ms: 5
     threshold_db: 12.0         # syllable = band energy this far above the bout's quietest 10%
+    follow_song: true          # with corrections: syllables typed surely become half-weight examples, so types follow a changing song
 
 map:                           # sound map: 5 s windows placed by similarity (UMAP of Perch embeddings)
   enabled: true                # build it with the overview report; rebuilt as the data grows

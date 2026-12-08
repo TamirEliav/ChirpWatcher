@@ -111,6 +111,7 @@ DEFAULTS: dict[str, Any] = {
             "min_syllable_ms": 15,
             "min_gap_ms": 5,
             "threshold_db": 12.0,    # syllable = band energy this far above the bout's quietest 10%
+            "follow_song": True,     # with corrections: types follow the song as it changes (see README)
         },
     },
     "map": {                         # sound map: windows placed by similarity (UMAP of Perch embeddings)

@@ -336,8 +336,56 @@ def test_syllable_types_in_the_report(tmp_path):
     assert m3["colours"] == m2["colours"]  # renamed, same colour
     idx = (write_reports(cfg, store) / "index.html").read_text(encoding="utf-8")
     assert "B-song" in idx and "typed from your corrections" in idx and "not syllables" in idx
+    assert "Suggested merges" in idx and "Since your last correction" in idx and "window.cwCorr" in idx
+    assert sy.neighbours(cfg).shape == (len(t2), sy.NBR) and "refd" in sy.load(cfg)[0]
     # starting over: without the corrections and their reference the syllables are redone from scratch
     sy.corrections_path(cfg).unlink(); sy._ref_path(cfg).unlink()
     assert sy.needs_build(cfg, store)
     assert "names" not in sy.build(cfg, store, progress=lambda *_: None)
     store.close()
+
+
+def test_following_the_song_keeps_a_drifting_type():
+    """A type whose syllables move a little further from the user's examples each day: without
+    following, the last days are far (unsorted); with it, they keep the type (how 5), while a
+    different type and a new sound close by are not pulled in."""
+    from chirpwatcher import syllables as sy
+    rng = np.random.default_rng(0)
+    ref = {"label": np.array(["a"] * 80 + ["b"] * 80), "names": ["a", "b"],
+           "path": np.array([f"ref{i}" for i in range(160)]), "onset": np.zeros(160)}
+    Fr = np.vstack([rng.normal(0, 1, (80, 2)), rng.normal(0, 1, (80, 2)) + [40, 0]])
+    days = np.repeat(np.arange(7), 80)
+    F = np.vstack([rng.normal(0, 1, (560, 2)) + np.column_stack([0.8 * days, np.zeros(560)]),  # a drifts right
+                   rng.normal(0, 1, (80, 2)) + [40, 0],      # b, as labelled
+                   rng.normal(0, 0.4, (40, 2)) + [0, 5]])    # a new sound, next to where a started
+    t = pd.DataFrame({"path": [f"s{i}" for i in range(len(F))], "onset": np.zeros(len(F))})
+    cl = np.r_[np.zeros(560, int), np.ones(80, int), np.full(40, 2)]
+    typ0, how0, *_ = sy._assign(t, F, ref, Fr, cl, min_new=15, follow=False)
+    typ, how, names, _, dist = sy._assign(t, F, ref, Fr, cl, min_new=15, follow=True)
+    last = days == 6
+    assert (how0[:560][last] == 4).mean() > 0.8  # far from the user's examples without following
+    assert (typ[:560][last] == names.index("a")).mean() > 0.95 and (how[:560][last] == 5).mean() > 0.8
+    assert (typ[560:640] == names.index("b")).all()
+    assert names[-1] == "new 1" and (typ[640:] == len(names) - 1).all()  # the new sound is not followed into a
+    assert dist[:560][last].mean() > dist[:560][days == 0].mean() * 3  # the drift shows in the distance
+
+
+def test_merge_suggestions_find_a_split_syllable():
+    """Bouts X Y Z, with X split at random into types 0 and 1: 0 and 1 sound alike (each other's
+    neighbours) and sit in the same place (after the start, before Y), so they are suggested; Y
+    and Z, though always next to each other, sound different and are not."""
+    from chirpwatcher import syllables as sy
+    rng = np.random.default_rng(0)
+    rows = []
+    for b in range(60):
+        for j, kind in enumerate("XYZ"):
+            ty = int(rng.integers(0, 2)) if kind == "X" else {"Y": 2, "Z": 3}[kind]
+            rows.append({"bout": b, "onset": float(j), "type": ty})
+    t = pd.DataFrame(rows)
+    ty = t["type"].to_numpy()
+    pools = {0: np.flatnonzero(ty <= 1), 1: np.flatnonzero(ty <= 1), 2: np.flatnonzero(ty == 2), 3: np.flatnonzero(ty == 3)}
+    nbr = np.stack([rng.choice(pools[c], 10) for c in ty])
+    got = sy.merge_suggestions(t, nbr)
+    assert [(r["a"], r["b"]) for r in got] == [(0, 1)]
+    assert got[0]["sound"] > 0.3 and got[0]["context"] > 0.9
+    assert sy.merge_suggestions(t, None) == [] and sy.merge_suggestions(t, nbr[:5]) == []

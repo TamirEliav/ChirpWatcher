@@ -547,12 +547,38 @@ off with `development.enabled: false`, GUI: Settings, *Song development*):
     that example's type (the 95th percentile of each example's distance to its nearest other
     example). Far syllables that form a group on the map (at least 1% of the syllables) appear
     as a new type, *new 1*, *new 2*, …, for you to name or merge. Renamed types keep their colour.
+  * **Following the song** (`development.syllables.follow_song`, on): a type can change as the
+    song develops, so its new syllables drift away from your examples. Syllables typed surely
+    (80% of the vote, within 1.5 usual spacings of the examples that typed them) then count as
+    extra examples of half the weight, and the far syllables are voted again; step by step (up to
+    5) a drifting type keeps its syllables (*typed by following the song*). A new sound that is
+    not a continuation of a type stays far, and unsure syllables (between two of your types) stay
+    unsorted: those are your call.
   * The hover text says how each syllable got its type (*your label*, *typed from your labels*,
-    *unsure*, *far*), and the line under the title counts them; *not a syllable* shows only on
+    *by following the song*, *unsure*, *far*), and the line under the title counts them; *not a syllable* shows only on
     the map and is left out of everything else.
   * Save again after each round. Examples whose bouts later leave the sample are kept (and
     follow your later merges and renames when they sound like a renamed type's examples). To
     start over, delete `syllable_corrections.json` and `models/syllable_reference.npz`.
+* **Suggested merges** (above the map): pairs of types that may be one syllable split in two. The
+  two halves of one syllable **sound alike** (the share of one type's 10 nearest syllables by
+  sound that are of the other type, the larger way round) and sit in **the same places in the
+  song** (1 &minus; the Jensen-Shannon divergence of what follows them and of what precedes them,
+  averaged, the two counted as one where they follow each other). Pairs with both (at least 2%
+  and 50%) are listed best first, with their average spectrograms, *▶ in turn* (their most
+  typical renditions, alternating) and *merge X into Y* (the smaller into the larger), which goes
+  into *Correct the types*, to be saved there.
+* **Since your last correction** (above the map, once there are corrections): the days after the
+  last one you labelled and how their syllables were typed (from your labels, by following the
+  song, unsure, far), then what **to look at**: new types waiting for a name, and **islands of the
+  map with none of your labels** (a sound your labels don't cover, now typed as whatever is
+  nearest), each with *▶ 6* (six of them) and *select on the map* (selects them in *Correct the
+  types*, to move them). **Moved most** lists the types that moved furthest from your examples.
+* **Distance from your examples** (below the map, with corrections): per type and day, the median
+  distance of its syllables from your nearest example, in units of the usual spacing between your
+  examples of that type (2 = where *far* starts; dotted: your last labelled day). A type that rises
+  over the days is changing as the song develops: worth a listen, and now and then a new round of
+  corrections.
 * **Syntax** (the order of the syllables within bouts), looked at both ways: two transition
   matrices side by side, **next syllable** (for each syllable, how often each type comes
   next, or the bout ends) and **previous syllable** (for each syllable, how often each type
