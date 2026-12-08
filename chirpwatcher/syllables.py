@@ -381,6 +381,74 @@ def syntax_stats(c: np.ndarray) -> dict:
             "linearity": float(used.sum() / max(1, int((rows[used] > 0).sum()))), "transitions": int(n.sum())}
 
 
+def type_syntax(c: np.ndarray) -> pd.DataFrame:
+    """Per syllable type, from a transition-count matrix: how many times it occurs, its usual next
+    and previous syllable (type, k = end / start) with their shares, and the entropy (bits) of the
+    next and of the previous syllable. High next entropy = a branch point (the song goes on in
+    several ways); high previous entropy = a meeting point (reached from several syllables)."""
+    k = c.shape[0] - 1
+
+    def ent(v, n):
+        if n <= 0:
+            return np.nan
+        p = v[v > 0] / n
+        return float(-(p * np.log2(p)).sum())
+    rows = []
+    for j in range(k):
+        nx, pv = c[j], c[:, j]
+        n_n, n_p = nx.sum(), pv.sum()
+        if n_n + n_p == 0:
+            continue
+        rows.append({"type": j, "n": int(max(n_n, n_p)),
+                     "next": int(nx.argmax()) if n_n else -1, "next_share": float(nx.max() / n_n) if n_n else np.nan,
+                     "prev": int(pv.argmax()) if n_p else -1, "prev_share": float(pv.max() / n_p) if n_p else np.nan,
+                     "entropy_next": ent(nx, n_n), "entropy_prev": ent(pv, n_p)})
+    return pd.DataFrame(rows)
+
+
+def graph_layout(c: np.ndarray, order: list[int], iters: int = 400) -> np.ndarray:
+    """Positions (k + 2) x 2 in [0, 1] for a transition graph: the k types, then start (k) and end
+    (k + 1). A force layout (strongly linked syllables close, all others pushed apart), started
+    on a circle in song order, with start held on the left and end on the right, so the song
+    reads left to right. Deterministic."""
+    k = c.shape[0] - 1
+    n = k + 2
+    W = np.zeros((n, n))
+    rs, cs = c.sum(axis=1, keepdims=True), c.sum(axis=0, keepdims=True)
+    P = c / np.maximum(rs, 1) + c / np.maximum(cs, 1)  # P(next) + P(previous)
+    idx = list(range(k)) + [k]                         # rows: types, start
+    for a, i in enumerate(idx):
+        for j in range(k + 1):
+            u, v = i, (j if j < k else k + 1)          # column k = end node
+            if u != v:
+                W[u, v] += P[a if i < k else k, j]
+    W = W + W.T
+    seq = [k] + [t for t in order if t < k] + [t for t in range(k) if t not in order] + [k + 1]
+    ang = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    pos = np.zeros((n, 2))
+    pos[seq] = np.column_stack([np.cos(ang), np.sin(ang)]) * 0.8
+    kk = 1.0 / np.sqrt(n)
+    t = 0.2
+    for _ in range(iters):
+        d = pos[:, None, :] - pos[None, :, :]
+        dist = np.maximum(np.linalg.norm(d, axis=2), 1e-3)
+        f = (kk * kk / dist ** 2)[..., None] * d - (W * dist / kk)[..., None] * d * 0.5
+        f[np.arange(n), np.arange(n)] = 0
+        disp = f.sum(axis=1)
+        ln = np.maximum(np.linalg.norm(disp, axis=1, keepdims=True), 1e-9)
+        pos += disp / ln * np.minimum(ln, t)
+        pos -= pos.mean(axis=0)
+        xs = pos[:k, 0]                                # start and end held just outside the two sides
+        pos[k], pos[k + 1] = (xs.min() - 0.12, 0), (xs.max() + 0.12, 0)
+        t = max(0.002, t * 0.985)
+    v = pos[k + 1] - pos[k]                            # start -> end, turned to point right
+    a = -np.arctan2(v[1], v[0])
+    R = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+    pos = pos @ R.T
+    pos -= pos.min(axis=0)
+    return pos / np.maximum(pos.max(axis=0), 1e-9)
+
+
 def syntax_distance(c1: np.ndarray, c2: np.ndarray, min_n: int = 5) -> float:
     """How differently two transition matrices continue each syllable: the Jensen-Shannon
     divergence (bits, 0 = same, 1 = nothing in common) of each row, weighted by how often the
@@ -427,7 +495,8 @@ def position_order(t: pd.DataFrame) -> list[int]:
 
 def day_syntax(t: pd.DataFrame, target_days: int = 3) -> tuple[pd.DataFrame, dict]:
     """Per day: entropy, consistency, linearity, change from the day before and difference from
-    the last `target_days` days. Also returns the per-day transition counts {day: matrix}."""
+    the last `target_days` days, of the next syllable and (the `_prev` columns) of the previous one.
+    Also returns the per-day transition counts {day: matrix}."""
     k = int(t["type"].max()) + 1 if (t["type"] >= 0).any() else 0
     sq = sequences(t)
     per = {d: transition_counts(g["seq"], k) for d, g in sq.groupby("day")}
@@ -437,9 +506,13 @@ def day_syntax(t: pd.DataFrame, target_days: int = 3) -> tuple[pd.DataFrame, dic
     for d in days:
         st = syntax_stats(per[d])
         g = sq[sq["day"] == d]
+        sp = syntax_stats(per[d].T)
         rows.append({"day": d, "bouts": len(g), "syllables_per_bout": float(g["seq"].map(len).mean()), **st,
                      "change": syntax_distance(per[d], prev) if prev is not None else np.nan,
-                     "from_last": syntax_distance(per[d], last)})
+                     "from_last": syntax_distance(per[d], last),
+                     "entropy_prev": sp["entropy"], "consistency_prev": sp["consistency"],
+                     "change_prev": syntax_distance(per[d].T, prev.T) if prev is not None else np.nan,
+                     "from_last_prev": syntax_distance(per[d].T, last.T)})
         prev = per[d]
     return pd.DataFrame(rows), per
 

@@ -480,20 +480,44 @@ off with `development.enabled: false`, GUI: Settings, *Song development*):
   spectrogram.
   * Pointing at a dot shows the syllable zoomed in. Bars above and below the spectrogram
     (nothing is drawn over it) mark this syllable (thick, in its type's colour) and the
-    bout's other syllables (thin, each in its own type's colour).
-  * Clicking a dot opens the player on the bout: it plays just the syllable and goes back to
+    bout's other syllables (thin, each in its own type's colour), with each one's type letter
+    above its bar (this syllable's in white on its colour; `?` = unsorted).
+  * Clicking a dot opens the player, docked at the bottom of the window so the map stays in
+    view above it (the page scrolls to the dot if needed). It plays just the syllable and goes back to
     its start; the player's ▶ (or space) then plays on from there without stopping. **S** /
     **B** (or the buttons) play the syllable or the whole bout, clicking the spectrogram plays
     from that point, and *speed* slows it down to ½ or ¼ (an octave or two lower, as on a
     slowed tape).
-* **Syntax** (the order of the syllables within bouts): a transition matrix (for each
-  syllable, how often each type comes next, plus the bout's first and last syllable; types
-  in song order, so a fixed song is a diagonal; a slider shows one day at a time), per day
-  the **entropy** of the next syllable (bits; falls as the order becomes fixed),
-  **consistency** (share of each syllable's usual transition), **linearity**, the **change
-  from the day before** and the **difference from the last `target_days` days**
-  (Jensen-Shannon divergence of the transitions), and the most common runs of 4 syllables
-  with their share on the first and the latest day.
+  * Clicking another syllable's letter (or **←** / **→**) moves the player to that syllable
+    and plays it. On the syllable map, the syllable in the player has a ring around its dot,
+    the bout's way through the map (syllable by syllable) is drawn as a grey line, and a blue
+    ring follows the syllable playing; *◎ show on the map* scrolls back to it.
+  * Beside the spectrogram, a small copy of the map shows the same way, dark up to the
+    syllable playing, so you can hear the sequence and see it move through the syllable
+    space; a box marks the playing syllable's letter. Click a dot on it to go to that syllable.
+* **Syntax** (the order of the syllables within bouts), looked at both ways: two transition
+  matrices side by side, **next syllable** (for each syllable, how often each type comes
+  next, or the bout ends) and **previous syllable** (for each syllable, how often each type
+  came just before it, or the bout started). Types are in song order, so a fixed song is a
+  diagonal; a slider shows one day at a time. The two differ where the song branches (one
+  syllable, several ways on) or where branches meet (one syllable reached from several).
+  * The same transitions as a **directed graph**: a circle per type (size = how common), an
+    arrow per transition (width = probability, either P(next) or P(previous)). Weak arrows can
+    be hidden *below a probability*, *automatically* (Otsu's threshold, which splits the
+    probabilities of all arrows into a weak and a strong group), *below a share of each
+    syllable's strongest* transition, or when *not above chance* (P(next | syllable) compared
+    with how common the next syllable is); also arrows seen fewer than *n* times. A day picker,
+    two layouts (*song flow*, from start on the left to end on the right, or *as on the
+    syllable map*), pointing at a syllable to see only its arrows, and dragging to move it.
+  * A table per syllable type: its usual previous and next syllable, the entropy of each, and
+    whether it is a **branch point** (next less certain than previous by half a bit or more)
+    or a **meeting point** (the other way round).
+  * Per day, for the next (solid) and the previous (dotted) syllable: the **entropy** (bits;
+    falls as the order becomes fixed), **consistency** (share of each syllable's usual
+    transition), the **change from the day before** and the **difference from the last
+    `target_days` days** (Jensen-Shannon divergence of the transitions); also **linearity**
+    in the hover text.
+  * The most common runs of 4 syllables, with their share on the first and the latest day.
 
 The embedding sample is updated incrementally (seconds). The syllables are redone with the
 report when a new day of song has come in or the bouts grew by a quarter; bouts cut before

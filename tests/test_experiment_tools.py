@@ -233,6 +233,28 @@ def test_syntax_measures():
     assert sy.position_order(t) == [2, 0, 3, 1]              # the order of the song
     d, per = sy.day_syntax(t, 1)
     assert list(d["day"]) == DAYS[:2] and d["entropy"].eq(0).all() and d["change"].iloc[1] == 0
+    assert d["entropy_prev"].eq(0).all() and d["change_prev"].iloc[1] == 0 and d["from_last_prev"].notna().all()
+
+
+def test_previous_syllable():
+    from chirpwatcher import syllables as sy
+    # A goes on to B or C (a branch); both go on to D (where the branches meet)
+    c = sy.transition_counts([[0, 1, 3]] * 10 + [[0, 2, 3]] * 10, 4)
+    ts = sy.type_syntax(c).set_index("type")
+    assert ts.loc[0, "entropy_next"] == 1 and ts.loc[0, "entropy_prev"] == 0 and ts.loc[0, "prev"] == 4  # start
+    assert ts.loc[3, "entropy_next"] == 0 and ts.loc[3, "entropy_prev"] == 1 and ts.loc[3, "next"] == 4  # end
+    assert ts.loc[1, "prev"] == 0 and ts.loc[1, "prev_share"] == 1 and ts.loc[3, "n"] == 20
+    # reading the matrix backwards: what comes before D is uncertain, what comes before A is not
+    nxt, prv = sy.syntax_stats(c), sy.syntax_stats(c.T)
+    assert nxt["entropy"] > 0 and prv["entropy"] > 0
+    # only the branch changes: B always after A -> the next of A changes, the previous of D changes
+    c2 = sy.transition_counts([[0, 1, 3]] * 20, 4)
+    assert sy.syntax_distance(c, c2) > 0 and sy.syntax_distance(c.T, c2.T) > 0
+    # graph layout: start on the left, end on the right, the song in between, the same every time
+    pos = sy.graph_layout(c, [0, 1, 2, 3])
+    assert pos.shape == (6, 2) and pos.min() >= 0 and pos.max() <= 1
+    assert pos[4, 0] == 0 and pos[5, 0] == 1 and pos[4, 0] < pos[0, 0] < pos[3, 0] < pos[5, 0]
+    assert np.allclose(pos, sy.graph_layout(c, [0, 1, 2, 3]))
 
 
 def test_syllable_types_in_the_report(tmp_path):
@@ -254,7 +276,7 @@ def test_syllable_types_in_the_report(tmp_path):
     assert mean.shape[1:] == (sy.NF, sy.NT)
     idx = (write_reports(cfg, store) / "index.html").read_text(encoding="utf-8")
     assert 'id="syllables"' in idx and "Share of each syllable type per day" in idx and "data:image/png" in idx
-    assert 'id="syntax"' in idx and "Entropy of the next syllable" in idx and "window.CW_SYL" in idx
+    assert 'id="syntax"' in idx and "Previous syllable: what comes before" in idx and 'id="syn-types"' in idx and 'id="cwgraph"' in idx and "cwGraph(" in idx and "window.CW_SYL" in idx
     seq = sy.sequences(t)["seq"]
     assert sy.syntax_stats(sy.transition_counts(seq, int(t["type"].max()) + 1))["consistency"] > 0.85  # every C but the last of a bout goes on to A
     store.close()
