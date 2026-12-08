@@ -46,9 +46,13 @@ def python_exe() -> str:
     return str(exe)
 
 
-def open_path(p: Path):
+def open_path(p: Path, anchor: str = ""):
     if not p.exists():
         QMessageBox.information(None, "Not there yet", f"{p}\ndoes not exist yet.")
+        return
+    if anchor:  # a place in a page: through the browser (a file opened by the OS loses the #part)
+        import webbrowser
+        webbrowser.open(p.resolve().as_uri() + "#" + anchor)
         return
     if sys.platform == "win32":
         os.startfile(str(p))  # noqa: S606
@@ -677,7 +681,7 @@ class BirdPage(QWidget):
         rb = QHBoxLayout()
         for text, fn in (("Open today's report", self.open_today),
                          ("Open overview report", lambda: open_path(self.cfg().output_dir / "reports" / "index.html")),
-                         ("Open sound map", lambda: open_path(self.cfg().output_dir / "reports" / "map.html")),
+                         ("Open sound map", lambda: open_path(self.cfg().output_dir / "reports" / "index.html", "map")),
                          ("Open output folder", lambda: open_path(self.cfg().output_dir)),
                          ("Open recordings folder", lambda: open_path(Path(self.cfg()["watch"]["roots"][0])))):
             b = QPushButton(text)

@@ -248,6 +248,12 @@ SPEC_CSS = """
               cursor:pointer; }
 #cwmodal .ex { margin-top:16px; }
 #cwspec .msg { color:#d1495b; }
+#cwspec { position:sticky; top:0; z-index:10; }
+#cwspec .cwchip { display:inline-flex; align-items:center; border:1px solid var(--line); border-radius:10px;
+                  padding:0 1px 0 8px; margin-right:4px; font-weight:600; }
+#cwspec .cwchip button { border:0; background:none; color:var(--muted); cursor:pointer; font-size:15px;
+                         line-height:1; padding:0 4px; }
+#cwspec .cwchip button:hover { color:#d1495b; }
 """
 
 SPEC_JS = r"""
@@ -313,8 +319,14 @@ SPEC_JS = r"""
   });
   const showFolder = () => {
     dirBox.hidden = false;
-    const names = [direct ? 'where they were analysed' : null].concat(folders.map(f => '"' + f.name + '"')).filter(Boolean);
-    dirName.textContent = names.length ? names.join(', ') : 'not readable yet';
+    dirName.textContent = direct ? 'where they were analysed' : folders.length ? '' : 'not readable yet';
+    for (const f of folders) {  // each allowed folder/archive, with a button to stop using it
+      const c = document.createElement('span'), x = document.createElement('button');
+      c.className = 'cwchip'; c.textContent = f.name;
+      x.type = 'button'; x.textContent = String.fromCharCode(215); x.title = 'Stop using ' + f.name;
+      x.addEventListener('click', () => forget(f));
+      c.appendChild(x); dirName.appendChild(c);
+    }
     pickBtn.textContent = folders.length ? 'add folder\u2026' : 'allow folder\u2026';
     arcBtn.hidden = !hasArc;
     arcBtn.textContent = folders.length ? 'add archive\u2026' : 'allow archive\u2026';
@@ -328,6 +340,28 @@ SPEC_JS = r"""
       if (p === 'prompt') { try { p = await h.requestPermission({mode: 'read'}); } catch (e) { /* needs a click */ } }
       if (p === 'granted') folders.push({name: h.name, h});
     }
+  }
+  // Add a folder/archive first in the list; the same one picked again replaces the old entry.
+  async function addSource(f) {
+    const keep = [];
+    for (const o of folders) {
+      const same = f.h && o.h ? await o.h.isSameEntry(f.h).catch(() => false) : !f.h && !o.h && o.name === f.name;
+      if (!same) keep.push(o);
+    }
+    folders = [f].concat(keep);
+    arcs.clear(); decoded.clear();
+  }
+  async function forget(f) {
+    folders = folders.filter(o => o !== f);
+    arcs.clear(); decoded.clear();
+    showFolder();
+    msg.textContent = '';
+    if (!f.h) return;
+    try {
+      const hs = (await idb('readonly', st => st.get(KEY))) || [], keep = [];
+      for (const o of hs) if (!(await o.isSameEntry(f.h))) keep.push(o);
+      await idb('readwrite', st => st.put(keep, KEY));
+    } catch (e) { /* not stored */ }
   }
   async function remember(h) {
     try {
@@ -344,7 +378,7 @@ SPEC_JS = r"""
       catch (e) { if (e.name === 'AbortError') throw e; }  // refused here: use the file input below
     }
     if (h) {
-      folders.unshift({name: h.name, h});
+      await addSource({name: h.name, h});
       await remember(h);
     } else {  // Firefox, Safari: pick the folder for this visit (all its files are listed once)
       const inp = document.createElement('input');
@@ -357,7 +391,7 @@ SPEC_JS = r"""
         name = parts[0];
         map.set(parts.slice(1).join('/').toLowerCase(), f);
       }
-      folders.unshift({name, map});
+      await addSource({name, map});
     }
     showFolder();
     msg.textContent = '';
@@ -372,20 +406,20 @@ SPEC_JS = r"""
       } catch (e) { if (e.name === 'AbortError') throw e; }
     }
     if (h) {
-      folders.unshift({name: h.name, h});
+      await addSource({name: h.name, h});
       await remember(h);
     } else {
       const inp = document.createElement('input');
       inp.type = 'file'; inp.accept = '.7z,.zip';
       await new Promise(ok => { inp.onchange = ok; inp.click(); });
       if (!inp.files.length) return;
-      folders.unshift({name: inp.files[0].name, file: inp.files[0]});
+      await addSource({name: inp.files[0].name, file: inp.files[0]});
     }
     showFolder();
     msg.textContent = '';
   }
   arcBtn.addEventListener('click', () => pickArchive().catch(e => { if (e.name !== 'AbortError') msg.textContent = e.message; }));
-  window.cwUseFolder = f => { folders.unshift(f.map || f.file ? f : {name: f.name, h: f}); showFolder(); msg.textContent = ''; };
+  window.cwUseFolder = async f => { await addSource(f.map || f.file ? f : {name: f.name, h: f}); showFolder(); msg.textContent = ''; };
   pickBtn.addEventListener('click', () => pick().catch(e => { if (e.name !== 'AbortError') msg.textContent = e.message; }));
 
   async function fromOriginal(L, e) {
@@ -1601,7 +1635,7 @@ def _score_plot(df: pd.DataFrame, b: pd.DataFrame, days: list, thr: float, fidx:
 
 SPEC_BAR = ('<div class="refbar" id="cwspec"><label><input type="checkbox"> Show spectrograms</label>'
             '<span class="note">pointer on a dot of {where}: its spectrogram; click: open and '
-            'play it</span><span class="cwdir" hidden>&middot; recordings: <b class="cwname"></b> '
+            'play it</span><span class="cwdir" hidden>&middot; recordings: <span class="cwname"></span> '
             '<button type="button" class="cwpick">allow folder&hellip;</button> '
             '<button type="button" class="cwarc" hidden>allow archive&hellip;</button></span>'
             '<span class="note msg"></span></div>')
@@ -1615,12 +1649,12 @@ def _overview_paths(df: pd.DataFrame, bouts: pd.DataFrame) -> set:
 
 
 def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, reports_dir: Path,
-                  ref: dict | None = None, fidx: dict | None = None, has_map: bool = False) -> str:
+                  ref: dict | None = None, fidx: dict | None = None, m: pd.DataFrame | None = None) -> str:
     sources = sorted(df["source"].astype(str).unique())
     song = df[df["status"] == "song"]
     days = sorted(df["day"].unique())
     shift = int(cfg["report"]["day_start_hour"])
-    nav = _station_link(cfg) + ('<a href="map.html">Sound map</a>' if has_map else "")
+    nav = _station_link(cfg) + ('<a href="#map">Sound map</a>' if m is not None else "")
     parts = [f"<nav>{nav}</nav>" if nav else "", f"<h1>{_title_name(cfg)}ChirpWatcher overview</h1>",
              f'<div class="sub">{days[0]} &ndash; {days[-1]} &middot; {len(days)} days &middot; '
              f"{html.escape(', '.join(sources))} &middot; generated {dt.datetime.now():%Y-%m-%d %H:%M} "
@@ -1665,9 +1699,11 @@ def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, r
     ex = best_per_day(bouts, 60)
     if fidx is None:
         fidx = write_recordings(reports_dir, sorted(_overview_paths(df, bouts)), cfg["watch"]["roots"])
-    parts.append(SPEC_BAR.format(where="the raster or score plot"))
+    parts.append(SPEC_BAR.format(where="the raster, score plot" + (" or sound map" if m is not None else "")))
     parts.append(_raster(song, bouts, days, shift, fidx))
     parts.append(_score_plot(df, bouts, days, _threshold(cfg, df), fidx))
+    if m is not None:
+        parts.append(map_section(m, cfg, _threshold(cfg, df), fidx))
 
     if len(ex):
         parts.append("<h2>Song examples, one per day</h2>"
@@ -1690,9 +1726,9 @@ def _cluster_name(c: int) -> str:
     return f"cluster {c + 1}" if c >= 0 else "between clusters"
 
 
-def map_page(m: pd.DataFrame, cfg, thr: float, fidx: dict, ref: dict | None = None) -> str:
-    """Every sampled window as a dot, placed by similarity; colour switchable; one trace per cluster
-    (click the legend to hide or isolate clusters)."""
+def map_section(m: pd.DataFrame, cfg, thr: float, fidx: dict) -> str:
+    """The overview's sound map: every sampled window as a dot, placed by similarity; colour
+    switchable; one trace per cluster (click the legend to hide or isolate clusters)."""
     meta = m.attrs.get("meta", {})
     win = float(meta.get("window", cfg["perch"]["window_seconds"]))
     days = sorted(m["time"].dt.date.unique())
@@ -1748,7 +1784,7 @@ def map_page(m: pd.DataFrame, cfg, thr: float, fidx: dict, ref: dict | None = No
                     f"<td>{100 * (sc >= thr).mean():.0f}%</td><td>{sc.median():.2f}</td>"
                     f"<td>{g['vocal'].median():.2f}</td><td>{g['sound_sec'].median():.1f}</td>"
                     f"<td>{g['time'].min():%b %d} &ndash; {g['time'].max():%b %d}</td></tr>")
-    table = ('<h2>Clusters</h2><p class="note">Islands found automatically on the map. A cluster that is '
+    table = ('<h3>Clusters</h3><p class="note">Islands found automatically on the map. A cluster that is '
              "mostly song is the bird&#39;s song; others are usually call types, cage noise or silence. "
              "Listen to a few dots of each before trusting a label.</p>"
              '<div class="tbl"><table><thead><tr><th class="l">cluster</th><th>windows</th><th>song windows</th>'
@@ -1758,16 +1794,14 @@ def map_page(m: pd.DataFrame, cfg, thr: float, fidx: dict, ref: dict | None = No
            f'{len(days)} days &middot; map built {html.escape(str(meta.get("built", "?")))} &middot; '
            f"rebuilt when the data grows by {100 * float(cfg['map']['rebuild_growth']):.0f}% "
            "(or GUI: Tools &gt; Rebuild sound map)")
-    parts = [f'<nav>{_station_link(cfg)}<a href="index.html">Overview</a></nav>',
-             f"<h1>{_title_name(cfg)}Sound map</h1>", f'<div class="sub">{sub}</div>',
+    parts = ['<h2 id="map">Sound map</h2>', f'<div class="sub">{sub}</div>',
              '<p class="note">Each dot is one window of a recording, placed by how it sounds to Perch (UMAP of '
              "its embedding): similar sounds land close together, so song, each call type and noise form "
              "separate islands. Distances between islands mean little. Colour by song score, day (song "
              "development), or cluster; click a legend entry to hide a cluster, double-click to show only it. "
              "To use dots as song reference: GUI, the bird&#39;s Song reference tab, "
-             "<i>Choose clips&hellip;</i>.</p>",
-             SPEC_BAR.format(where="the map"), _fig_html(fig, top=60), table]
-    return _page("ChirpWatcher sound map", "".join(parts), ref=ref, bird=cfg.bird)
+             "<i>Choose clips&hellip;</i>.</p>", _fig_html(fig, top=60), table]
+    return "".join(parts)
 
 
 # ------------------------------------------------------------------ write --
@@ -1801,10 +1835,8 @@ def write_reports(cfg, store, only_days: set | None = None, overview: bool = Tru
         m = _sound_map(cfg, store)
         paths = _overview_paths(df, bouts) | (set(m["path"]) if m is not None else set())
         fidx = write_recordings(out, sorted(paths), cfg["watch"]["roots"])
-        if m is not None:
-            (out / "map.html").write_text(map_page(m, cfg, _threshold(cfg, df), fidx, ref), encoding="utf-8")
-        (out / "index.html").write_text(overview_page(df, bouts, cfg, tags, out, ref, fidx, has_map=m is not None),
-                                        encoding="utf-8")
+        (out / "map.html").unlink(missing_ok=True)  # the map was a page of its own before 0.4.1
+        (out / "index.html").write_text(overview_page(df, bouts, cfg, tags, out, ref, fidx, m=m), encoding="utf-8")
     return out
 
 

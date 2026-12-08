@@ -126,7 +126,7 @@ def cmd_map(args):
             cfg["map"]["max_points"] = int(args.points)
         print(f"[map] {_who(cfg)}building")
         if embedmap.build(cfg, store) is not None and not args.no_report:
-            print(f"[report] {_who(cfg)}{write_reports(cfg, store) / 'map.html'}")
+            print(f"[report] {_who(cfg)}{write_reports(cfg, store) / 'index.html'}#map")
         store.close()
 
 

@@ -115,9 +115,9 @@ def test_map_build_load_and_page(tmp_path):
 
     from chirpwatcher.report import write_reports
     out = write_reports(cfg, store)
-    page = (out / "map.html").read_text(encoding="utf-8")
-    assert "Sound map" in page and 'id="cwspec"' in page and "cluster 1" in page
-    assert 'href="map.html"' in (out / "index.html").read_text(encoding="utf-8")
+    page = (out / "index.html").read_text(encoding="utf-8")
+    assert 'id="map"' in page and 'href="#map"' in page and "cluster 1" in page
+    assert page.count('id="cwspec"') == 1 and not (out / "map.html").exists()
     store.close()
 
 
@@ -126,5 +126,6 @@ def test_map_waits_for_enough_windows(tmp_path):
     assert not embedmap.needs_build(cfg, store)
     from chirpwatcher.report import write_reports
     out = write_reports(cfg, store)
-    assert not (out / "map.html").exists()
+    page = (out / "index.html").read_text(encoding="utf-8")
+    assert 'id="map"' not in page and not (out / "map.html").exists()
     store.close()

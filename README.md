@@ -324,7 +324,7 @@ the same by hand).
   threshold line: shows near misses and how the detector behaves over the days; zoomed in
   to under three days its axis shows the time of day); and one spectrogram example per day
   (the best-scored bout), each with a player.
-* **Sound map** (`reports/map.html`, linked from the overview): the bird's analysed 5 s
+* **Sound map** (in the overview, below the song score plot): the bird's analysed 5 s
   windows (with sound) as dots placed by how they sound to Perch (UMAP of the embeddings):
   song, each call type and noise form separate islands. Colour by song score, song/not
   song, bird-sound score, day (song development) or cluster (islands found automatically,
@@ -377,6 +377,8 @@ folder, under 1 MB).
   once per visit to allow reading again). Firefox and Safari ask on each visit.
 * Allow the bird's recordings folder, or any folder above or below it (e.g. the whole data
   folder): when the data moved (another drive, another PC), allow it where it is now.
+  Each allowed folder or archive is listed in the bar with a × to stop using it (and to
+  have Chrome and Edge forget it); choosing one already listed replaces it.
 * Recordings inside a `.7z` / `.zip` archive are read from the archive too: the page reads
   the archive's file list once (about half a second for 50,000 files) and then only the
   bytes of the recording under the pointer. For such a bird the bar also has
