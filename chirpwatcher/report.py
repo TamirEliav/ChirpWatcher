@@ -255,13 +255,14 @@ SPEC_JS = r"""
   const bar = document.getElementById('cwspec');
   if (!bar) return;
   const cb = bar.querySelector('input'), msg = bar.querySelector('.msg'), dirBox = bar.querySelector('.cwdir'),
-        dirName = bar.querySelector('.cwname'), pickBtn = bar.querySelector('.cwpick');
+        dirName = bar.querySelector('.cwname'), pickBtn = bar.querySelector('.cwpick'),
+        arcBtn = bar.querySelector('.cwarc');
   const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
   let on = false;
   cb.checked = false;
 
   // ---- the page's recordings list (reports/recordings.js, loaded when first needed)
-  let files = null;
+  let files = null, hasArc = false;
   const loadList = () => files || (files = new Promise((ok, bad) => {
     const s = document.createElement('script');
     s.src = 'recordings.js';
@@ -274,6 +275,7 @@ SPEC_JS = r"""
         const k = prev.indexOf(':');
         out.push({root: +prev.slice(0, k), rel: prev.slice(k + 1)});
       }
+      hasArc = d.roots.some(r => /\.(7z|zip)$/i.test(r)) || /\.(7z|zip)\//i.test(d.data);
       ok({list: out, rootPaths: d.roots, relRoots: d.rel_roots || [],
           roots: d.roots.map(r => r.split('/').filter(x => x && !/:$/.test(x)))});
     };
@@ -314,6 +316,8 @@ SPEC_JS = r"""
     const names = [direct ? 'where they were analysed' : null].concat(folders.map(f => '"' + f.name + '"')).filter(Boolean);
     dirName.textContent = names.length ? names.join(', ') : 'not readable yet';
     pickBtn.textContent = folders.length ? 'add folder\u2026' : 'allow folder\u2026';
+    arcBtn.hidden = !hasArc;
+    arcBtn.textContent = folders.length ? 'add archive\u2026' : 'allow archive\u2026';
   };
   async function restore() {
     if (folders.length || !window.showDirectoryPicker) return;
@@ -358,7 +362,30 @@ SPEC_JS = r"""
     showFolder();
     msg.textContent = '';
   }
-  window.cwUseFolder = f => { folders.unshift(f.map ? f : {name: f.name, h: f}); showFolder(); msg.textContent = ''; };
+  // A .7z/.zip archive itself (a folder picker cannot choose a file)
+  async function pickArchive() {
+    let h = null;
+    if (window.showOpenFilePicker) {
+      try {
+        [h] = await showOpenFilePicker({id: 'chirpwatcher-archive', types: [{description: '7z or zip archive',
+          accept: {'application/x-7z-compressed': ['.7z'], 'application/zip': ['.zip']}}]});
+      } catch (e) { if (e.name === 'AbortError') throw e; }
+    }
+    if (h) {
+      folders.unshift({name: h.name, h});
+      await remember(h);
+    } else {
+      const inp = document.createElement('input');
+      inp.type = 'file'; inp.accept = '.7z,.zip';
+      await new Promise(ok => { inp.onchange = ok; inp.click(); });
+      if (!inp.files.length) return;
+      folders.unshift({name: inp.files[0].name, file: inp.files[0]});
+    }
+    showFolder();
+    msg.textContent = '';
+  }
+  arcBtn.addEventListener('click', () => pickArchive().catch(e => { if (e.name !== 'AbortError') msg.textContent = e.message; }));
+  window.cwUseFolder = f => { folders.unshift(f.map || f.file ? f : {name: f.name, h: f}); showFolder(); msg.textContent = ''; };
   pickBtn.addEventListener('click', () => pick().catch(e => { if (e.name !== 'AbortError') msg.textContent = e.message; }));
 
   async function fromOriginal(L, e) {
@@ -378,8 +405,13 @@ SPEC_JS = r"""
   // In a folder the user allowed: the path below the folder it was analysed in; the allowed
   // folder may be that folder itself, one above it (e.g. the whole data folder), or one below.
   async function fromFolders(L, e) {
-    const rel = e.rel.split('/'), root = L.roots[e.root] || [];
+    const rel = e.rel ? e.rel.split('/') : [], root = L.roots[e.root] || [];
+    const last = (rel.length ? rel : root).slice(-1)[0] || '';
     for (const f of folders) {
+      if (f.file || (f.h && f.h.kind === 'file')) {  // a picked archive: the one with the same name
+        if (ARC.test(last) && f.name.toLowerCase() === last.toLowerCase()) return f.file || await f.h.getFile();
+        continue;
+      }
       const tries = [rel];
       for (let k = root.length - 1; k >= 0; k--) tries.push(root.slice(k).concat(rel));
       for (let k = 1; k < rel.length; k++) tries.push(rel.slice(k));
@@ -818,7 +850,11 @@ SPEC_JS = r"""
     if (f) return f;
     const root = L.rootPaths[e.root] || '', where = root ? root + '/' + e.rel : e.rel;
     if (!folders.length) {
-      const err = new NoAccess('To draw spectrograms this page needs to read the recordings once: click "allow ' +
+      const err = new NoAccess(sa
+        ? 'To draw spectrograms this page needs to read the recordings once: click "allow archive\u2026" above ' +
+          'the plot and choose "' + (sa.arc.rel || root).split('/').pop() + '" (or "allow folder\u2026" and choose ' +
+          'the folder that holds it). Browsers do not let a page opened from disk read files by their path.'
+        : 'To draw spectrograms this page needs to read the recordings once: click "allow ' +
         'folder\u2026" above the raster and choose ' + (root ? '"' + root + '"' : 'the recordings folder') +
         ' (or a folder above it, e.g. the whole data folder). Browsers do not let a page opened from disk read ' +
         'files by their path.');
@@ -826,7 +862,7 @@ SPEC_JS = r"""
       throw err;
     }
     const err = new NoAccess('Not found: ' + where + ' (not there, nor in ' + folders.map(x => '"' + x.name + '"').join(', ') +
-      '). If the data moved, click "add folder\u2026" and choose where it is now.');
+      '). If the data moved, click "add ' + (sa ? 'archive' : 'folder') + '\u2026" and choose where it is now.');
     err.url = sa ? null : originalURL(L, e);
     throw err;
   }
@@ -1566,7 +1602,8 @@ def _score_plot(df: pd.DataFrame, b: pd.DataFrame, days: list, thr: float, fidx:
 SPEC_BAR = ('<div class="refbar" id="cwspec"><label><input type="checkbox"> Show spectrograms</label>'
             '<span class="note">pointer on a dot of {where}: its spectrogram; click: open and '
             'play it</span><span class="cwdir" hidden>&middot; recordings: <b class="cwname"></b> '
-            '<button type="button" class="cwpick">allow folder&hellip;</button></span>'
+            '<button type="button" class="cwpick">allow folder&hellip;</button> '
+            '<button type="button" class="cwarc" hidden>allow archive&hellip;</button></span>'
             '<span class="note msg"></span></div>')
 
 

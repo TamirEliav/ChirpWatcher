@@ -379,7 +379,9 @@ folder, under 1 MB).
   folder): when the data moved (another drive, another PC), allow it where it is now.
 * Recordings inside a `.7z` / `.zip` archive are read from the archive too: the page reads
   the archive's file list once (about half a second for 50,000 files) and then only the
-  bytes of the recording under the pointer.
+  bytes of the recording under the pointer. For such a bird the bar also has
+  "allow archive…": choose the `.7z` / `.zip` itself (or use "allow folder…" with the
+  folder that holds it).
 
 ## Filenames
 
