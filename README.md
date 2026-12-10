@@ -409,12 +409,21 @@ and draws them in the browser. Nothing is saved next to the reports except
 `recordings.js`, the list of plotted recordings (paths relative to the bird's recordings
 folder, under 1 MB).
 
-* It first reads the recordings where they were analysed. A page served by a web server
-  can do that directly; a page opened from disk usually may not read files by their path
-  (only play them), so it asks once: click "allow folder…" and choose the recordings
+* It reads the recordings where they were analysed (folder or `.7z` / `.zip` archive), with
+  nothing to choose, through ChirpWatcher's recordings server: a small web server on this
+  computer (127.0.0.1, port 8790) that the control panel starts by itself; it keeps running
+  after the panel closes and stops after a day unused (`chirpwatcher serve` runs it by hand).
+  It serves only audio files and archives, and only to pages that carry the token in
+  `~/.chirpwatcher/serve.json` (written into each report's `recordings.js`), so other web sites
+  cannot read them. The bar then says "where they were analysed (read through ChirpWatcher)".
+* Without it (the control panel not opened for a day, or another PC), a page served by a web
+  server reads the recordings directly; a page opened from disk may not read files by their
+  path (only play them), so it asks once: click "allow folder…" and choose the recordings
   folder.
-* Chrome and Edge remember the allowed folders, shared by every bird's reports (they may ask
-  once per visit to allow reading again). Firefox and Safari ask on each visit.
+* Chrome and Edge remember the allowed folders for each bird (and where its recordings were
+  analysed). A folder allowed for one bird is used for another only when it holds that bird's
+  recordings too (e.g. the whole data folder); × removes it for this bird only. They may ask
+  once per visit to allow reading again. Firefox and Safari ask on each visit.
 * Allow the bird's recordings folder, or any folder above or below it (e.g. the whole data
   folder): when the data moved (another drive, another PC), allow it where it is now.
   Each allowed folder or archive is listed in the bar with a × to stop using it (and to

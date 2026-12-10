@@ -104,6 +104,9 @@ def open_path(p: Path, anchor: str = ""):
     if not p.exists():
         QMessageBox.information(None, "Not there yet", f"{p}\ndoes not exist yet.")
         return
+    if p.suffix.lower() == ".html":  # the page reads its recordings where they were analysed through it
+        from chirpwatcher import recserve
+        recserve.ensure_running(python_exe())
     if anchor:  # a place in a page: through the browser (a file opened by the OS loses the #part)
         import webbrowser
         webbrowser.open(p.resolve().as_uri() + "#" + anchor)
@@ -1393,6 +1396,10 @@ class MainWindow(QMainWindow):
     def __init__(self, path: str | None):
         super().__init__()
         self.prefs = QSettings("ChirpWatcher", "gui")
+        # recordings for the report pages (spectrograms with nothing to allow), also for pages opened by hand
+        import threading
+        from chirpwatcher import recserve
+        threading.Thread(target=recserve.ensure_running, args=(python_exe(),), daemon=True).start()
         self.path: str | None = None
         self.station = Station()
         self.dirty = False

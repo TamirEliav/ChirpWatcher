@@ -370,8 +370,9 @@ DAYS_JS = r"""
 
 
 # ------------------------------------------------ spectrograms in the page --
-# The page reads the recordings itself (from where they were analysed when the browser allows
-# it, else from a folder the user allowed once), draws spectrograms and plays them. Nothing is
+# The page reads the recordings itself (from where they were analysed, through ChirpWatcher's
+# recordings server or when the browser allows it, else from a folder the user allowed once for this
+# bird), draws spectrograms and plays them. Nothing is
 # stored next to the reports except the list of plotted recordings.
 SPEC_CSS = """
 #cwpop { position:fixed; z-index:20; display:none; pointer-events:none; background:var(--card);
@@ -450,7 +451,7 @@ SPEC_JS = r"""
         out.push({root: +prev.slice(0, k), rel: prev.slice(k + 1)});
       }
       hasArc = d.roots.some(r => /\.(7z|zip)$/i.test(r)) || /\.(7z|zip)\//i.test(d.data);
-      ok({list: out, rootPaths: d.roots, relRoots: d.rel_roots || [],
+      ok({list: out, rootPaths: d.roots, relRoots: d.rel_roots || [], serve: d.serve || null,
           roots: d.roots.map(r => r.split('/').filter(x => x && !/:$/.test(x)))});
     };
     s.onerror = () => bad(new Error('recordings.js is missing; rebuild the report'));
@@ -469,13 +470,20 @@ SPEC_JS = r"""
     return rr ? enc(rr) + (e.rel ? '/' + enc(e.rel) : '') : null;
   }
 
-  // ---- reading recordings. First from where they were analysed. A page opened from disk is
-  // usually not allowed to read files by their path, though (only to play them): then from
-  // folders the user allowed once (Chrome, Edge: remembered, shared by every bird's reports)
-  // or picked for this visit (other browsers).
+  // ---- reading recordings. First from where they were analysed: through ChirpWatcher's
+  // recordings server on this computer (recserve.py; it runs while the control panel is open and a
+  // day after), else by their path (a page served over http). A page opened from disk may not read
+  // files by their path (only play them): then from folders the user allowed once (Chrome, Edge:
+  // remembered for this bird and this data) or picked for this visit (other browsers).
   let direct = null;                 // null: not tried yet; false: this page may not read by path
+  let viaServer = false, missing = false;  // read through the server; a recording found nowhere
   let folders = [];                  // [{name, h}] (folder handles) or [{name, map}] (picked files)
-  const KEY = 'folders';
+  // Remembered folders: per bird and where its recordings were analysed (another bird's folder is
+  // used only when it holds this bird's recordings), and all of them together (POOL) for that check.
+  const POOL = 'folders';
+  let mine = null;
+  const myKey = async () => mine || (mine = 'bird:' + (typeof CW_BIRD === 'string' ? CW_BIRD : '_') + '|' +
+    (await loadList()).rootPaths.join('|'));
   const idb = (mode, fn) => new Promise((ok, bad) => {
     const r = indexedDB.open('chirpwatcher', 1);
     r.onupgradeneeded = () => r.result.createObjectStore('folders');
@@ -487,7 +495,8 @@ SPEC_JS = r"""
   });
   const showFolder = () => {
     dirBox.hidden = false;
-    dirName.textContent = direct ? 'where they were analysed' : folders.length ? '' : 'not readable yet';
+    dirName.textContent = viaServer && !folders.length ? 'where they were analysed (read through ChirpWatcher)'
+      : direct ? 'where they were analysed' : folders.length ? '' : 'not readable yet';
     for (const f of folders) {  // each allowed folder/archive, with a button to stop using it
       const c = document.createElement('span'), x = document.createElement('button');
       c.className = 'cwchip'; c.textContent = f.name;
@@ -496,18 +505,40 @@ SPEC_JS = r"""
       c.appendChild(x); dirName.appendChild(c);
     }
     pickBtn.textContent = folders.length ? 'add folder\u2026' : 'allow folder\u2026';
-    arcBtn.hidden = !hasArc;
+    pickBtn.hidden = viaServer && !missing && !folders.length;  // nothing to allow
+    arcBtn.hidden = !hasArc || pickBtn.hidden;
     arcBtn.textContent = folders.length ? 'add archive\u2026' : 'allow archive\u2026';
   };
+  const granted = async (h, ask) => {
+    let p = await h.queryPermission({mode: 'read'}).catch(() => 'denied');
+    if (p === 'prompt' && ask) { try { p = await h.requestPermission({mode: 'read'}); } catch (e) { /* needs a click */ } }
+    return p === 'granted';
+  };
+  // Does this folder/archive hold this bird's recordings? (a few of the list looked up)
+  async function holds(L, f) {
+    const n = L.list.length;
+    for (const i of [...new Set([0, n >> 1, n - 1])]) {
+      const e = L.list[i], sa = e && splitArc(L, e);
+      if (e && e.root >= 0 && await fromFolders(L, sa ? sa.arc : e, [f])) return true;
+    }
+    return false;
+  }
   async function restore() {
     if (folders.length || !window.showDirectoryPicker) return;
-    let hs = [];
-    try { hs = (await idb('readonly', st => st.get(KEY))) || []; } catch (e) { return; }
-    for (const h of hs) {
-      let p = await h.queryPermission({mode: 'read'});
-      if (p === 'prompt') { try { p = await h.requestPermission({mode: 'read'}); } catch (e) { /* needs a click */ } }
-      if (p === 'granted') folders.push({name: h.name, h});
+    const L = await loadList(), key = await myKey();
+    let hs, pool = [];
+    try {
+      hs = await idb('readonly', st => st.get(key));
+      pool = (await idb('readonly', st => st.get(POOL))) || [];
+    } catch (e) { return; }
+    for (const h of hs || []) if (await granted(h, true)) folders.push({name: h.name, h});
+    if (hs !== undefined || !L.list.length) return;  // this bird's list (even emptied by the user) is its own
+    // nothing kept for this bird yet: a folder allowed for another bird, if it holds this bird's recordings
+    for (const h of pool) {
+      const f = {name: h.name, h};
+      if (await granted(h, false) && await holds(L, f)) folders.push(f);
     }
+    if (folders.length) try { await idb('readwrite', st => st.put(folders.map(f => f.h), key)); } catch (e) { /* not kept */ }
   }
   // Add a folder/archive first in the list; the same one picked again replaces the old entry.
   async function addSource(f) {
@@ -525,18 +556,20 @@ SPEC_JS = r"""
     showFolder();
     msg.textContent = '';
     if (!f.h) return;
-    try {
-      const hs = (await idb('readonly', st => st.get(KEY))) || [], keep = [];
+    try {  // for this bird only (it stays usable by the other birds it was allowed for)
+      const key = await myKey(), hs = (await idb('readonly', st => st.get(key))) || [], keep = [];
       for (const o of hs) if (!(await o.isSameEntry(f.h))) keep.push(o);
-      await idb('readwrite', st => st.put(keep, KEY));
+      await idb('readwrite', st => st.put(keep, key));
     } catch (e) { /* not stored */ }
   }
   async function remember(h) {
     try {
-      const hs = (await idb('readonly', st => st.get(KEY))) || [];
-      const keep = [h];
-      for (const o of hs) if (!(await o.isSameEntry(h))) keep.push(o);
-      await idb('readwrite', st => st.put(keep.slice(0, 8), KEY));
+      for (const [key, n] of [[await myKey(), 8], [POOL, 24]]) {
+        const hs = (await idb('readonly', st => st.get(key))) || [];
+        const keep = [h];
+        for (const o of hs) if (!(await o.isSameEntry(h))) keep.push(o);
+        await idb('readwrite', st => st.put(keep.slice(0, n), key));
+      }
     } catch (e) { /* not remembered */ }
   }
   async function pick() {
@@ -590,6 +623,33 @@ SPEC_JS = r"""
   window.cwUseFolder = async f => { await addSource(f.map || f.file ? f : {name: f.name, h: f}); showFolder(); msg.textContent = ''; };
   pickBtn.addEventListener('click', () => pick().catch(e => { if (e.name !== 'AbortError') msg.textContent = e.message; }));
 
+  // ChirpWatcher's recordings server (recserve.py), if it answers: asked again now and then
+  let served = null;
+  const server = L => served || (served = (async () => {
+    const s = L.serve;
+    if (!s || !s.port || !s.token) return null;
+    const base = 'http://127.0.0.1:' + s.port, ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 1500);
+    try {
+      const r = await fetch(base + '/ping', {signal: ctl.signal, cache: 'no-store'});
+      const j = r.ok ? await r.json() : null;
+      return j && j.app === 'chirpwatcher' ? base : null;
+    } catch (e) { return null; } finally { clearTimeout(t); }
+  })().then(v => { if (!v) setTimeout(() => { served = null; }, 8000); return v; }));
+  const fullPath = (L, e) => { const r = L.rootPaths[e.root]; return r ? (e.rel ? r + '/' + e.rel : r) : null; };
+  async function serverURL(L, e) {
+    const b = e.root >= 0 ? await server(L) : null, p = b && fullPath(L, e);
+    return p ? b + '/f?t=' + encodeURIComponent(L.serve.token) + '&p=' + encodeURIComponent(p) : null;
+  }
+  async function fromServer(L, e) {
+    const url = await serverURL(L, e);
+    if (!url) return null;
+    try {
+      const r = await fetch(url, {cache: 'no-store'});
+      if (!r.ok) return null;
+      viaServer = true;
+      return new File([await r.blob()], fullPath(L, e).split('/').pop());
+    } catch (err) { return null; }
+  }
   async function fromOriginal(L, e) {
     if (direct === false) return null;
     const url = originalURL(L, e);
@@ -606,10 +666,10 @@ SPEC_JS = r"""
   }
   // In a folder the user allowed: the path below the folder it was analysed in; the allowed
   // folder may be that folder itself, one above it (e.g. the whole data folder), or one below.
-  async function fromFolders(L, e) {
+  async function fromFolders(L, e, list = folders) {
     const rel = e.rel ? e.rel.split('/') : [], root = L.roots[e.root] || [];
     const last = (rel.length ? rel : root).slice(-1)[0] || '';
-    for (const f of folders) {
+    for (const f of list) {
       if (f.file || (f.h && f.h.kind === 'file')) {  // a picked archive: the one with the same name
         if (ARC.test(last) && f.name.toLowerCase() === last.toLowerCase()) return f.file || await f.h.getFile();
         continue;
@@ -649,11 +709,12 @@ SPEC_JS = r"""
     return null;
   }
   const fileSource = f => ({size: f.size, read: async (o, n) => new Uint8Array(await f.slice(o, o + n).arrayBuffer())});
-  async function urlSource(url) {  // a web server that answers range requests reads just the parts needed
+  async function urlSource(url, srv) {  // a web server that answers range requests reads just the parts needed
+    const ok = v => { if (!srv) direct = v; };  // (ChirpWatcher's server says nothing about reading by path)
     try {
-      const r = await fetch(url, {headers: {Range: 'bytes=0-31'}});
+      const r = await fetch(url, {headers: {Range: 'bytes=0-31'}, cache: 'no-store'});
       if (r.status === 206) {
-        direct = true;
+        ok(true);
         return {size: +(r.headers.get('Content-Range') || '').split('/')[1], read: async (o, n) => {
           const q = await fetch(url, {headers: {Range: 'bytes=' + o + '-' + (o + n - 1)}});
           if (q.status !== 206) throw new Error('the server stopped answering range requests');
@@ -662,13 +723,13 @@ SPEC_JS = r"""
       }
       if (r.ok) {  // no range support: only a small archive is worth downloading whole
         const len = +r.headers.get('Content-Length') || Infinity;
-        if (len <= 200e6) { direct = true; return fileSource(await r.blob()); }
+        if (len <= 200e6) { ok(true); return fileSource(await r.blob()); }
         if (r.body) r.body.cancel();
         return null;
       }
-      if (direct === null && r.status !== 404) direct = false;
+      if (direct === null && r.status !== 404) ok(false);
       return null;
-    } catch (err) { direct = false; return null; }
+    } catch (err) { ok(false); return null; }
   }
   const arcs = new Map();
   function openArchive(L, a) {
@@ -676,7 +737,9 @@ SPEC_JS = r"""
     if (!arcs.has(key)) {
       const p = (async () => {
         let src = null;
-        if (direct !== false) { const url = originalURL(L, a); if (url) src = await urlSource(url); }
+        const su = await serverURL(L, a);
+        if (su && (src = await urlSource(su, true))) viaServer = true;
+        if (!src && direct !== false) { const url = originalURL(L, a); if (url) src = await urlSource(url); }
         if (!src) { const f = await fromFolders(L, a); if (f) src = fileSource(f); }
         if (!src) return null;
         const name = a.rel || L.rootPaths[a.root];
@@ -1048,18 +1111,27 @@ SPEC_JS = r"""
     const L = await loadList(), e = L.list[i];
     if (!e) throw new Error('not in this page\'s list (rebuild the report)');
     const sa = splitArc(L, e);
-    const f = sa ? await fromArchive(L, sa) : (await fromOriginal(L, e)) || (await fromFolders(L, e));
+    const f = sa ? await fromArchive(L, sa) : (await fromServer(L, e)) || (await fromOriginal(L, e)) || (await fromFolders(L, e));
     if (f) return f;
     const root = L.rootPaths[e.root] || '', where = root ? root + '/' + e.rel : e.rel;
+    missing = true;
+    if (viaServer && !folders.length) {
+      const err = new NoAccess('Not found where it was analysed: ' + where + '. If the data moved, click "allow ' +
+        (sa ? 'archive' : 'folder') + '\u2026" and choose where it is now.');
+      err.url = sa ? null : originalURL(L, e);
+      throw err;
+    }
     if (!folders.length) {
-      const err = new NoAccess(sa
+      const err = new NoAccess((sa
         ? 'To draw spectrograms this page needs to read the recordings once: click "allow archive\u2026" above ' +
           'the plot and choose "' + (sa.arc.rel || root).split('/').pop() + '" (or "allow folder\u2026" and choose ' +
           'the folder that holds it). Browsers do not let a page opened from disk read files by their path.'
         : 'To draw spectrograms this page needs to read the recordings once: click "allow ' +
         'folder\u2026" above the raster and choose ' + (root ? '"' + root + '"' : 'the recordings folder') +
         ' (or a folder above it, e.g. the whole data folder). Browsers do not let a page opened from disk read ' +
-        'files by their path.');
+        'files by their path.') + (L.serve ? ' Or open ChirpWatcher\u2019s control panel: while it runs (and a day ' +
+        'after), the pages read the recordings where they were analysed, with nothing to allow (then switch ' +
+        '"Show spectrograms" off and on).' : ''));
       err.url = sa ? null : originalURL(L, e);
       throw err;
     }
@@ -1312,7 +1384,7 @@ SPEC_JS = r"""
   // ---- the switch
   const problem = e => { msg.textContent = ' ' + (e && e.message || e); };
   cb.addEventListener('change', async () => {
-    on = false; msg.textContent = ''; hide();
+    on = false; msg.textContent = ''; hide(); missing = false;
     if (!cb.checked) return;
     try {
       await loadList();
@@ -2569,7 +2641,8 @@ def _ids(d: pd.DataFrame, bouts: bool, fidx: dict) -> np.ndarray:
 
 def write_recordings(reports_dir: Path, paths, roots) -> dict:
     """reports/recordings.js: where each plotted recording is, relative to the bird's recordings
-    folder, so the page can open it from a folder the user picks (wherever the data is now).
+    folder, so the page can open it where it was analysed (through ChirpWatcher's recordings server,
+    whose port and token it holds) or from a folder the user picks (wherever the data is now).
     Front-coded (shared prefix length + rest), because neighbouring names share most characters.
     Returns path -> number used by the plots."""
     rp = [Path(r) for r in roots]
@@ -2595,7 +2668,9 @@ def write_recordings(reports_dir: Path, paths, roots) -> dict:
             rel_roots.append(Path(os.path.relpath(r, reports_dir)).as_posix())
         except ValueError:  # another drive
             rel_roots.append(None)
-    data = {"roots": [r.as_posix() for r in rp], "rel_roots": rel_roots, "data": "\n".join(lines)}
+    from chirpwatcher import recserve
+    data = {"roots": [r.as_posix() for r in rp], "rel_roots": rel_roots, "data": "\n".join(lines),
+            "serve": recserve.settings()}  # ChirpWatcher's recordings server on this computer
     (reports_dir / "recordings.js").write_text("window.CW_FILES = " + json.dumps(data) + ";\n", encoding="utf-8")
     return {path: i for i, (_, path) in enumerate(entries)}
 

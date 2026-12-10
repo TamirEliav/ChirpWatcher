@@ -464,6 +464,17 @@ def cmd_gui(args):
     sys.exit(gui_main(args.config or None))
 
 
+def cmd_serve(args):
+    from chirpwatcher import recserve
+    try:
+        recserve.serve(args.port, args.idle_hours)
+    except OSError as e:
+        sys.exit(f"[serve] cannot listen on port {args.port or recserve.settings()['port']} "
+                 f"(already serving? {'yes' if recserve.running(args.port) else 'no'}): {e}")
+    except KeyboardInterrupt:
+        pass
+
+
 # ------------------------------------------------------------------ birds --
 def _load_for_edit(args, create: bool = False) -> Station:
     path = _path(args)
@@ -668,6 +679,10 @@ def main(argv=None):
     p = add("alerts", cmd_alerts, "show the birds' alerts now")
     p.add_argument("--test", action="store_true", help="send a test message through the alert channels")
     add("gui", cmd_gui, "open the control panel (birds, settings, watcher, tools)", birds=False)
+    p = add("serve", cmd_serve, "let the report pages read the recordings where they were analysed (the control "
+                                "panel starts this by itself)", birds=False)
+    p.add_argument("--port", type=int, default=None, help="default: the one in ~/.chirpwatcher/serve.json (8790)")
+    p.add_argument("--idle-hours", type=float, default=0, help="stop after this long unused (default: never)")
 
     add("birds", cmd_birds, "list the station's birds with today's status", birds=False)
 
