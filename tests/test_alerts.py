@@ -313,3 +313,19 @@ def test_watcher_refuses_the_old_alert_settings(tmp_path):
                                  "birds": []}))
     with pytest.raises(SystemExit, match="alerts.command is no longer used"):
         Watcher(p)
+
+
+def test_a_chirpwatcher_folder_in_the_working_folder_does_not_shadow_the_package(tmp_path):
+    """The GUI starts the watcher in the station folder, which can hold a folder named chirpwatcher."""
+    import subprocess
+    import sys
+    import yaml
+    (tmp_path / "chirpwatcher").mkdir()  # e.g. outputs of an old single-bird config
+    (tmp_path / "data").mkdir()
+    (tmp_path / "station.yaml").write_text(yaml.safe_dump(
+        {"output_root": "out", "birds": [{"name": "ZF1", "root": str(tmp_path / "data")}]}))
+    for safe in ([], ["-P"]):  # a terminal user's `python -m`, and the GUI's launch
+        r = subprocess.run([sys.executable, *safe, "-m", "chirpwatcher", "alerts", "--test", "-c", "station.yaml"],
+                           cwd=tmp_path, capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "no test sent: no ping URL is set" in r.stdout

@@ -100,6 +100,11 @@ def python_exe() -> str:
     return str(exe)
 
 
+#: `python -m` puts the working folder first on the import path, and a station folder can hold a folder
+#: named "chirpwatcher" (outputs of a single-bird config): -P (Python 3.11+) keeps it from shadowing the package.
+SAFE_PATH = ["-P"] if sys.version_info >= (3, 11) else []
+
+
 def open_path(p: Path, anchor: str = ""):
     if not p.exists():
         QMessageBox.information(None, "Not there yet", f"{p}\ndoes not exist yet.")
@@ -350,7 +355,7 @@ class CommandPanel(QGroupBox):
         self.proc = p
         self.label.setText(f"Running: {args[0]}{' for ' + bird if bird else ''} ...")
         self.btn_kill.setEnabled(True)
-        p.start(python_exe(), ["-m", "chirpwatcher"] + full)
+        p.start(python_exe(), SAFE_PATH + ["-m", "chirpwatcher"] + full)
 
     def _append(self, data: bytes):
         text = data.decode("utf-8", errors="replace")
@@ -1994,7 +1999,7 @@ class MainWindow(QMainWindow):
         out = self.station.root_dir
         out.mkdir(parents=True, exist_ok=True)
         runtime.clear_stop(out)
-        subprocess.Popen([python_exe(), "-m", "chirpwatcher", "watch", "-c", str(path)],
+        subprocess.Popen([python_exe(), *SAFE_PATH, "-m", "chirpwatcher", "watch", "-c", str(path)],
                          cwd=str(Path(path).parent), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, creationflags=DETACHED | NO_WINDOW, close_fds=True)
         self.stop_sent_at = None

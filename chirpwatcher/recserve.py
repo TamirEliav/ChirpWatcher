@@ -204,7 +204,8 @@ def ensure_running(python: str | None = None) -> bool:
     else:
         kw["start_new_session"] = True
     try:
-        subprocess.Popen([str(exe), "-m", "chirpwatcher.recserve", "--quiet"], stdin=subprocess.DEVNULL,
+        safe = ["-P"] if sys.version_info >= (3, 11) else []  # a "chirpwatcher" folder here must not shadow us
+        subprocess.Popen([str(exe), *safe, "-m", "chirpwatcher.recserve", "--quiet"], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, **kw)
     except OSError:
         return False
