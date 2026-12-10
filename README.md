@@ -103,6 +103,16 @@ to update those reports first: only the days with new results and the overview a
 it is updating them, the button turns into *Skip reports*. Ctrl+C on `chirpwatcher watch`
 updates out-of-date reports before it stops.
 
+**Start** does not rewrite every report either. Each bird's reports remember up to when they
+are complete (`reports/.reports_state.json`); at the start only the days with results from
+after that (e.g. after *Stop now*, or analysed by a tool) and the overview are written, and
+nothing if they are up to date. Every page is rewritten only the first time, and when a
+setting the pages show changed (threshold, day 0 and its label, song and report settings);
+after an update of ChirpWatcher just each bird's overview (reports written before 0.14.3 count
+as complete up to their overview's time, less 10 minutes) (*Rewrite all reports* gives the day
+pages the new version's look too). The same happens to a bird whose settings change while the
+watcher runs.
+
 ## Command line
 
 ```powershell

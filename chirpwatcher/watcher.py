@@ -131,6 +131,12 @@ class Watcher:
                     print(f"[watch] {name}: watching {roots} -> {self.runs[name].dir}")
                 except Exception as err:
                     print(f"[watch] {name}: cannot start ({type(err).__name__}: {err})")
+                    continue
+                if not first:  # changed or added while running: its reports as at a start
+                    try:
+                        self.start_reports(self.runs[name])
+                    except Exception as err:
+                        print(f"[watch] {name}: reports: {type(err).__name__}: {err}")
 
     # ------------------------------------------------------------- birds --
     def _hold(self, r: BirdRun) -> bool:
@@ -213,22 +219,23 @@ class Watcher:
         if not isinstance(err, SystemExit):
             traceback.print_exc()
 
-    def reports(self, r: BirdRun, force: bool = False, catch_up: bool = False):
+    def reports(self, r: BirdRun, force: bool = False, catch_up: bool = False, overview_too: bool = False):
         """Reports of days with new results (at most every watch.today_report_minutes). force:
-        every page. catch_up (when stopping): now, but only the days with new results (and the
-        overview if there are any); nothing if the reports are up to date."""
-        from chirpwatcher.report import write_reports
+        every page. catch_up (starting, stopping): now, but only the days with new results (and the
+        overview if there are any, or if overview_too); nothing if the reports are up to date."""
+        from chirpwatcher.report import mark_reports, write_reports
         now = time.time()
         w = r.cfg["watch"]
         if not force and not catch_up and now - r.last_day < float(w["today_report_minutes"]) * 60:
             return
         days = days_updated_since(r.store, r.since, int(r.cfg["report"]["day_start_hour"]))
         r.last_day = now
-        if not days and not force:
+        if not days and not force and not overview_too:
             return
         self.status.update(force=True, state="writing reports", bird=r.name, current=None)
-        r.since = _db_now(r.store)
-        overview = force or catch_up or now - r.last_overview >= float(w["overview_report_minutes"]) * 60
+        since = r.since = _db_now(r.store)
+        overview = (force or catch_up or overview_too
+                    or now - r.last_overview >= float(w["overview_report_minutes"]) * 60)
         try:
             write_reports(r.cfg, r.store, only_days=None if force else days, overview=overview)
         except Exception as err:
@@ -239,7 +246,28 @@ class Watcher:
                   f"{', '.join(str(d) for d in sorted(days))}{' + overview' if overview else ''}")
         r.last_overview = now if overview else r.last_overview
         r.info["last_report"] = runtime._now()
+        mark_reports(r.cfg, since)  # every result up to `since` is in now: a restart starts from there
         self.station_index(force=True)
+
+    def start_reports(self, r: BirdRun):
+        """When a bird starts: bring its reports up to date with what changed while the watcher was
+        off. Every page is rewritten only the first time, or after settings that change the pages;
+        after an update of ChirpWatcher just the overview (Rewrite all reports redoes the day pages)."""
+        from chirpwatcher import __version__
+        from chirpwatcher.report import report_key, reports_state
+        st = reports_state(r.cfg)
+        index = r.dir / "reports" / "index.html"
+        if not st and index.exists():  # reports from before 0.14.3: up to date as of their overview
+            t = dt.datetime.fromtimestamp(index.stat().st_mtime) - dt.timedelta(minutes=10)  # (a margin)
+            st = {"since": t.isoformat(sep=" ", timespec="seconds"), "key": report_key(r.cfg)}
+        why = ("no reports yet" if not st or not index.exists()
+               else "settings that change the pages were changed" if st.get("key") != report_key(r.cfg) else None)
+        if why:
+            print(f"[watch] {r.name}: writing all reports ({why})")
+            self.reports(r, force=True)
+            return
+        r.since = str(st["since"])
+        self.reports(r, catch_up=True, overview_too=st.get("version") != __version__)
 
     def station_index(self, force: bool = False):
         if not force and time.time() - self.last_index < 300:
@@ -317,7 +345,9 @@ class Watcher:
         self.status.update(force=True, state="starting", config=str(self.path), poll_seconds=self.poll,
                            threads=self.base["resources"]["max_threads"], station=True)
         for r in self.runs.values():
-            self.reports(r, force=True)
+            if stop():
+                break
+            self.start_reports(r)
         self.station_index(force=True)
         try:
             while not stop():

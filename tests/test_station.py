@@ -1,5 +1,6 @@
 """Station (multi-bird) config, per-bird lock, and the shared watcher without Perch."""
 import os
+import time
 import subprocess
 from pathlib import Path
 import sys
@@ -212,7 +213,8 @@ def test_stop_now_or_after_out_of_date_reports(tmp_path, monkeypatch):
     for mode, expect in ((False, 0), (True, 2)):
         w = Watcher(p)
         seen = []
-        monkeypatch.setattr(w, "reports", lambda r, force=False, catch_up=False: seen.append(catch_up))
+        monkeypatch.setattr(w, "reports", lambda r, force=False, catch_up=False, **k: seen.append(catch_up))
+        monkeypatch.setattr(w, "start_reports", lambda r: None)  # (start: tested below)
         import threading
         t = threading.Thread(target=w.run)
         t.start()
@@ -221,3 +223,79 @@ def test_stop_now_or_after_out_of_date_reports(tmp_path, monkeypatch):
         t.join(60)
         assert not t.is_alive()
         assert seen.count(True) == expect and not runtime.stop_requested(out)
+
+
+def test_start_writes_only_what_changed_while_off(tmp_path, monkeypatch, capsys):
+    import json
+    import time
+
+    import chirpwatcher.report as report
+    p = _station(tmp_path)
+    calls = []
+    real = report.write_reports
+    monkeypatch.setattr(report, "write_reports",
+                        lambda cfg, *a, **k: calls.append((cfg.bird, k.get("only_days"))) or real(cfg, *a, **k))
+
+    def start():
+        calls.clear()
+        w = Watcher(p)
+        w.sync(first=True)
+        for r in w.runs.values():
+            w.discover(r)
+            w.process(r)
+        calls.clear()  # (what processing wrote on its own does not count)
+        time.sleep(1.1)  # (results in the same second as a report count as new once more)
+        for r in w.runs.values():
+            w.start_reports(r)
+        for r in w.runs.values():
+            r.close()
+        return sorted(calls, key=str)
+
+    first = start()
+    assert first == [("BF1", None), ("ZF1", None)]          # never written: every page
+    assert start() == []                                     # nothing changed while off: nothing written
+
+    st = load_station(p)
+    db = st.config_for(st.get("ZF1")).db_path
+    time.sleep(1.1)
+    import sqlite3
+    con = sqlite3.connect(db)
+    con.execute("UPDATE files SET updated_at=datetime('now','localtime') WHERE rec_time LIKE '2026-07-16%'")
+    con.commit()
+    con.close()
+    (bird, days), = start()                                   # results came in while off (e.g. Stop now)
+    assert bird == "ZF1" and [str(d) for d in days] == ["2026-07-16"]
+
+    f = st.config_for(st.get("BF1")).output_dir / "reports" / report.STATE
+    f.write_text(json.dumps(dict(json.loads(f.read_text()), version="0.0.1")))
+    assert start() == [("BF1", set())]                       # ChirpWatcher updated: the overview only
+
+    st.get("BF1")["threshold"] = 0.77
+    st.save()
+    assert start() == [("BF1", None)]                        # a setting the pages show: every page
+    assert "settings that change the pages" in capsys.readouterr().out
+
+
+def test_start_with_reports_from_before_their_state_was_kept(tmp_path):
+    import chirpwatcher.report as report
+    p = _station(tmp_path)
+    w = Watcher(p)
+    w.sync(first=True)
+    r = w.runs["ZF1"]
+    w.discover(r)
+    w.process(r)
+    w.reports(r, force=True)
+    (r.dir / "reports" / report.STATE).unlink()          # as written by an older ChirpWatcher
+    old = time.time() - 3600
+    os.utime(r.dir / "reports" / "index.html", (old, old))
+    calls = []
+    real = report.write_reports
+    report.write_reports = lambda *a, **k: calls.append(k.get("only_days")) or real(*a, **k)
+    try:
+        w.start_reports(r)
+    finally:
+        report.write_reports = real
+    assert calls and calls[0] is not None                # not every page: what came after + the overview
+    assert report.reports_state(r.cfg)                   # and from now on it is remembered
+    for x in w.runs.values():
+        x.close()

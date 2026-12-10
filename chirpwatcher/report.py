@@ -4448,6 +4448,39 @@ def _syntax_section(t: pd.DataFrame, sdays: list, days: list, cfg, shift: int, e
 
 
 # ------------------------------------------------------------------ write --
+STATE = ".reports_state.json"
+
+
+def report_key(cfg) -> str:
+    """The settings the report pages depend on: when they change, every page is rewritten."""
+    return json.dumps({k: cfg[k] for k in ("song", "report", "development", "map")}
+                      | {"window": cfg["perch"]["window_seconds"], "roots": cfg["watch"]["roots"]},
+                      sort_keys=True, default=str)
+
+
+def reports_state(cfg) -> dict:
+    """When the bird's reports were last brought up to date (database time), by which version and
+    with which settings; {} if never (or unreadable)."""
+    try:
+        s = json.loads((cfg.output_dir / "reports" / STATE).read_text(encoding="utf-8"))
+        return s if isinstance(s, dict) and s.get("since") else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def mark_reports(cfg, since: str):
+    """Remember that every result up to `since` (database time) is in the reports."""
+    from chirpwatcher import __version__
+    p = cfg.output_dir / "reports" / STATE
+    try:
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"since": since, "version": __version__, "key": report_key(cfg)}),
+                       encoding="utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass
+
+
 def write_reports(cfg, store, only_days: set | None = None, overview: bool = True) -> Path:
     out = cfg.output_dir / "reports"
     from chirpwatcher import guard
@@ -4461,6 +4494,7 @@ def write_reports(cfg, store, only_days: set | None = None, overview: bool = Tru
         if "_file" not in old.stem:
             old.unlink(missing_ok=True)
 
+    t0 = store.con.execute("SELECT datetime('now','localtime')").fetchone()[0]
     df = store.files_df()
     if df.empty:
         print("[report] no files in the database yet")
@@ -4495,6 +4529,8 @@ def write_reports(cfg, store, only_days: set | None = None, overview: bool = Tru
                if cfg["development"].get("enabled") else "")
         (out / "index.html").write_text(overview_page(df, bouts, cfg, tags, out, ref, fidx, m=m, dev=dev),
                                         encoding="utf-8")
+    if only_days is None:  # every page: all results up to the start are in
+        mark_reports(cfg, t0)
     return out
 
 
