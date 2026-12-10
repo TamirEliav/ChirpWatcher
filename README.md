@@ -96,6 +96,13 @@ The watcher runs as its own background process: closing the GUI does not stop it
 reopening the GUI picks it up again (via `status.json` and `watcher.lock` in the station's
 output folder). Saved changes to birds reach it at its next check, without a restart.
 
+**Stop** finishes the file being analysed and stops. If files were analysed since a bird's
+reports were last updated (they are updated every `watch.today_report_minutes`), it asks whether
+to update those reports first: only the days with new results and the overview are rewritten.
+*Stop now* skips them; the next start (or *Rewrite all reports*) brings them up to date. While
+it is updating them, the button turns into *Skip reports*. Ctrl+C on `chirpwatcher watch`
+updates out-of-date reports before it stops.
+
 ## Command line
 
 ```powershell

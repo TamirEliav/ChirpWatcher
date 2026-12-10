@@ -1979,12 +1979,33 @@ class MainWindow(QMainWindow):
         if self.stop_sent_at and (dt.datetime.now() - self.stop_sent_at).total_seconds() > 60:
             if QMessageBox.question(self, "Force stop?",
                                     "The watcher has not stopped after a minute (it finishes the current "
-                                    "file and writes reports first). Kill it now?") == QMessageBox.Yes:
+                                    "file first, and updates reports if you asked). Kill it now?") == QMessageBox.Yes:
                 import psutil
                 psutil.Process(pid).kill()
                 runtime.release_lock(out)
             return
-        runtime.request_stop(out)
+        if self.stop_sent_at:  # asked already: stop now, skipping any reports still to write
+            runtime.request_stop(out, reports=False)
+            return
+        behind = runtime.reports_behind(runtime.read_status(out))
+        reports = False
+        if behind:
+            names = ", ".join(sorted(behind)[:6]) + (f" and {len(behind) - 6} more" if len(behind) > 6 else "")
+            box = QMessageBox(self)
+            box.setWindowTitle("Stop the watcher")
+            box.setText(f"Files were analysed since the reports were last updated ({names}).")
+            box.setInformativeText("Update those reports before stopping? Only the days with new results are "
+                                   "rewritten, but it can take a while. If you stop now, the next start (or "
+                                   "Rewrite all reports on the station page) updates them.")
+            b_now = box.addButton("Stop now", QMessageBox.AcceptRole)
+            b_rep = box.addButton("Update reports, then stop", QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Cancel)
+            box.setDefaultButton(b_now)
+            box.exec_()
+            if box.clickedButton() not in (b_now, b_rep):
+                return
+            reports = box.clickedButton() is b_rep
+        runtime.request_stop(out, reports=reports)
         self.stop_sent_at = dt.datetime.now()
         self.refresh()
 
@@ -2003,8 +2024,11 @@ class MainWindow(QMainWindow):
             self.state.setText(f"● Watcher {'stopping' if stopping else 'running'}: {st.get('state', '-')}"
                                f"  ({n} birds, PID {pid})")
             self.state.setStyleSheet(f"color:{WARN_C if stopping else OK_C}")
-            self.btn_stop.setText("Force stop..." if stopping and
-                                  (dt.datetime.now() - self.stop_sent_at).total_seconds() > 60 else "Stop")
+            late = stopping and (dt.datetime.now() - self.stop_sent_at).total_seconds() > 60
+            writing = stopping and str(st.get("state", "")).startswith("stopping: updating")
+            self.btn_stop.setText("Force stop..." if late else "Skip reports" if writing else "Stop")
+            self.btn_stop.setToolTip("Stop now, without waiting for the reports (the next start updates them)"
+                                     if writing and not late else "")
         else:
             self.stop_sent_at = None
             self.btn_stop.setText("Stop")

@@ -169,3 +169,55 @@ def test_ref_date_setting(tmp_path):
     assert bf["report"]["ref_date"] is None
     with pytest.raises(ValueError, match="not a date"):
         load_station(_station(tmp_path / "bad", ref_date="14/03/2026"))
+
+
+def test_stop_now_or_after_out_of_date_reports(tmp_path, monkeypatch):
+    p = _station(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    runtime.request_stop(out)
+    assert runtime.stop_requested(out) and runtime.stop_wants_reports(out)
+    runtime.request_stop(out, reports=False)
+    assert not runtime.stop_wants_reports(out)
+    assert runtime.reports_behind({"birds": {"A": {"last_processed": "2026-12-10 10:05:00",
+                                                   "last_report": "2026-12-10 10:00:00"},
+                                             "B": {"last_processed": "2026-12-10 09:00:00",
+                                                   "last_report": "2026-12-10 10:00:00"},
+                                             "C": {"state": "idle"}}}) == {"A": "2026-12-10 10:05:00"}
+
+    # At stop, only days with new results are written, and nothing when the reports are up to date.
+    import chirpwatcher.report as report
+    w = Watcher(p)
+    w.sync(first=True)
+    r = w.runs["ZF1"]
+    w.discover(r)
+    w.process(r)
+    import time
+    time.sleep(1.1)  # (results in the same second as the last report count as new, so none is missed)
+    w.reports(r, force=True)
+    calls = []
+    real = report.write_reports
+    monkeypatch.setattr(report, "write_reports", lambda *a, **k: calls.append(k) or real(*a, **k))
+    w.reports(r, catch_up=True)
+    assert calls == []                                   # up to date: nothing rewritten
+    time.sleep(1.1)
+    r.store.con.execute("UPDATE files SET updated_at=datetime('now','localtime')")  # new results, as analysis
+    r.store.con.commit()
+    w.reports(r, catch_up=True)
+    assert len(calls) == 1 and calls[0]["only_days"] and calls[0]["overview"]
+    for x in w.runs.values():
+        x.close()
+
+    # The whole stop: "now" writes no reports, the default brings them up to date.
+    for mode, expect in ((False, 0), (True, 2)):
+        w = Watcher(p)
+        seen = []
+        monkeypatch.setattr(w, "reports", lambda r, force=False, catch_up=False: seen.append(catch_up))
+        import threading
+        t = threading.Thread(target=w.run)
+        t.start()
+        time.sleep(1.5)  # running (a stop file from before the start is cleared when it starts)
+        runtime.request_stop(out, reports=mode)
+        t.join(60)
+        assert not t.is_alive()
+        assert seen.count(True) == expect and not runtime.stop_requested(out)

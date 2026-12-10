@@ -181,12 +181,32 @@ class hold_bird:
 
 
 # -------------------------------------------------------------------- stop --
-def request_stop(output_dir: Path):
-    _paths(_w(output_dir))["stop"].write_text(_now())
+def request_stop(output_dir: Path, reports: bool = True):
+    """Ask the watcher to stop; `reports`: bring out-of-date reports up to date first."""
+    _paths(_w(output_dir))["stop"].write_text(_now() + ("" if reports else " now"))
 
 
 def stop_requested(output_dir: Path) -> bool:
     return _paths(output_dir)["stop"].exists()
+
+
+def stop_wants_reports(output_dir: Path) -> bool:
+    """Whether the stop request asks for reports first (yes unless it says 'now')."""
+    try:
+        return not _paths(output_dir)["stop"].read_text().strip().endswith(" now")
+    except OSError:
+        return True
+
+
+def reports_behind(status: dict) -> dict[str, str]:
+    """Birds of a watcher's status with files analysed after their reports were last written:
+    name -> when it last analysed files."""
+    out = {}
+    for name, b in (status.get("birds") or {}).items():
+        done, rep = b.get("last_processed"), b.get("last_report")
+        if done and (not rep or str(done) > str(rep)):
+            out[name] = str(done)
+    return out
 
 
 def clear_stop(output_dir: Path):

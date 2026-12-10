@@ -213,11 +213,14 @@ class Watcher:
         if not isinstance(err, SystemExit):
             traceback.print_exc()
 
-    def reports(self, r: BirdRun, force: bool = False):
+    def reports(self, r: BirdRun, force: bool = False, catch_up: bool = False):
+        """Reports of days with new results (at most every watch.today_report_minutes). force:
+        every page. catch_up (when stopping): now, but only the days with new results (and the
+        overview if there are any); nothing if the reports are up to date."""
         from chirpwatcher.report import write_reports
         now = time.time()
         w = r.cfg["watch"]
-        if not force and now - r.last_day < float(w["today_report_minutes"]) * 60:
+        if not force and not catch_up and now - r.last_day < float(w["today_report_minutes"]) * 60:
             return
         days = days_updated_since(r.store, r.since, int(r.cfg["report"]["day_start_hour"]))
         r.last_day = now
@@ -225,7 +228,7 @@ class Watcher:
             return
         self.status.update(force=True, state="writing reports", bird=r.name, current=None)
         r.since = _db_now(r.store)
-        overview = force or now - r.last_overview >= float(w["overview_report_minutes"]) * 60
+        overview = force or catch_up or now - r.last_overview >= float(w["overview_report_minutes"]) * 60
         try:
             write_reports(r.cfg, r.store, only_days=None if force else days, overview=overview)
         except Exception as err:
@@ -351,11 +354,20 @@ class Watcher:
         except KeyboardInterrupt:
             print("\n[watch] interrupted")
         finally:
-            self.status.update(force=True, state="stopping: writing reports", current=None)
+            # Out-of-date reports are brought up to date (only the days with new results), unless the
+            # stop said "now": then the next start (or `chirpwatcher report`) writes them.
+            catch_up = runtime.stop_wants_reports(self.out)
+            self.status.update(force=True, state="stopping: updating reports" if catch_up else "stopping",
+                               current=None)
+            if not catch_up:
+                print("[watch] stopping without updating reports (the next start updates them)")
             for r in self.runs.values():
-                if runtime.try_hold_bird(r.dir, "watcher"):  # a tool holding it writes its own reports
+                if catch_up and not runtime.stop_wants_reports(self.out):  # "Skip reports" meanwhile
+                    catch_up = False
+                    print("[watch] skipping the remaining reports (the next start updates them)")
+                if catch_up and runtime.try_hold_bird(r.dir, "watcher"):  # a tool holding it writes its own
                     try:
-                        self.reports(r, force=True)
+                        self.reports(r, catch_up=True)
                     except Exception as err:
                         print(f"[watch] {r.name}: {type(err).__name__}: {err}")
                     r.close()
