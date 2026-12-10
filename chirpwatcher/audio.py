@@ -38,7 +38,8 @@ def wav_declared_end(path) -> int:
     it can't tell (not RIFF/WAV, or a streaming placeholder size). libsndfile
     silently trims to the data present, so this is how a truncated or
     still-growing file is caught."""
-    with open(path, "rb") as f:
+    from chirpwatcher.locate import here
+    with open(here(path), "rb") as f:
         h = _wav_chunks(f)
     if not h or "data_pos" not in h or h["data_size"] in (0, 0xFFFFFFFF):
         return 0
@@ -48,8 +49,11 @@ def wav_declared_end(path) -> int:
 def info(path) -> dict:
     """Header info. ``expected_bytes`` is the minimum file size the header
     implies (0 if unknown), used to catch truncated / still-growing files.
-    A recording inside an archive is read from its first bytes only."""
+    A recording inside an archive is read from its first bytes only. A recording whose folder
+    moved is read where it is now (locate.py)."""
     from chirpwatcher import archives
+    from chirpwatcher.locate import here
+    path = here(path)
     if archives.split(path) is not None:
         import io
         size = archives.stat(path)[0]
@@ -70,9 +74,11 @@ def info(path) -> dict:
 
 
 def read(path, start: int = 0, stop: int | None = None, **kw):
-    """soundfile.read that also reads recordings inside .7z/.zip archives."""
+    """soundfile.read that also reads recordings inside .7z/.zip archives (and where they are
+    now, when their folder moved)."""
     from chirpwatcher import archives
-    return sf.read(archives.source(path), start=start, stop=stop, **kw)
+    from chirpwatcher.locate import here
+    return sf.read(archives.source(here(path)), start=start, stop=stop, **kw)
 
 
 def load_mono(path, channel="mean") -> tuple[np.ndarray, int]:

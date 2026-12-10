@@ -1439,11 +1439,22 @@ class MainWindow(QMainWindow):
         lb = QHBoxLayout()
         for b in (b_add, b_dup, b_rem):
             lb.addWidget(b)
+        b_exp, b_imp = QPushButton("Export settings..."), QPushButton("Import bird...")
+        b_exp.setToolTip("Write the selected bird's settings to a file (by default into its output folder), "
+                         "to take the bird to another PC with its output folder.")
+        b_imp.setToolTip("Add a bird from its settings file (Export settings on the other PC). Copy its output "
+                         "folder into this station's output folder first to keep its analysis.")
+        b_exp.clicked.connect(self.export_bird)
+        b_imp.clicked.connect(self.import_bird)
+        lb2 = QHBoxLayout()
+        lb2.addWidget(b_exp)
+        lb2.addWidget(b_imp)
         left = QWidget()
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
         ll.addWidget(self.list)
         ll.addLayout(lb)
+        ll.addLayout(lb2)
         ll.addWidget(_muted("Tick = watched. Dot: green new files arriving, amber/red none for a while "
                             "(watch.stale_minutes), grey off or no files."))
 
@@ -1732,6 +1743,87 @@ class MainWindow(QMainWindow):
         self.bird_page.name = None
         self.changed()
         self._rebuild_list()
+
+    def export_bird(self):
+        name = self.bird_page.name if self.stack.currentWidget() is self.bird_page else None
+        if not name:
+            QMessageBox.information(self, "Export settings", "Select a bird first.")
+            return
+        self.commit_page()
+        from chirpwatcher.birdfile import FILE, export_bird
+        out_dir = self.station.bird_dir(self.station.get(name))
+        f, _ = QFileDialog.getSaveFileName(self, f"Export {name}'s settings", str(out_dir / FILE),
+                                           "Bird settings (*.yaml)")
+        if not f:
+            return
+        try:
+            path = export_bird(self.station, name, f)
+        except Exception as e:
+            QMessageBox.warning(self, "Cannot export", str(e))
+            return
+        inside = Path(path).parent.resolve() == out_dir.resolve()
+        QMessageBox.information(self, "Exported", f"{name}'s settings: {path}\n\nOn the other PC: copy {out_dir} into "
+                                "its station's output folder" + ("" if inside else " and take this file along")
+                                + ", then Import bird... there and choose where its recordings are "
+                                "(folder or .7z/.zip archive). Recordings analysed here are found again there by "
+                                "their path inside it.")
+
+    def import_bird(self):
+        if self.station.legacy is not None:
+            QMessageBox.information(self, "Import", "Start a New station first, then import birds into it.")
+            return
+        self.commit_page()
+        from chirpwatcher.birdfile import FILE, import_bird, read_bird_file
+        f, _ = QFileDialog.getOpenFileName(self, "Bird settings file (in the bird's copied output folder)",
+                                           str(self.station.root_dir), f"Bird settings ({FILE} *.yaml)")
+        if not f:
+            return
+        try:
+            data = read_bird_file(f)
+        except ValueError as e:
+            QMessageBox.warning(self, "Cannot import", str(e))
+            return
+        b = data["bird"]
+        name = b.get("name")
+        while name in self.station.names():
+            from PyQt5.QtWidgets import QInputDialog
+            name, ok = QInputDialog.getText(self, "Name taken", f"This station already has {name}. Import it as:",
+                                            text=f"{name}_2")
+            if not ok or not name:
+                return
+        was = data.get("analysed_root")
+        box = QMessageBox(self)
+        box.setWindowTitle(f"Import {name}: its recordings")
+        box.setText(f"Where are {name}'s recordings on this PC?\n\nAnalysed in: {was}\n\nChoose the folder or the "
+                    ".7z/.zip archive that holds them (same folders inside, e.g. day_3/...).")
+        b_arc = box.addButton("Archive...", QMessageBox.AcceptRole)
+        b_dir = box.addButton("Folder...", QMessageBox.AcceptRole)
+        b_keep = box.addButton("Same place", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Cancel)
+        box.exec_()
+        start = str(Path(f).parent.parent.parent)
+        if box.clickedButton() is b_arc:
+            root, _ = QFileDialog.getOpenFileName(self, f"{name}'s recordings: archive", start, "Archives (*.7z *.zip)")
+        elif box.clickedButton() is b_dir:
+            root = QFileDialog.getExistingDirectory(self, f"{name}'s recordings: folder", start)
+        elif box.clickedButton() is b_keep:
+            root = None
+        else:
+            return
+        if root == "":
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            bird, notes = import_bird(self.station, data, root=root, name=name)
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Cannot import", str(e))
+            return
+        QApplication.restoreOverrideCursor()
+        self.changed()
+        self._rebuild_list(select=bird["name"])
+        QMessageBox.information(self, "Imported", f"{bird['name']} added (save the station to keep it).\n\n"
+                                + "\n".join("• " + n for n in notes))
 
     def import_config(self):
         if self.station.legacy is not None:

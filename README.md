@@ -116,6 +116,9 @@ chirpwatcher alerts --test               # current alerts; --test sends a test m
 chirpwatcher development --tutor --syllables   # song development: tutor similarity, syllable types
 chirpwatcher setup-gpu                   # run Perch on the NVIDIA GPU (through WSL2): check, install, test
 chirpwatcher benchmark                   # how fast is Perch on this PC?
+chirpwatcher export-bird BF_25-128       # its settings into its output folder, to take it to another PC
+chirpwatcher import-bird out/BF_25-128 --root D:/data/BF_25-128.7z   # add it there (see Moving a bird)
+chirpwatcher serve                       # recordings for the report pages (the control panel starts it)
 ```
 
 Commands read `station.yaml` in the current folder (or `config.yaml` if there is none);
@@ -190,6 +193,44 @@ pop-ups read it from the archive the same way.
 * An archive that is still being copied (modified within `watch.settle_seconds`) is skipped
   until it is complete; a changed archive is re-listed and its new or changed files analysed.
 * `watch.archives: false` ignores archives found inside watched folders.
+
+## Moving a bird (compressed data, another PC)
+
+A typical setup: the recording PC (shared, a station with everyone's birds) follows the
+experiments day by day; the analysis PC has a station with your own birds, where you look at
+the results and keep working on them (syllable corrections, references, re-scoring).
+
+**Recordings are found by their path inside the data folder.** Everything a bird has analysed
+(database, embeddings, sound map, syllables, corrections) remembers each recording by the path it
+was analysed under. When the bird's root points somewhere else (another drive or PC, or the
+same folder compressed into an archive), ChirpWatcher finds the same recordings there by their
+path below the old folder (`day_3/x.wav`, also inside an archive that has the folder on top,
+`BF_25-128.7z/BF_25-128/day_3/x.wav`), checks them, and keeps the move in the bird's database.
+Nothing saved is rewritten, and the data can move again: just point the root at its new place.
+A scan then analyses only recordings that are really new. If none of the analysed recordings
+are under the new root, nothing is analysed (rather than everything again) and it says so.
+
+**Taking a bird to another PC:**
+
+1. On the recording PC: *Export settings...* under the birds list (or
+   `chirpwatcher export-bird BF_25-128`). It writes `bird_settings.yaml` into the bird's output
+   folder: species, threshold, day 0 and its label, references and per-bird settings. Paths in the
+   bird's output folder (its song reference) and in the species library are kept relative, so they
+   follow the folders. GPU and thread settings are not in it (they belong to each PC).
+2. Stop the watcher (or switch the bird off) and save any syllable corrections to file
+   (corrections only in the browser do not travel).
+3. Compress the bird's data folder (non-solid 7z, see above) and copy the archive over, and copy
+   the bird's output folder (`<output_root>/BF_25-128`, with its database files) into the other
+   station's output folder. If its reference comes from the species library, copy `species_songs`
+   too.
+4. On the analysis PC: *Import bird...* (or `chirpwatcher import-bird bird_settings.yaml --root
+   D:/data/BF_25-128.7z`; the file can also be given as the bird's output folder) and choose where
+   its recordings are. It says how many analysed recordings it found there.
+5. Rebuild its reports (or just open them from the control panel).
+
+Treat the copy as the bird's new home: the database cannot be shared by two PCs at once, and
+changes are not merged back. `chirpwatcher edit-bird BF_25-128 --root D:/data/BF_25-128.7z` (or a
+new root in the GUI) works the same way on one PC, e.g. after compressing a finished experiment.
 
 ## Running on the fly
 

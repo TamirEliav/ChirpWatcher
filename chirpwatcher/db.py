@@ -50,6 +50,12 @@ CREATE TABLE IF NOT EXISTS windows (
     PRIMARY KEY (path, idx)
 );
 
+-- Folders whose recordings are somewhere else now (see locate.py): old folder -> new place.
+CREATE TABLE IF NOT EXISTS moved (
+    old     TEXT PRIMARY KEY,
+    new     TEXT
+);
+
 -- Song bouts: runs of song sound (see features.song_bouts); times from file start.
 CREATE TABLE IF NOT EXISTS bouts (
     path    TEXT,
@@ -74,6 +80,7 @@ MIGRATIONS = [
 class Store:
     def __init__(self, db_path: Path):
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path = db_path
         self.con = sqlite3.connect(str(db_path), timeout=30)
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.executescript(SCHEMA)
@@ -82,6 +89,20 @@ class Store:
             if col not in cols:
                 self.con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
         self.con.commit()
+        from chirpwatcher import locate
+        for old, new in self.moves():  # this bird's recordings that moved: every reader finds them
+            locate.add(old, new)
+
+    # ---- recordings that moved (locate.py) ---------------------------------
+    def moves(self) -> list[tuple[str, str]]:
+        return [(o, n) for o, n in self.con.execute("SELECT old, new FROM moved")]
+
+    def add_move(self, old: str, new: str):
+        self.con.execute("INSERT OR REPLACE INTO moved (old, new) VALUES (?, ?)", (str(old), str(new)))
+        self.con.commit()
+
+    def paths(self) -> list[str]:
+        return [p for (p,) in self.con.execute("SELECT path FROM files")]
 
     def close(self):
         self.con.close()

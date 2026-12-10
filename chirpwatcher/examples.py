@@ -133,9 +133,10 @@ def gallery(bouts: pd.DataFrame, reports_dir: Path, caption=None, all_bouts: pd.
                         f"cannot draw ({html.escape(type(err).__name__)})</div></div>")
             continue
         from chirpwatcher import archives
-        href = _href(r.path, reports_dir)
+        from chirpwatcher.locate import here
+        href = _href(here(r.path), reports_dir)  # where it is now (its folder may have moved)
         # A recording inside an archive has no link of its own: the page reads it from the archive.
-        link = (html.escape(name) if archives.split(r.path) is not None
+        link = (html.escape(name) if archives.split(here(r.path)) is not None
                 else f'<a href="{href}">{html.escape(name)}</a>')
         head = caption(r) if caption else f"{r.time:%H:%M:%S}"   # caption() returns HTML
         w = int(round((b - a) * PX_PER_S))

@@ -13,6 +13,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from chirpwatcher.locate import here
+
 
 def _day_numbers(cfg, df: pd.DataFrame, days) -> tuple[list, str]:
     from chirpwatcher.report import day_ref
@@ -64,7 +66,7 @@ def tables(cfg, df: pd.DataFrame, bouts: pd.DataFrame) -> tuple[pd.DataFrame, pd
         "day": b["day"], _num_col(label): [num.get(d) for d in b["day"]],
         "start_time": b["time"].dt.strftime("%Y-%m-%d %H:%M:%S.%f").str[:-3],
         "duration_s": b["dur"].round(3), "score": b["score"].round(3),
-        "file": b["path"], "file_time": b["rec_time"].dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "file": [here(p) for p in b["path"]], "file_time": b["rec_time"].dt.strftime("%Y-%m-%d %H:%M:%S"),
         "onset_s": b["onset"].astype(float).round(3), "offset_s": b["offset"].astype(float).round(3)})
     return days_t, bouts_t
 
@@ -138,7 +140,7 @@ def export_clips(cfg, store, out: Path, days=None, per_day: int = 20, pad: float
         sf.write(out / name, x, sr, subtype="PCM_16")
         rows.append({"clip": name, "day": r.day, _num_col(label): dn, "time": f"{r.time:%Y-%m-%d %H:%M:%S}",
                      "bout_duration_s": round(float(r.dur), 3), "score": round(float(r.score), 3),
-                     "pad_s": pad, "file": r.path, "onset_s": round(float(r.onset), 3)})
+                     "pad_s": pad, "file": here(r.path), "onset_s": round(float(r.onset), 3)})
         if (i + 1) % 25 == 0:
             progress(f"[clips] {i + 1}/{len(sel)}")
     idx = out / "clips.csv"

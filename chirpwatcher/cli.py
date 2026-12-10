@@ -586,8 +586,50 @@ def cmd_edit_bird(args):
         sys.exit(str(e))
     st.save()
     print(f"[station] {args.name} updated in {st.path}")
+    db = st.bird_dir(b) / "chirpwatcher.sqlite"
+    if getattr(args, "root", None) and db.exists():  # moved data: its analysed recordings found again there?
+        from chirpwatcher import locate
+        from chirpwatcher.db import Store
+        store = Store(db)
+        try:
+            if locate.check(st.config_for(b), store, say=lambda m: print("  " + m.split("] ", 1)[-1])):
+                print(f"  its {len(store.paths()):,} analysed recordings are under the new root")
+        finally:
+            store.close()
     if getattr(args, "reference", None) is not None or args.threshold is not None:
         print(f"  re-score its existing files with: chirpwatcher rescore --bird {args.name}")
+
+
+def cmd_export_bird(args):
+    st = _load_for_edit(args)
+    if args.name not in st.names():
+        sys.exit(f"No bird {args.name!r}; this station has {st.names()}")
+    from chirpwatcher.birdfile import export_bird
+    path = export_bird(st, args.name, args.out)
+    print(f"[station] {args.name}'s settings -> {path}")
+    print(f"  on the other PC: copy {st.bird_dir(st.get(args.name))} into the station's output folder, then\n"
+          f"  chirpwatcher import-bird -c station.yaml {path.name if path.parent == st.bird_dir(st.get(args.name)) else path} "
+          f"--root <its recordings there: folder or .7z/.zip>")
+
+
+def cmd_import_bird(args):
+    st = _load_for_edit(args, create=True)
+    from chirpwatcher.birdfile import import_bird, read_bird_file
+    src = Path(args.file)
+    if not src.exists() and not src.is_absolute():  # a bird output folder (or its file) under the output root
+        alt = st.root_dir / src
+        src = alt if alt.exists() else src
+    try:
+        data = read_bird_file(src)
+        b, notes = import_bird(st, data, root=args.root, name=args.name, output=args.output)
+    except ValueError as e:
+        sys.exit(str(e))
+    st.save()
+    print(f"[station] imported {b['name']} ({data['bird'].get('species') or 'species: station default'}) "
+          f"-> output {st.bird_dir(b)}; recordings {b.get('root') or b.get('roots')}")
+    for n in notes:
+        print(f"  {n}")
+    print(f"[station] saved {st.path}. A running watcher picks the change up at its next check.")
 
 
 def cmd_remove_bird(args):
@@ -710,6 +752,18 @@ def main(argv=None):
                    help="import old single-bird config(s); keeps their output folders")
     p.add_argument("--output-root", default=None, help="for a new station: where birds' output goes")
     bird_opts(p, new=True)
+    p = add("export-bird", cmd_export_bird, "write a bird's settings to a file, to import it on another PC",
+            birds=False)
+    p.add_argument("name")
+    p.add_argument("--out", default=None, help="file or folder (default: <bird output>/bird_settings.yaml)")
+    p = add("import-bird", cmd_import_bird, "add a bird from its settings file (export-bird) to this station",
+            birds=False)
+    p.add_argument("file", help="the settings file, or the bird's output folder holding it")
+    p.add_argument("--root", nargs="+", default=None,
+                   help="its recordings here: folder(s) or .7z/.zip archive(s) (default: as in the file)")
+    p.add_argument("--name", default=None, help="import under another name")
+    p.add_argument("--output", default=None, help="output folder (default: <output_root>/<name>)")
+    p.add_argument("--output-root", default=None, help="for a new station: where birds' output goes")
     p = add("edit-bird", cmd_edit_bird, "change a bird's folder, species, reference, threshold, on/off",
             birds=False)
     p.add_argument("name")

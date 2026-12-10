@@ -30,7 +30,13 @@ def iter_audio_files(cfg) -> list[tuple[str, int, float]]:
 
 
 def discover(cfg, store: Store, parser: FilenameParser) -> int:
-    """Register new/changed files (header metadata only). Returns count."""
+    """Register new/changed files (header metadata only). Returns count. Recordings analysed
+    before their folder moved (another PC, or compressed into an archive) are recognised where
+    they are now (locate.py) and not analysed again."""
+    from chirpwatcher import locate
+    listing = iter_audio_files(cfg)
+    if not locate.check(cfg, store, [os.path.normpath(p) for p, _, _ in listing]):
+        return 0  # its analysed recordings are not under the root: do not take them all for new ones
     known = store.known()
     now = time.time()
     settle_before = now - float(cfg["watch"]["settle_seconds"])
@@ -39,7 +45,7 @@ def discover(cfg, store: Store, parser: FilenameParser) -> int:
     total = 0
     from chirpwatcher import archives
     arc_settled: dict[str, bool] = {}
-    for epath, size, mtime in iter_audio_files(cfg):
+    for epath, size, mtime in listing:
         sp = archives.split(epath)
         if sp is not None:  # an archive still being written is skipped as a whole
             a = str(sp[0])
@@ -49,16 +55,17 @@ def discover(cfg, store: Store, parser: FilenameParser) -> int:
                 continue
         elif mtime > settle_before:
             continue  # may still be written
-        path = os.path.normpath(epath)
+        path = locate.identity(os.path.normpath(epath))  # the path it was analysed under
         prev = known.get(path)
-        if prev and prev[0] == size and abs(prev[1] - mtime) < 1e-3:
+        moved = path != os.path.normpath(epath)  # (an archive may keep other file times, e.g. zip: 2 s)
+        if prev and prev[0] == size and (moved or abs(prev[1] - mtime) < 1e-3):
             continue
         st = os.stat_result((0, 0, 0, 0, 0, 0, size, mtime, mtime, mtime))
         row = {"path": path, "size": st.st_size, "mtime": st.st_mtime, "error": None,
                "source": None, "rec_time": None, "name_fmt": None,
                "duration": None, "samplerate": None, "channels": None}
         try:
-            p = parser.parse(path)
+            p = parser.parse(os.path.normpath(epath))  # where it is: the bird id comes from its root
             if p is None:
                 row["error"] = "unparseable filename"
             else:

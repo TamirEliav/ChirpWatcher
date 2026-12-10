@@ -2223,12 +2223,14 @@ def daily_page(df_day: pd.DataFrame, bouts_day: pd.DataFrame, day: dt.date, days
     top = song.sort_values(["song_time", "song_score_max"], ascending=False).head(int(cfg["report"]["top_n_files"]))
     if len(top):
         from chirpwatcher import archives
+        from chirpwatcher.locate import here
 
         def name(p):  # play button (spectrogram and player in the page), and a link unless inside an archive
             btn = (f'<button type="button" class="cwplay" data-cwopen="{fidx[p]}" title="open its spectrogram and '
                    f'player">&#9654;</button> ' if p in fidx else "")
             n = html.escape(Path(p).name)
-            return btn + (n if archives.split(p) is not None else f'<a href="{Path(p).as_uri()}">{n}</a>')
+            q = here(p)  # where it is now
+            return btn + (n if archives.split(q) is not None else f'<a href="{Path(q).as_uri()}">{n}</a>')
         rows = "".join(
             f'<tr><td class="l">{name(p)}</td>'
             f'<td class="l">{html.escape(str(s))}</td><td>{t:%H:%M:%S}</td><td>{dur:.1f}</td>'
@@ -2693,11 +2695,14 @@ def inline_recordings(reports_dir: Path, paths, roots) -> tuple[str, dict]:
 
 
 def recordings_data(reports_dir: Path, paths, roots) -> tuple[dict, dict]:
-    """The recordings list (see write_recordings) and path -> number."""
+    """The recordings list (see write_recordings) and path -> number. The list says where each
+    recording is now (locate.py: its folder may have moved since it was analysed); the numbers are
+    keyed by the path it was analysed under, as the plots know it."""
+    from chirpwatcher.locate import here
     rp = [Path(r) for r in roots]
     entries = []
     for path in paths:
-        q, key = Path(path), None
+        q, key = Path(here(path)), None
         for i, r in enumerate(rp):
             try:
                 key = f"{i}:{q.relative_to(r).as_posix()}"
@@ -4465,6 +4470,8 @@ def write_reports(cfg, store, only_days: set | None = None, overview: bool = Tru
         page = daily_page(df[df["day"] == day], bouts[bouts["day"] == day], day, days, cfg, tags, out, ref)
         (out / f"{day}.html").write_text(page, encoding="utf-8")
     if overview or not (out / "index.html").exists():
+        from chirpwatcher import locate
+        locate.check(cfg, store)  # recordings whose folder moved: found where they are now
         m = _sound_map(cfg, store)
         paths = _overview_paths(df, bouts) | (set(m["path"]) if m is not None else set())
         if cfg["development"].get("enabled"):
