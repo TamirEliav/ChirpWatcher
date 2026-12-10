@@ -137,10 +137,29 @@ class Station:
             print(f"[station] warning: unknown top-level keys ignored: {sorted(unknown)}")
         for b in self.birds:
             check_bird(b)
+            self._protect(b)
         names = [b["name"] for b in self.birds]
         dup = {n for n in names if names.count(n) > 1}
         if dup:
             raise ValueError(f"duplicate bird names in station: {sorted(dup)}")
+
+    def _protect(self, bird: dict):
+        from chirpwatcher import guard
+        guard.register([self._resolve(r) for r in _as_list(bird.get("roots") or bird.get("root")) if r])
+
+    def check_outputs(self):
+        """Refuse a station whose file or output folders are inside a bird's recordings."""
+        from chirpwatcher import guard
+        try:
+            if self.path is not None:
+                guard.refuse(self.path, what="save the station file")
+            if self.legacy is None:
+                for b in self.birds:
+                    guard.check_outputs(self.config_for(b))
+            else:
+                guard.check_outputs(self.legacy)
+        except guard.DataWriteRefused as e:
+            raise ValueError(str(e)) from None
 
     # ------------------------------------------------------------- paths --
     def _resolve(self, p) -> Path:
@@ -189,6 +208,7 @@ class Station:
         check_bird(bird)
         if bird["name"] in self.names():
             raise ValueError(f"a bird named {bird['name']!r} already exists")
+        self._protect(bird)
         self.birds.append(bird)
 
     def remove(self, name: str):
@@ -215,6 +235,7 @@ class Station:
         data = _merge(data, ov)
         roots = _as_list(bird.get("roots") or bird.get("root"))
         data["watch"]["roots"] = [str(self._resolve(r)) for r in roots]
+        self._protect(bird)
         data["output_dir"] = str(self.bird_dir(bird))
         labels = species_labels(bird.get("species"))
         if labels:
@@ -260,6 +281,14 @@ class Station:
         if self.legacy is not None:
             raise ValueError("this is a single-bird config; convert it to a station first")
         path = Path(path or self.path)
+        for b in self.birds:
+            self._protect(b)
+        self.check_outputs()
+        from chirpwatcher import guard
+        try:
+            guard.refuse(path, what="save the station file")
+        except guard.DataWriteRefused as e:
+            raise ValueError(str(e)) from None
         text = ("# ChirpWatcher station: shared defaults + one entry per bird.\n"
                 "# Any setting from config.example.yaml can go under defaults: or a bird's overrides:.\n"
                 + yaml.safe_dump(self.to_dict(), sort_keys=False, allow_unicode=True, default_flow_style=None))

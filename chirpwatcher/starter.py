@@ -132,6 +132,8 @@ def starter_reference(cfg, store, source: str | None = None, n_clips: int = 40, 
             continue
 
         folder = cfg.output_dir / "starter_reference" / _safe(str(src))
+        from chirpwatcher import guard
+        guard.refuse(folder, cfg, "write starter clips in")
         if folder.exists() and any(folder.iterdir()):
             if not replace:
                 results.append({"source": src, "skipped": f"{folder} is not empty (use --replace)"})

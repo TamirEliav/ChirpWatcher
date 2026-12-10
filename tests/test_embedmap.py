@@ -75,7 +75,7 @@ def test_sample_spreads_over_days():
 
 def _store_with_windows(tmp_path, n_files=40):
     p = tmp_path / "config.yaml"
-    p.write_text(yaml.safe_dump({"watch": {"roots": [str(tmp_path)]}, "output_dir": "out",
+    p.write_text(yaml.safe_dump({"watch": {"roots": [str(tmp_path / "data")]}, "output_dir": "out",
                                  "song": {"threshold": 0.5}, "map": {"max_points": 1000}}))
     cfg = load_config(p)
     store = Store(cfg.db_path)

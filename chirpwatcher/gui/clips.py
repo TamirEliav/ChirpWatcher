@@ -407,6 +407,12 @@ class ClipChooser(QDialog):
 
     def _write(self, clips: list[Clip], folder: Path, prefix: str = "") -> int:
         import soundfile as sf
+        from chirpwatcher import guard
+        try:
+            guard.refuse(folder, self.cfg, "save clips in")
+        except guard.DataWriteRefused as e:
+            QMessageBox.warning(self, "Not saved", str(e))
+            return 0
         folder.mkdir(parents=True, exist_ok=True)
         n = 0
         for c in clips:
@@ -477,6 +483,11 @@ class ClipChooser(QDialog):
         drop = [r for r in self.rows if not r.cb.isChecked() and r.clip.whole_file]
         if folder is None or not drop:
             return
+        from chirpwatcher import guard
+        if guard.data_root_of(folder, self.cfg):
+            QMessageBox.warning(self, "Not moved", f"{folder} is inside a bird's recordings: ChirpWatcher never "
+                                "moves or changes recordings. Untick them and save the rest to a reference instead.")
+            return
         if QMessageBox.question(self, "Move unticked clips?",
                                 f"Move {len(drop)} unticked clips out of\n{folder}\ninto "
                                 f"{folder.parent / REMOVED / folder.name}?") != QMessageBox.Yes:
@@ -494,7 +505,9 @@ class ClipChooser(QDialog):
 
 def _move_out(files: list[Path], folder: Path):
     """Move clips out of a reference folder (kept in <parent>/_removed_clips/<folder>/<time>/)."""
-    dest = folder.parent / REMOVED / folder.name / dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    from chirpwatcher import guard
+    guard.refuse(folder, what="move clips out of")
+    dest = guard.refuse(folder.parent / REMOVED / folder.name / dt.datetime.now().strftime("%Y%m%d_%H%M%S"))
     dest.mkdir(parents=True, exist_ok=True)
     for f in files:
         if Path(f).exists():

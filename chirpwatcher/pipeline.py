@@ -280,6 +280,8 @@ class Processor:
         if not self._emb_buf:
             return
         d = self.cfg.output_dir / "embeddings"
+        from chirpwatcher import guard
+        guard.refuse(d, self.cfg)
         d.mkdir(parents=True, exist_ok=True)
         paths = np.concatenate([[p] * len(s) for p, s, _ in self._emb_buf])
         starts = np.concatenate([s for _, s, _ in self._emb_buf])

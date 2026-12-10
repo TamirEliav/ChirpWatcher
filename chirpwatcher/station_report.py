@@ -259,6 +259,8 @@ def _plotly_js(out_dir: Path):
 
 def write_station_index(station: Station) -> Path:
     out_dir = station.root_dir
+    from chirpwatcher import guard
+    guard.refuse(out_dir, what="write the station page in")
     out_dir.mkdir(parents=True, exist_ok=True)
     st = runtime.read_status(out_dir)
     running = runtime.running_watcher(out_dir) is not None

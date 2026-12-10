@@ -184,6 +184,9 @@ def load_config(path: str | os.PathLike | None) -> Config:
             data = yaml.safe_load(f) or {}
     cfg = Config(_merge(DEFAULTS, data))
     cfg.path = Path(path).resolve() if path is not None else None
+    from chirpwatcher import guard
+    base = cfg.path.parent if cfg.path is not None else Path.cwd()
+    guard.register([base / r for r in cfg["watch"]["roots"] or ()])
     unknown = set(data) - set(DEFAULTS)
     if unknown:
         print(f"[config] warning: unknown top-level keys ignored: {sorted(unknown)}")

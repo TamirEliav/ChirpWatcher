@@ -145,6 +145,8 @@ def build(cfg, store, force: bool = True, progress=print) -> dict | None:
     meta = {"n_candidates": int(len(w)), "n_points": int(len(s)), "built": dt.datetime.now().isoformat(" ", "seconds"),
             "seconds": round(time.time() - t0, 1), "window": float(cfg["perch"]["window_seconds"])}
     p = map_path(cfg)
+    from chirpwatcher import guard
+    guard.refuse(p, cfg)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.stem + ".tmp.npz")
     np.savez_compressed(tmp, path=s["path"].to_numpy(str), start=s["start"].to_numpy(np.float64),

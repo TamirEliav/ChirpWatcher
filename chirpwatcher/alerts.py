@@ -133,7 +133,8 @@ class Alerter:
     """Keeps the active alerts per bird (alerts.json) and reports changes."""
 
     def __init__(self, out_dir: Path):
-        self.out = Path(out_dir)
+        from chirpwatcher import guard
+        self.out = guard.refuse(Path(out_dir), what="write alerts in")
         self.state = load_state(self.out)
 
     def _log(self, line: str):

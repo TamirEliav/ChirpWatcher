@@ -99,7 +99,8 @@ def build(station, day: dt.date) -> tuple[str, str]:
 
 def write(station, day: dt.date) -> Path:
     text, page = build(station, day)
-    d = station.root_dir / "digests"
+    from chirpwatcher import guard
+    d = guard.refuse(station.root_dir / "digests", what="write digests in")
     d.mkdir(parents=True, exist_ok=True)
     (d / f"{day}.txt").write_text(text, encoding="utf-8")
     p = d / f"{day}.html"

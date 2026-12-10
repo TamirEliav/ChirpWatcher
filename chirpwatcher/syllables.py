@@ -190,6 +190,8 @@ def load_reference(cfg) -> dict | None:
 
 def _save_reference(cfg, ref: dict):
     p = _ref_path(cfg)
+    from chirpwatcher import guard
+    guard.refuse(p, cfg)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".tmp.npz")
     np.savez_compressed(tmp, sig=_signature(cfg), path=np.asarray(ref["path"], str),
@@ -580,6 +582,8 @@ def _save_cache(cfg, t: pd.DataFrame, patches: np.ndarray, done_keys: list[str])
     """Keeps the bouts of this build; `done_keys` includes bouts without syllables (so they are
     not read again)."""
     p = cfg.output_dir / "models" / CACHE
+    from chirpwatcher import guard
+    guard.refuse(p, cfg)
     tmp = p.with_suffix(".tmp.npz")
     np.savez_compressed(tmp, sig=_signature(cfg), key=t["key"].to_numpy(str), patch=patches,
                         done=np.array(done_keys, str), **{c: t[c].to_numpy(np.float64) for c in SYL_COLS})
@@ -675,6 +679,8 @@ def build(cfg, store, progress=print, bouts: pd.DataFrame | None = None) -> dict
     times = [(bt + pd.Timedelta(seconds=float(o) - float(bo))).isoformat()
              for bt, o, bo in zip(t["bout_time"], t["onset"], t["bout_on"])]
     info.update(types=int(kk), seconds=round(time.time() - t_start, 1))
+    from chirpwatcher import guard
+    guard.refuse(tmp, cfg)
     np.savez_compressed(tmp, path=t["path"].to_numpy(str), day=t["day"].astype(str).to_numpy(str),
                         time=np.array(times, str), bout=t["bout"].to_numpy(np.int32),
                         onset=t["onset"].to_numpy(np.float64), offset=t["offset"].to_numpy(np.float64),

@@ -63,6 +63,8 @@ def export_bird(st: Station, name: str, out: str | os.PathLike | None = None) ->
     path = Path(out) if out else out_dir / FILE
     if path.is_dir():
         path = path / FILE
+    from chirpwatcher import guard
+    guard.refuse(path, what="write the bird's settings file")
     path.parent.mkdir(parents=True, exist_ok=True)
     text = ("# ChirpWatcher: one bird's settings. Import it into a station with\n"
             "#   chirpwatcher import-bird -c station.yaml <this file> --root <its recordings: folder or .7z/.zip>\n"

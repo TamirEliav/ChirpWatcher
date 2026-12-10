@@ -45,10 +45,11 @@ def test_reports_with_bouts_and_examples(tmp_path):
     x = (np.random.default_rng(0).standard_normal(sr * 10) * 1e-3).astype(np.float32)
     t = np.arange(sr) / sr
     x[2 * sr:3 * sr] += 0.3 * np.sin(2 * np.pi * (2000 + 2000 * t) * t)
-    wav = tmp_path / "bird_1784199905829_20260716_130505_829.wav"
+    wav = tmp_path / "data" / "bird_1784199905829_20260716_130505_829.wav"
+    wav.parent.mkdir()
     sf.write(wav, x, sr)
     p = tmp_path / "config.yaml"
-    p.write_text(yaml.safe_dump({"watch": {"roots": [str(tmp_path)]}, "output_dir": "out",
+    p.write_text(yaml.safe_dump({"watch": {"roots": [str(tmp_path / "data")]}, "output_dir": "out",
                                  "song": {"threshold": 0.5}}))
     cfg = load_config(p)
     store = Store(cfg.db_path)
@@ -108,7 +109,7 @@ def test_heatmap_colour_range_starts_at_zero():
 def test_requeue_files_without_embeddings(tmp_path):
     from chirpwatcher.rescore import requeue_missing_embeddings
     p = tmp_path / "config.yaml"
-    p.write_text(yaml.safe_dump({"watch": {"roots": [str(tmp_path)]}, "output_dir": "out"}))
+    p.write_text(yaml.safe_dump({"watch": {"roots": [str(tmp_path / "data")]}, "output_dir": "out"}))
     cfg = load_config(p)
     store = Store(cfg.db_path)
     rows = [{"path": f"/x/{n}.wav", "source": "b", "rec_time": "2026-07-16 13:05:05", "name_fmt": "chirp",
@@ -139,7 +140,7 @@ def test_wsl_path():
 def test_reference_labels_keep_only_sure_windows(tmp_path):
     from chirpwatcher.rescore import reference_labels
     p = tmp_path / "config.yaml"
-    p.write_text(yaml.safe_dump({"watch": {"roots": [str(tmp_path)]}, "output_dir": "out"}))
+    p.write_text(yaml.safe_dump({"watch": {"roots": [str(tmp_path / "data")]}, "output_dir": "out"}))
     cfg = load_config(p)
     store = Store(cfg.db_path)
     paths = ["/x/a.wav", "/x/b.wav", "/x/c.wav"]

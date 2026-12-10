@@ -193,6 +193,8 @@ def save_settings(cfg_path, distro: str, python: str):
         r = raw.setdefault("resources", {})
         r["device"] = "wsl"
         r["wsl"] = {**(r.get("wsl") or {}), **wsl_opts}
+        from chirpwatcher import guard
+        guard.refuse(cfg_path, what="save the config file")
         with open(cfg_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(raw, f, sort_keys=False, allow_unicode=True)
         return

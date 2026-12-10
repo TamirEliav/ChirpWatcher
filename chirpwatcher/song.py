@@ -66,6 +66,8 @@ def ensure_species_folder(cfg) -> Path | None:
     f = species_folder(cfg)
     if f is None:
         return None
+    from chirpwatcher import guard
+    guard.refuse(f, cfg, "make the species song library in")
     try:
         f.mkdir(parents=True, exist_ok=True)
         rd = f / "README.txt"
@@ -150,6 +152,8 @@ def reference_centroid(cfg, model, folders: list[str]) -> tuple[np.ndarray, int]
                             cfg["perch"]["window_seconds"])
             embs.append(model.infer(wins)[0])
         emb = np.concatenate(embs)
+        from chirpwatcher import guard
+        guard.refuse(cache, cfg)
         cache.parent.mkdir(parents=True, exist_ok=True)
         np.save(cache, emb)
     return purified_centroid(emb, rcfg["purify_iterations"], rcfg["keep_fraction"]), len(files)

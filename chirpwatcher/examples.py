@@ -88,6 +88,8 @@ def render(path: str, a: float, b: float, out_png: Path):
     """Write a greyscale spectrogram PNG of [a, b] seconds of the file (PX_PER_S wide per second)."""
     if out_png.exists():
         return
+    from chirpwatcher import guard
+    guard.refuse(out_png)
     out_png.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_png.with_suffix(".tmp.png")
     spectrogram_image(path, a, b).save(tmp, optimize=True)

@@ -79,6 +79,8 @@ MIGRATIONS = [
 
 class Store:
     def __init__(self, db_path: Path):
+        from chirpwatcher import guard
+        guard.refuse(db_path, what="keep the database in")
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = db_path
         self.con = sqlite3.connect(str(db_path), timeout=30)

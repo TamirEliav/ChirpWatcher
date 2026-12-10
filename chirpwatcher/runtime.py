@@ -21,6 +21,11 @@ import time
 from pathlib import Path
 
 
+def _w(output_dir: Path) -> Path:
+    from chirpwatcher import guard
+    return guard.refuse(output_dir, what="write status and lock files in")
+
+
 def _paths(output_dir: Path) -> dict[str, Path]:
     return {
         "status": output_dir / "status.json",
@@ -36,7 +41,7 @@ class Status:
     """Atomic, throttled writer of status.json."""
 
     def __init__(self, output_dir: Path, min_interval: float = 1.0):
-        self.path = _paths(output_dir)["status"]
+        self.path = _paths(_w(output_dir))["status"]
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.min_interval = min_interval
         self.data: dict = {"pid": os.getpid(), "started": _now()}
@@ -91,7 +96,7 @@ def acquire_lock(output_dir: Path):
     other = running_watcher(output_dir)
     if other and other != os.getpid():
         sys.exit(f"Another watcher (PID {other}) is already using {output_dir}.")
-    _paths(output_dir)["lock"].write_text(str(os.getpid()))
+    _paths(_w(output_dir))["lock"].write_text(str(os.getpid()))
     clear_stop(output_dir)
 
 
@@ -117,7 +122,7 @@ def bird_holder(bird_dir: Path) -> tuple[int, str] | None:
 
 def try_hold_bird(bird_dir: Path, what: str) -> bool:
     """Take the bird's busy lock without waiting. Re-entrant for the same process."""
-    p = _paths(bird_dir)["busy"]
+    p = _paths(_w(bird_dir))["busy"]
     p.parent.mkdir(parents=True, exist_ok=True)
     for _ in range(2):
         try:
@@ -138,7 +143,7 @@ def try_hold_bird(bird_dir: Path, what: str) -> bool:
 
 
 def release_bird(bird_dir: Path):
-    p = _paths(bird_dir)["busy"]
+    p = _paths(_w(bird_dir))["busy"]
     try:
         if p.read_text().split(" ")[0] == str(os.getpid()):
             p.unlink()
@@ -177,7 +182,7 @@ class hold_bird:
 
 # -------------------------------------------------------------------- stop --
 def request_stop(output_dir: Path):
-    _paths(output_dir)["stop"].write_text(_now())
+    _paths(_w(output_dir))["stop"].write_text(_now())
 
 
 def stop_requested(output_dir: Path) -> bool:
@@ -226,7 +231,7 @@ class _Tee:
 
 
 def tee_to_log(output_dir: Path):
-    path = _paths(output_dir)["log"]
+    path = _paths(_w(output_dir))["log"]
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and path.stat().st_size > 20 * 1024 * 1024:  # keep it bounded
         os.replace(path, path.with_suffix(".log.1"))

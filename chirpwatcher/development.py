@@ -106,6 +106,8 @@ def update_sample(cfg, store, progress=print) -> dict:
     out = {"day": np.array(days, "U10"), "path": np.array(paths), "start": np.array(starts, np.float32),
            "emb": np.array(embs, np.float16) if embs else np.zeros((0, 0), np.float16), "seen": seen,
            "files": [f.name for f in files]}
+    from chirpwatcher import guard
+    guard.refuse(p, cfg)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.stem + ".tmp.npz")
     np.savez(tmp, day=out["day"], path=out["path"], start=out["start"], emb=out["emb"],
@@ -140,6 +142,8 @@ def compute_tutor(cfg, model) -> int:
     from chirpwatcher.song import reference_centroid
     c, n = reference_centroid(cfg, model, [str(x) for x in cfg["development"]["tutor"]])
     _, p = _paths(cfg)
+    from chirpwatcher import guard
+    guard.refuse(p, cfg)
     np.save(p, c)
     p.with_suffix(".json").write_text(json.dumps({"sig": tutor_signature(cfg)}), encoding="utf-8")
     return n

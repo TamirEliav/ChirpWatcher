@@ -174,6 +174,25 @@ birds:
 
   or open a config in the GUI and answer Yes to "convert into a station".
 
+## The recordings are never changed
+
+ChirpWatcher only reads the recordings. It never writes, adds, moves, renames or deletes anything
+in a bird's recordings folder or archive, and never changes their dates. Everything it makes
+(database, embeddings, models, reports, clips, tables, corrections, settings files) goes to the
+output folders. This is enforced in one place (`chirpwatcher/guard.py`) that every write goes
+through: a path inside any bird's recordings is refused, for every bird of the station, not only
+the one being worked on. So:
+
+* A station whose file, output folders or species library would be inside a bird's recordings is
+  not saved (say where else to put them).
+* Clips, tables and labelling copies are not written into a recordings folder, and the clip
+  chooser does not move files out of one.
+* The report page saves syllable corrections only into the bird's output folder (otherwise it
+  downloads the file), and reads recording folders with read-only access.
+* The recordings server only serves files (read-only).
+
+Recordings in place stay the same byte for byte; a test checks this after a full run.
+
 ## Recordings in archives
 
 Recordings can stay compressed. Point a bird's `root` at a `.7z` or `.zip` file (GUI:

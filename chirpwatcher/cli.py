@@ -325,6 +325,8 @@ def cmd_sample(args):
     df = df.sort_values("song_score_max")
     idx = np.unique(np.linspace(0, len(df) - 1, min(args.n, len(df))).astype(int))
     out = Path(args.out)
+    from chirpwatcher import guard
+    guard.refuse(out, cfg, "copy files for labelling to")
     for sub in ("to_label", "song", "not_song"):
         (out / sub).mkdir(parents=True, exist_ok=True)
     for _, r in df.iloc[idx].iterrows():

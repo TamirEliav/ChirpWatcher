@@ -3414,7 +3414,11 @@ CORR_JS = r"""
     h = await window.showDirectoryPicker({id: 'cwout', mode: 'readwrite'});
     let models = true;
     try { await h.getDirectoryHandle('models'); } catch (e) { models = false; }
-    if ((h.name !== outName || !models) && !confirm(`"${h.name}" does not look like the bird's output folder (${C.out}). Save there anyway?`)) return null;
+    if (h.name !== outName || !models) {  // only ever into the bird's output folder, never next to the recordings
+      alert(`"${h.name}" is not the bird's output folder (${C.out}: it has a "models" folder). Nothing was saved there; ` +
+            'the file is downloaded instead (move it into the output folder).');
+      return null;
+    }
     try { await idb('readwrite', s => s.put(h, C.out)); } catch (e) {}
     return h;
   }
@@ -3438,11 +3442,12 @@ CORR_JS = r"""
     try {
       if (window.showDirectoryPicker) {
         const h = await folder();
-        if (!h) { status('Not saved.'); return; }
-        const f = await h.getFileHandle(C.file, {create: true}), w = await f.createWritable();
-        await w.write(text); await w.close();
-        done(`to <code>${esc(h.name)}/${esc(C.file)}</code>`);
-        return;
+        if (h) {
+          const f = await h.getFileHandle(C.file, {create: true}), w = await f.createWritable();
+          await w.write(text); await w.close();
+          done(`to <code>${esc(h.name)}/${esc(C.file)}</code>`);
+          return;
+        }
       }
     } catch (e) {
       if (e && e.name === 'AbortError') { status('Not saved.'); return; }
@@ -4445,6 +4450,8 @@ def _syntax_section(t: pd.DataFrame, sdays: list, days: list, cfg, shift: int, e
 # ------------------------------------------------------------------ write --
 def write_reports(cfg, store, only_days: set | None = None, overview: bool = True) -> Path:
     out = cfg.output_dir / "reports"
+    from chirpwatcher import guard
+    guard.refuse(out, cfg, "write reports in")
     out.mkdir(parents=True, exist_ok=True)
     js = out / "plotly.min.js"
     if not js.exists():

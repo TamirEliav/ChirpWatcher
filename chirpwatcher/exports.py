@@ -72,6 +72,8 @@ def tables(cfg, df: pd.DataFrame, bouts: pd.DataFrame) -> tuple[pd.DataFrame, pd
 
 
 def write_tables(cfg, df: pd.DataFrame, bouts: pd.DataFrame, folder: Path) -> list[Path]:
+    from chirpwatcher import guard
+    guard.refuse(folder, cfg, "write tables in")
     folder.mkdir(parents=True, exist_ok=True)
     out = []
     for name, t in zip(("days.csv", "bouts.csv"), tables(cfg, df, bouts)):
@@ -122,6 +124,8 @@ def export_clips(cfg, store, out: Path, days=None, per_day: int = 20, pad: float
     label = _day_numbers(cfg, df, [])[1]
     picks = [g.iloc[pick_spread(g["time"], per_day)] for _, g in b.groupby("day")]
     sel = pd.concat(picks) if picks else b.iloc[:0]
+    from chirpwatcher import guard
+    guard.refuse(out, cfg, "write clips in")
     out.mkdir(parents=True, exist_ok=True)
     rows = []
     for i, r in enumerate(sel.itertuples()):
