@@ -26,7 +26,7 @@ from PyQt5.QtWidgets import (QAction, QActionGroup, QApplication, QCheckBox, QDi
                              QPushButton, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTableWidget,
                              QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
-from chirpwatcher import runtime
+from chirpwatcher import __version__, runtime
 from chirpwatcher.config import DEFAULTS, _merge
 from chirpwatcher.gui.fields import SECTIONS, get_key, make_field, set_key
 from chirpwatcher.station import (BIRD_FIELDS, NAME_RE, SPECIES, STATION_FILE_DEFAULTS, STATION_ONLY, Station,
@@ -1524,6 +1524,11 @@ class MainWindow(QMainWindow):
         self.path_lbl = QLabel()
         self.path_lbl.setStyleSheet(f"color:{MUTED_C}; margin-left:12px")
         tb.addWidget(self.path_lbl)
+        ver = QLabel(f"ChirpWatcher {__version__}")
+        ver.setToolTip(f"ChirpWatcher version {__version__}, from {Path(__file__).resolve().parent.parent}")
+        ver.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        ver.setStyleSheet(f"color:{MUTED_C}; padding: 0 6px")
+        self.statusBar().addPermanentWidget(ver)
 
         self.resize(1250, 900)
         if path and Path(path).exists():
@@ -1632,7 +1637,7 @@ class MainWindow(QMainWindow):
 
     def _title(self):
         name = self.path or "unsaved station"
-        self.setWindowTitle(f"ChirpWatcher - {Path(name).name}{' *' if self.dirty else ''}")
+        self.setWindowTitle(f"ChirpWatcher {__version__} - {Path(name).name}{' *' if self.dirty else ''}")
         self.path_lbl.setText(str(name))
 
     # ------------------------------------------------- what opens on start --
