@@ -1418,7 +1418,7 @@ SPEC_JS = r"""
         '&frac12;&times; (an octave lower)' : '&frac14;&times; (two octaves lower)'}</option>`).join('') +
       '</select></label> <button type="button" data-k="m" title="Scroll the page to this syllable on the syllable map">' +
       '&#9678; show on the map</button> <span class="note">the syllable plays first; &#9654; below plays on from there; click the ' +
-      'spectrogram to play from any point. Letters and bars: this syllable (white letter, thick bar) and the others of ' +
+      'spectrogram to play from any point, drag over it to play just that part (<kbd>space</kbd>: again). Letters and bars: this syllable (white letter, thick bar) and the others of ' +
       'the bout; click a letter (or press <kbd>&larr;</kbd> <kbd>&rarr;</kbd>) to go to that syllable</span></div>' : '';
     body.innerHTML = `<div class="ex" data-a="${a}" data-on="${on}" data-pps="${pps}"${syl ? ' data-pre="0.02"' : ''}>` +
       `<div class="exh">${head(cd, bouts, au)}</div>${ctl}<div class="exrow"><div class="exs"><div class="exw" style="width:${w}px">` +
@@ -1429,7 +1429,7 @@ SPEC_JS = r"""
       `<audio controls preload="auto" src="${url}"></audio></div>`;
     const ex = body.querySelector('.ex'), wr = ex.querySelector('.exw'), au2 = ex.querySelector('audio');
     const c = syl ? marked(spectrogram(au, a, b, pps, H - 12), a, pps, cd) : spectrogram(au, a, b, pps, H);
-    c.title = '0-12 kHz; click to play from here';
+    c.title = '0-12 kHz; click to play from here, drag to play a part (space: again)';
     wr.insertBefore(c, wr.firstChild);
     window.cwInitEx(ex);
     if (!syl) { dock(); au2.play().catch(() => {}); return; }
@@ -1559,6 +1559,7 @@ SPEC_JS = r"""
     const boutPlay = () => part(cd[4] - 0.05, cd[5] + 0.05, null);
     const free = () => { stopAt = null; back = null; clearTimeout(timer); cancelAnimationFrame(raf); };
     wr.addEventListener('click', free);  // from a point: play on
+    ex.addEventListener('cwsel', free);  // an interval dragged on the spectrogram: it has its own stop
     ['playing', 'seeked', 'timeupdate', 'ratechange'].forEach(n => au2.addEventListener(n, check));
     // paused by the user in the middle of S / B: play then goes on freely (a pause from before S / B is not that)
     au2.addEventListener('pause', e => {
@@ -1568,6 +1569,7 @@ SPEC_JS = r"""
     ex.querySelector('[data-k=b]').addEventListener('click', boutPlay);
     ex.querySelector('select').addEventListener('change', e => setRate(+e.target.value));
     keys = e => {
+      if (e.defaultPrevented) return;  // space taken by an interval dragged on the spectrogram
       if (e.target && /^(SELECT|INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
       if (e.key === 's' || e.key === 'S') { e.preventDefault(); sylPlay(); }
       else if (e.key === 'b' || e.key === 'B') { e.preventDefault(); boutPlay(); }
@@ -2036,7 +2038,7 @@ def _zero_shot_note(model_tags: str) -> str:
 EXAMPLES_NOTE = ("Each row is the whole file (0&ndash;12 kHz; scroll sideways). Every song bout found in it is "
                  "shaded red (bar on top); the example bout is also framed. "
                  "Play starts at the bout and a blue line follows the sound; click the spectrogram to play "
-                 "from that point. Sound and file links need the recordings on this computer.")
+                 "from that point, or drag over it to play just that part (space plays it again). Sound and file links need the recordings on this computer.")
 
 BOUT_NOTE = ('<p class="note">Song bout = a run of song sound with no silence longer than {gap} s inside it '
              "(roughly one rendition, motifs and their short gaps included); song time = summed bout "

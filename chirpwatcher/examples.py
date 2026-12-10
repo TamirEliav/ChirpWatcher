@@ -156,7 +156,7 @@ def gallery(bouts: pd.DataFrame, reports_dir: Path, caption=None, all_bouts: pd.
             f'score {r.score:.2f} &middot; {link} ({dur:.0f} s)</div>'
             f'<div class="exs"><div class="exw" style="width:{w}px">'
             f'<img src="examples/{png}" width="{w}" height="{HEIGHT}" alt="song spectrogram" loading="lazy" '
-            f'title="0-{FMAX // 1000} kHz; click to play from here">'
+            f'title="0-{FMAX // 1000} kHz; click to play from here, drag to play a part (space: again)">'
             f'{marks}<div class="exb" style="left:{x0:.0f}px;width:{max(2.0, x1 - x0):.0f}px"></div>'
             f'<div class="exp" style="left:{x0:.0f}px"></div>{_ruler(a, b)}</div></div>'
             f'<audio controls preload="none" src="{href}"></audio></div>')
@@ -178,6 +178,9 @@ GALLERY_CSS = """
 .exp { position:absolute; top:0; height:%dpx; width:2px; margin-left:-1px; background:#1e88e5;
        box-shadow:0 0 3px #1e88e5; pointer-events:none; display:none; }
 .ex.on .exp { display:block; }
+.exw.drag { cursor:col-resize; }
+.exsel { position:absolute; top:0; bottom:0; background:rgba(30,136,229,.16); pointer-events:none; display:none;
+         border-left:1px solid #1e88e5; border-right:1px solid #1e88e5; }
 .exr { position:relative; height:16px; font-size:10px; color:var(--muted);
        background-image:linear-gradient(to right, var(--muted) 1px, transparent 1px);
        background-size:%dpx 4px; background-repeat:repeat-x; }
@@ -187,6 +190,8 @@ GALLERY_CSS = """
 
 # Playhead: a line that follows the audio; click the spectrogram to play from that point.
 # The first play starts just before the bout. One example plays at a time.
+# Drag over the spectrogram: that interval plays (and stays marked); space plays it again (or stops
+# it while it plays). A plain click plays on from the point and drops the interval.
 GALLERY_JS = r"""
 window.cwInitEx = function (ex) {
   const au = ex.querySelector('audio'), sc = ex.querySelector('.exs'), wr = ex.querySelector('.exw'),
@@ -221,9 +226,89 @@ window.cwInitEx = function (ex) {
     draw();
   });
   au.addEventListener('pause', () => cancelAnimationFrame(raf));
-  const playFrom = t => { started = true; ex.classList.add('on'); au.play(); seek(t); };  // seek after play(): play() on an ended clip rewinds
-  wr.addEventListener('click', e => playFrom(a + (e.clientX - wr.getBoundingClientRect().left) / pps));
-  ex.cwSeek = seek; ex.cwPlay = playFrom;
+  // ---- an interval: [s, e] marked on the spectrogram; playing it stops at its end, back at its start
+  let sel = null, stopAt = null, sTimer = 0, sRaf = 0, since = 0;
+  const box = document.createElement('div'); box.className = 'exsel'; wr.appendChild(box);
+  const mark = (s, e) => {
+    box.style.left = ((s - a) * pps).toFixed(0) + 'px'; box.style.width = Math.max(1, (e - s) * pps).toFixed(0) + 'px';
+    box.style.display = 'block';
+  };
+  const check = () => {  // every frame while visible, a timer aimed at the end (background tabs), timeupdate
+    clearTimeout(sTimer); cancelAnimationFrame(sRaf);
+    if (stopAt === null || au.paused) return;
+    const left = stopAt - au.currentTime;
+    if (left <= 0.004 && target === null) {
+      au.pause(); stopAt = null;
+      if (sel) { au.currentTime = sel[0]; seek(sel[0]); }
+      return;
+    }
+    sTimer = setTimeout(check, Math.max(4, Math.min(250, 1000 * left / (au.playbackRate || 1) - 8)));
+    sRaf = requestAnimationFrame(check);
+  };
+  ['playing', 'seeked', 'timeupdate', 'ratechange'].forEach(n => au.addEventListener(n, check));
+  // paused by the user inside the interval: play then goes on freely
+  au.addEventListener('pause', e => { if (stopAt !== null && e.timeStamp > since && au.currentTime < stopAt - 0.004) stopAt = null; });
+  au.addEventListener('play', () => { window.cwActiveEx = ex; });
+  const playFrom = t => {  // seek after play(): play() on an ended clip rewinds
+    stopAt = null; started = true; ex.classList.add('on'); window.cwActiveEx = ex; au.play().catch(() => {}); seek(t);
+  };
+  const playSel = () => {
+    if (!sel) return;
+    ex.dispatchEvent(new Event('cwsel'));  // the page's own players drop their stops
+    since = performance.now(); au.currentTime = sel[0]; playFrom(sel[0]); stopAt = sel[1]; check();
+  };
+  const toggleSel = () => {
+    if (!sel) return false;
+    if (stopAt !== null && !au.paused) { stopAt = null; au.pause(); au.currentTime = sel[0]; seek(sel[0]); }
+    else playSel();
+    return true;
+  };
+  const clearSel = () => { sel = null; box.style.display = 'none'; };
+  const timeAt = x => {
+    const r = wr.getBoundingClientRect(), end = isFinite(au.duration) && au.duration > 0 ? au.duration : Infinity;
+    return Math.min(Math.max(a, a + (x - r.left) / pps), a + r.width / pps, end);
+  };
+  let down = null;
+  wr.addEventListener('dragstart', e => e.preventDefault());
+  wr.addEventListener('mousedown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault();  // no text selection or image drag; let a focused player or button go, so space comes here
+    if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+    down = {x: e.clientX, t: timeAt(e.clientX), drag: false};
+    const move = ev => {
+      if (!down.drag && Math.abs(ev.clientX - down.x) < 4) return;
+      down.drag = true; wr.classList.add('drag');
+      const t = timeAt(ev.clientX);
+      mark(Math.min(down.t, t), Math.max(down.t, t));
+      const sr = ex.querySelector('.exs'), r = sr.getBoundingClientRect();  // scroll on past the edges
+      if (ev.clientX > r.right - 20) sr.scrollLeft += 20; else if (ev.clientX < r.left + 20) sr.scrollLeft -= 20;
+    };
+    const up = ev => {
+      window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up);
+      wr.classList.remove('drag');
+      if (!down.drag) { down = null; return; }  // a click: the click handlers play on from the point
+      const t = timeAt(ev.clientX), s = Math.min(down.t, t), e2 = Math.max(down.t, t);
+      down = null;
+      // the click that follows this mouseup (wherever it lands) is not a click on the page
+      const kill = c => { c.stopPropagation(); c.preventDefault(); };
+      window.addEventListener('click', kill, {capture: true, once: true});
+      setTimeout(() => window.removeEventListener('click', kill, true), 0);
+      if (e2 - s < 0.02) { clearSel(); return; }
+      sel = [s, e2]; mark(s, e2); playSel();
+    };
+    window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
+  });
+  wr.addEventListener('click', e => { clearSel(); playFrom(timeAt(e.clientX)); });
+  ex.cwSeek = seek; ex.cwPlay = playFrom; ex.cwToggleSel = toggleSel; ex.cwHasSel = () => !!sel;
 };
 document.querySelectorAll('.gallery .ex[data-a]').forEach(window.cwInitEx);
+// space: play the interval dragged on the spectrogram last used again (or stop it)
+document.addEventListener('keydown', e => {
+  if (e.key !== ' ' || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return;
+  const t = e.target;
+  if (t && (/^(SELECT|INPUT|TEXTAREA|BUTTON|AUDIO)$/.test(t.tagName) || t.isContentEditable)) return;
+  const ex = window.cwActiveEx, m = document.getElementById('cwmodal');
+  if (m && m.style.display === 'flex' && ex && !m.contains(ex)) return;  // the pop-up player is in front
+  if (ex && ex.isConnected && ex.offsetParent !== null && ex.cwToggleSel && ex.cwToggleSel()) e.preventDefault();
+});
 """
