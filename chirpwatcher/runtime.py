@@ -46,8 +46,11 @@ class Status:
         self.min_interval = min_interval
         self.data: dict = {"pid": os.getpid(), "started": _now()}
         self._last = 0.0
+        #: monotonic time of the last update() (written or not): the watchdog's "still publishing"
+        self.touched = time.monotonic()
 
     def update(self, force: bool = False, **fields):
+        self.touched = time.monotonic()
         self.data.update(fields)
         if not force and time.time() - self._last < self.min_interval:
             return

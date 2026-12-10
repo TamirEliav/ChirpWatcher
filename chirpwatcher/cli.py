@@ -413,17 +413,32 @@ def cmd_digest(args):
 
 
 def cmd_alerts(args):
-    """Show every bird's alerts now; --test sends a test message through the alert channels."""
+    """Show every bird's alerts now (and what each is worth); --test posts a test entry to the check."""
     st, birds = _setup(args)
-    from chirpwatcher import alerts
+    from chirpwatcher import __version__, alerts, healthcheck
     from chirpwatcher.station_report import bird_summary
+    for p in alerts.config_problems(st):
+        print(f"[alerts] the watcher will not start: {p}")
     for b, cfg in birds:
         cur = alerts.check_bird(cfg, bird_summary(cfg))
-        print(f"{b['name']}: " + ("; ".join(cur.values()) if cur else "no alerts"))
+        pol = alerts.policy(cfg)
+        print(f"{b['name']}: " + ("; ".join(f"{m} [{pol(k)}]" for k, m in cur.items()) if cur else "no alerts"))
+    url = healthcheck.resolve_url(st.base_config().get("alerts") or {})
+    why = healthcheck.url_problem(url)
     if args.test:
-        used = alerts.notify(st.base_config().get("alerts") or {}, "ChirpWatcher test",
-                             "Test message from ChirpWatcher: alerts reach you.", wait=True)
-        print(f"[alerts] test sent via: {', '.join(used) if used else 'nothing configured (alerts.webhook_url / command)'}")
+        if why:
+            print(f"[alerts] no test sent: {why} (alerts.url, or the variable named by alerts.url_env)")
+            return
+        # A /log entry, never "all is well": pressing a button proves the URL works, not that this PC is
+        # recording (a success ping here would bring a check that is down for a real reason back up).
+        ok = healthcheck.Check(url).log(f"ChirpWatcher {__version__} test: if you read this in the check's "
+                                        f"timeline, alerts reach healthchecks.io. (A log entry: the check's "
+                                        f"state is unchanged.)")
+        print("[alerts] test entry posted: look for it in the check's timeline on healthchecks.io "
+              "(it accepts pings to any address, so check that it arrived)" if ok else
+              "[alerts] the test entry did NOT arrive (see the line above)")
+    else:
+        print(f"[alerts] healthchecks.io check: {'configured' if not why else why}")
 
 
 def cmd_development(args):
@@ -721,7 +736,7 @@ def main(argv=None):
     p.add_argument("--syllables", action="store_true", help="also cut song into syllables and find syllable types")
     p.add_argument("--no-report", action="store_true")
     p = add("alerts", cmd_alerts, "show the birds' alerts now")
-    p.add_argument("--test", action="store_true", help="send a test message through the alert channels")
+    p.add_argument("--test", action="store_true", help="post a test entry to the healthchecks.io check (a log entry: never \"all is well\")")
     add("gui", cmd_gui, "open the control panel (birds, settings, watcher, tools)", birds=False)
     p = add("serve", cmd_serve, "let the report pages read the recordings where they were analysed (the control "
                                 "panel starts this by itself)", birds=False)

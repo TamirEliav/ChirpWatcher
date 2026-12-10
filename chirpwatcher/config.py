@@ -84,19 +84,35 @@ DEFAULTS: dict[str, Any] = {
         "day_label": None,           # e.g. "dph"; None = from the folder names, else "day"
         "events": [],                # experiment events drawn on the day axes: "YYYY-MM-DD [HH:MM] label"
     },
-    "alerts": {                      # checked by the watcher about once a minute (see alerts.py)
+    "alerts": {                      # checked by the watcher about once a minute (see alerts.py, healthcheck.py)
         "enabled": True,
+        # Off the PC everything goes to ONE healthchecks.io check: the "all is well" ping, the /fail of a
+        # critical alert, the /log of everything else. Notification methods are set up THERE.
+        "url": None,                 # the check's ping URL, https://hc-ping.com/<uuid> (station-wide)
+        "url_env": "CHIRPWATCHER_HC_URL",  # or an environment variable holding it (wins over url)
+        "ping_minutes": 5,           # "all is well", while the watcher is publishing AND nothing critical stands
+        "refail_minutes": 60,        # re-post /fail this often while something critical stands
+        "stale_minutes": 30,         # watcher status not moving for this long = frozen: the ping is withheld
+        "max_per_hour": 10,          # at most this many alerts an hour to the check
         "active_hours": [0, 24],     # only alert between these hours (e.g. [7, 21] for lights on)
         "no_files_minutes": None,    # no new recording for this long (None = watch.stale_minutes)
         "no_song_by": None,          # "10:00": alert when there is no song yet by this time (recordings needed)
         "low_song_percent": None,    # e.g. 30: song so far below this % of the usual by now (usual >= 5 min)
         "error_files": 20,           # this many unreadable files in a day (0 = off)
-        "webhook_url": None,         # POST each alert here (ntfy topic, Slack/Teams webhook, healthchecks...)
-        "command": None,             # or run this command (env CHIRPWATCHER_TITLE, CHIRPWATCHER_MESSAGE)
+        # What each rule is worth: critical (the check goes down, healthchecks notifies), log (an entry in
+        # the check's timeline, nobody is notified), local (alerts.log, GUI, station page only), ignore.
+        "rules": {
+            "no_files": "critical",
+            "processing_stopped": "critical",
+            "error_files": "log",
+            "no_song": "log",
+            "low_song": "log",
+            "check_unreachable": "local",   # local or ignore only
+        },
     },
     "digest": {                      # daily summary of every bird, written when a day ends
         "enabled": True,
-        "send": False,               # also send its text through the alert channels
+        "send": False,               # also send its text to the healthchecks.io check (a /log entry)
         "email": {"to": [], "from": None, "smtp_host": None, "smtp_port": 587, "starttls": True,
                   "username": None, "password_env": "CHIRPWATCHER_SMTP_PASSWORD"},
     },

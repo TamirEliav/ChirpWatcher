@@ -97,27 +97,20 @@ def test_alerts_check_and_alerter(tmp_path):
     ok = {"newest_mtime": now.timestamp() - 60, "files_today": 10, "so_far": {"so_far": 500}, "usual": 600,
           "errors_today": 0}
     assert alerts.check_bird(cfg, ok, None, now) == {}
-    assert "error" in alerts.check_bird(cfg, ok, "disk full", now)
+    assert "processing_stopped" in alerts.check_bird(cfg, ok, "disk full", now)
     # outside the active hours only errors count
     cfg["alerts"]["active_hours"] = [13, 20]
     assert set(alerts.check_bird(cfg, s, None, now)) == {"error_files"}
 
-    a = alerts.Alerter(tmp_path)
-    assert a.update("ZF1", {"no_files": "no new recording"}, {}, now) == ["ALERT ZF1: no new recording"]
-    assert a.update("ZF1", {"no_files": "no new recording"}, {}, now) == []  # still on: not sent again
-    assert alerts.active(tmp_path) == {"ZF1": ["no new recording"]}
-    assert a.update("ZF1", {}, {}, now) == ["ok again ZF1: no new recording"]
-    assert len(alerts.log_lines(tmp_path, now.date())) == 2
-
-
-def test_alert_command_gets_title_and_message(tmp_path):
-    import sys
-    from chirpwatcher import alerts
-    out = tmp_path / "msg.txt"
-    cmd = (f'"{sys.executable}" -c "import os; open(r\'{out}\', \'w\').write('
-           f'os.environ[\'CHIRPWATCHER_TITLE\'] + \'|\' + os.environ[\'CHIRPWATCHER_MESSAGE\'])"')
-    assert alerts.notify({"command": cmd}, "ChirpWatcher: ZF1", "no song yet", wait=True) == ["command"]
-    assert out.read_text() == "ChirpWatcher: ZF1|no song yet"
+    a = alerts.Alerter(tmp_path)  # no check: everything stays on this PC
+    pol = alerts.policy(cfg)
+    assert a.update("ZF1", {"no_files": "no new recording"}, pol, now) == ["CRITICAL ZF1: no new recording"]
+    assert a.update("ZF1", {"no_files": "no new recording"}, pol, now) == []  # still on: not sent again
+    assert alerts.active(tmp_path) == {"ZF1": ["CRITICAL: no new recording"]}
+    assert a.update("ZF1", {"low_song": "little song"}, pol, now) == ["ALERT ZF1: little song",
+                                                                      "ok again ZF1: no new recording"]
+    assert alerts.active(tmp_path) == {"ZF1": ["little song"]}
+    assert len(alerts.log_lines(tmp_path, now.date())) == 3
 
 
 # ------------------------------------------------------ song so far, digest --

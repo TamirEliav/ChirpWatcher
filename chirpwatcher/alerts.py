@@ -1,40 +1,125 @@
-"""Alerts: a bird stops being recorded, sings far less than usual, or its processing fails.
+"""Alerts: a bird stops being recorded, its processing stops, it sings far less than usual...
 
-The watcher checks every bird about once a minute. A new alert is printed in the watcher log,
-appended to ``<station output>/alerts.log``, shown on the station page and in the GUI, and sent
-through the optional channels in the ``alerts`` settings (``webhook_url``: an ntfy topic, a Slack or
-Teams incoming webhook, a healthchecks.io URL...; ``command``: any program, given the message).
-When the condition clears an "ok again" message follows.
+The watcher checks every bird about once a minute (:func:`check_bird`). Every alert, when it starts
+and when it is over, is printed in the watcher log, appended to ``<station output>/alerts.log``,
+kept in ``alerts.json`` while it stands, and shown on the station page and in the GUI.
+
+Off the PC, everything goes to ONE healthchecks.io check (``alerts.url``; see
+:mod:`chirpwatcher.healthcheck` for the check and its watchdog). What each rule is worth there is
+one table, ``alerts.rules`` (defaults in ``config.DEFAULTS``), and every bird may override it:
+
+``critical``  the check goes down at once (``/fail``) and healthchecks.io notifies. "Go and look."
+              While any critical alert stands, no "all is well" ping goes out.
+``log``       an entry in the check's timeline (``/log``), with the whole text; the check's state is
+              left alone and nothing notifies. Read when you look, and in the daily digest.
+``local``     alerts.log, the watcher log, the station page and the GUI; never the check.
+``ignore``    never sent and never standing; still written to alerts.log (ignoring an alert decides
+              who is told, never what is known).
+
+One check means one state: while something critical stands the check is down, and the watcher dying
+in that window is invisible. So ``critical`` is for what puts the recording or the analysis at risk
+right now; what can be true for a whole day (no song yet, little song, unreadable files) is ``log``.
 """
 from __future__ import annotations
 
 import datetime as dt
 import json
 import os
-import subprocess
 import threading
+import time
 from pathlib import Path
 
 STATE = "alerts.json"
 LOG = "alerts.log"
 
+#: Every rule, with what it says. The default of each is ``config.DEFAULTS["alerts"]["rules"]``.
+RULES = {
+    "no_files": "no new recording for alerts.no_files_minutes",
+    "processing_stopped": "the watcher cannot process the bird (it failed, or could not start)",
+    "error_files": "alerts.error_files unreadable files in a day",
+    "no_song": "no song yet by alerts.no_song_by",
+    "low_song": "song so far below alerts.low_song_percent of the usual by now",
+    "check_unreachable": "the healthchecks.io check cannot be reached (station-wide)",
+}
+DISPOSITIONS = ("critical", "log", "local", "ignore")
+#: An alert saying "the check cannot be reached" cannot be sent through the check.
+FIXED = {"check_unreachable": ("local", "ignore")}
+#: Settings of the old alert system, and where their job went.
+OBSOLETE = {
+    "webhook_url": "ChirpWatcher now reports through one healthchecks.io check (alerts.url). Add ntfy, "
+                   "Slack, Teams, Discord, e-mail... as integrations of that check on healthchecks.io",
+    "command": "ChirpWatcher now reports through one healthchecks.io check (alerts.url); healthchecks.io "
+               "can call a webhook of yours as one of the check's integrations",
+}
+STATION = "(station)"  # the bird key of station-wide alerts in alerts.json
 
-def _state_path(out_dir: Path) -> Path:
-    return Path(out_dir) / STATE
+
+def default_rules() -> dict[str, str]:
+    from chirpwatcher.config import DEFAULTS
+    return dict(DEFAULTS["alerts"]["rules"])
 
 
-def load_state(out_dir: Path) -> dict:
-    try:
-        return json.loads(_state_path(out_dir).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+def rule_problems(rules, where: str = "alerts.rules") -> list[str]:
+    """What is wrong with an ``alerts.rules`` table, in words."""
+    if rules in (None, {}):
+        return []
+    if not isinstance(rules, dict):
+        return [f"{where} must be a table of rule: disposition"]
+    out = []
+    for k, v in rules.items():
+        d = str(v).strip().lower()
+        if k not in RULES:
+            out.append(f"{where}.{k}: no such rule (rules: {', '.join(RULES)})")
+        elif d not in DISPOSITIONS:
+            out.append(f"{where}.{k}: {v!r} is not one of {', '.join(DISPOSITIONS)}")
+        elif k in FIXED and d not in FIXED[k]:
+            out.append(f"{where}.{k} can only be {' or '.join(FIXED[k])} (it cannot be sent through the "
+                       f"check it is about)")
+    return out
 
 
-def active(out_dir: Path) -> dict[str, list[str]]:
-    """{bird: [messages]} of the alerts active now."""
-    return {b: [v["msg"] for v in a.values()] for b, a in load_state(out_dir).items() if a}
+class Policy:
+    """The rule table, resolved: ``policy(rule) -> disposition``."""
+
+    def __init__(self, rules: dict | None = None):
+        self.table = default_rules()
+        for k, v in (rules or {}).items():
+            if not rule_problems({k: v}):  # a bad entry keeps the default (the watcher refuses them at start)
+                self.table[k] = str(v).strip().lower()
+
+    def __call__(self, rule: str) -> str:
+        return self.table.get(rule, "log")  # an unknown rule is said, not dropped
+
+    def __repr__(self):
+        return f"Policy({self.table})"
 
 
+def policy(cfg) -> Policy:
+    return Policy(((cfg or {}).get("alerts") or {}).get("rules"))
+
+
+def config_problems(station) -> list[str]:
+    """Settings the watcher refuses to start with: the old alert channels (a PC must not come up
+    looking configured with its alerting silently gone) and rule tables with mistakes."""
+    places = []
+    if station.legacy is not None:
+        places.append(("the config file", station.legacy))
+    else:
+        places.append(("defaults", station.defaults or {}))
+        places += [(f"bird {b['name']} (overrides)", b.get("overrides") or {}) for b in station.birds]
+    out = []
+    for where, d in places:
+        a = (d or {}).get("alerts") or {}
+        if not isinstance(a, dict):
+            continue
+        for k, why in OBSOLETE.items():
+            if a.get(k) not in (None, "", [], {}):
+                out.append(f"{where}: alerts.{k} is no longer used. {why}; then remove alerts.{k}.")
+        out += rule_problems(a.get("rules"), f"{where}: alerts.rules")
+    return out
+
+
+# ------------------------------------------------------------------ rules --
 def _hhmm(v) -> dt.time | None:
     if v in (None, ""):
         return None
@@ -60,14 +145,14 @@ def _dur(sec: float) -> str:
 
 
 def check_bird(cfg, s: dict, error: str | None = None, now: dt.datetime | None = None) -> dict[str, str]:
-    """The alerts of one bird now: {kind: message}. `s` is station_report.bird_summary(cfg)."""
+    """The alerts of one bird now: {rule: message}. `s` is station_report.bird_summary(cfg)."""
     a = cfg.get("alerts") or {}
     if not a.get("enabled", True):
         return {}
     now = now or dt.datetime.now()
     out = {}
     if error:
-        out["error"] = f"processing stopped: {error[:200]}"
+        out["processing_stopped"] = f"processing stopped: {error[:200]}"
     in_hours = _in_hours(a.get("active_hours"), now)
     no_files = float(a.get("no_files_minutes") or cfg["watch"].get("stale_minutes", 60)) * 60
     if in_hours and s.get("newest_mtime"):
@@ -90,52 +175,58 @@ def check_bird(cfg, s: dict, error: str | None = None, now: dt.datetime | None =
     return out
 
 
-def _post(url: str, title: str, text: str):
-    import urllib.request
-    if "hooks.slack.com" in url or "webhook.office.com" in url or "discord.com/api/webhooks" in url:
-        key = "content" if "discord.com" in url else "text"
-        data, ctype = json.dumps({key: f"{title}\n{text}"}).encode(), "application/json"
-    else:  # ntfy, healthchecks.io and most others take plain text
-        data, ctype = text.encode("utf-8"), "text/plain; charset=utf-8"
-    req = urllib.request.Request(url, data=data, method="POST",
-                                 headers={"Content-Type": ctype, "Title": title.encode("ascii", "ignore").decode(),
-                                          "User-Agent": "ChirpWatcher"})
-    urllib.request.urlopen(req, timeout=15).read()
+# ------------------------------------------------------------------ state --
+def _state_path(out_dir: Path) -> Path:
+    return Path(out_dir) / STATE
 
 
-def notify(a: dict, title: str, text: str, wait: bool = False) -> list[str]:
-    """Send through the configured channels (in the background unless `wait`). Returns the channels."""
-    url, cmd = a.get("webhook_url"), a.get("command")
-    used = (["webhook"] if url else []) + (["command"] if cmd else [])
-    if not used:
-        return used
+def load_state(out_dir: Path) -> dict:
+    try:
+        st = json.loads(_state_path(out_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(st, dict):
+        return {}
+    for a in st.values():  # alerts.json from before 0.15: "error" is "processing_stopped" now
+        if isinstance(a, dict) and "error" in a:
+            a["processing_stopped"] = a.pop("error")
+    return st
 
-    def run():
-        if url:
-            try:
-                _post(url, title, text)
-            except Exception as err:  # never let a notification stop the watcher
-                print(f"[alerts] webhook failed: {type(err).__name__}: {err}")
-        if cmd:
-            try:
-                env = dict(os.environ, CHIRPWATCHER_TITLE=title, CHIRPWATCHER_MESSAGE=text)
-                subprocess.run(cmd, shell=True, env=env, timeout=60)  # noqa: S602 (the user's own command)
-            except Exception as err:
-                print(f"[alerts] command failed: {type(err).__name__}: {err}")
-    if wait:
-        run()
-    else:
-        threading.Thread(target=run, daemon=True).start()
-    return used
+
+def active(out_dir: Path) -> dict[str, list[str]]:
+    """{bird: [messages]} of the alerts standing now (critical ones marked). Not the ignored ones."""
+    out = {}
+    for b, a in load_state(out_dir).items():
+        msgs = [("CRITICAL: " if v.get("d") == "critical" else "") + v["msg"]
+                for v in a.values() if v.get("d") != "ignore"]
+        if msgs:
+            out[b] = msgs
+    return out
+
+
+_LABEL = {"critical": "CRITICAL", "log": "ALERT", "local": "ALERT (local)", "ignore": "ALERT (ignored)"}
 
 
 class Alerter:
-    """Keeps the active alerts per bird (alerts.json) and reports changes."""
+    """The standing alerts per bird (alerts.json), alerts.log, and what goes to the check.
 
-    def __init__(self, out_dir: Path):
+    `check` is a :class:`healthcheck.Check` (None or not configured: nothing leaves the PC).
+    `on_critical_change()` is called when a critical alert starts or clears, so the watchdog acts at
+    once (it only sets an event). Used from the watcher's thread and read from the watchdog's.
+    """
+
+    def __init__(self, out_dir: Path, check=None, max_per_hour: int = 10, on_critical_change=None,
+                 clock=time.time):
         from chirpwatcher import guard
         self.out = guard.refuse(Path(out_dir), what="write alerts in")
         self.state = load_state(self.out)
+        self.check = check
+        self.max_per_hour = max(1, int(max_per_hour or 10))
+        self.on_critical_change = on_critical_change
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._sent: list[float] = []
+        self.stats = {"sent": 0, "capped": 0}
 
     def _log(self, line: str):
         try:
@@ -144,32 +235,101 @@ class Alerter:
         except OSError:
             pass
 
-    def update(self, bird: str, current: dict[str, str], channels: dict | None = None,
+    def _send(self, d: str, text: str):
+        """To the check: critical = /fail, log (and every "ok again") = /log. Capped per hour."""
+        if self.check is None or not self.check.available or d not in ("critical", "log"):
+            return
+        now = self._clock()
+        self._sent = [t for t in self._sent if now - t < 3600]
+        if len(self._sent) >= self.max_per_hour:
+            # An alert storm teaches people to mute the check. A capped critical alert still takes the
+            # check down: the watchdog re-fails for anything critical that started after its last /fail.
+            self.stats["capped"] += 1
+            print(f"[alerts] not sent (more than {self.max_per_hour} an hour): {text}")
+            return
+        self._sent.append(now)
+        self.stats["sent"] += 1
+        self.check.send_later("fail" if d == "critical" else "log", text)
+
+    def update(self, bird: str, current: dict[str, str], pol: Policy | None = None,
                now: dt.datetime | None = None) -> list[str]:
-        """Record this check's alerts of `bird`; new and cleared ones are logged and sent."""
+        """Record this check's alerts of `bird` ({rule: message}); new and cleared ones are logged and
+        sent by their disposition. Returns the new lines."""
+        pol = pol or Policy()
         now = now or dt.datetime.now()
         stamp = f"{now:%Y-%m-%d %H:%M}"
-        prev = self.state.get(bird, {})
-        msgs = []
-        for k, m in current.items():
-            if k not in prev:
-                msgs.append(f"ALERT {bird}: {m}")
-        for k, v in prev.items():
-            if k not in current:
-                msgs.append(f"ok again {bird}: {v['msg']}")
-        self.state[bird] = {k: {"msg": m, "since": prev.get(k, {}).get("since", stamp)} for k, m in current.items()}
-        if msgs:
-            self.save()
-        for m in msgs:
-            print(f"[alerts] {stamp} {m}")
-            self._log(f"{stamp} {m}")
-            notify(channels or {}, f"ChirpWatcher: {bird}", m)
-        return msgs
+        t = now.timestamp()
+        lines, sends, crit_changed = [], [], False
+        with self._lock:
+            prev = self.state.get(bird, {})
+            new = {}
+            for k, m in current.items():
+                d = pol(k)
+                old = prev.get(k)
+                if old is not None and (old.get("d") in (None, d)):  # still standing (state from before
+                    new[k] = dict(old, msg=m, d=d)                   # 0.15 has no "d": taken over as is)
+                    continue
+                if old is not None:  # the rule's disposition changed while it stands
+                    crit_changed |= "critical" in (old.get("d"), d)
+                new[k] = {"msg": m, "since": stamp, "t": t, "d": d}
+                line = f"{_LABEL[d]} {bird}: {m}"
+                lines.append(line)
+                sends.append((d, line))
+                crit_changed |= d == "critical"
+            for k, v in prev.items():
+                if k not in current:
+                    held = t - float(v.get("t") or t)
+                    line = f"ok again {bird}: {v['msg']}" + (f" (for {_dur(held)})" if held >= 60 else "")
+                    lines.append(line)
+                    if v.get("d") in ("critical", "log"):
+                        sends.append(("log", line))
+                    crit_changed |= v.get("d") == "critical"
+            if new:
+                self.state[bird] = new
+            else:
+                self.state.pop(bird, None)
+            if lines or prev != new:
+                self.save()
+        for line in lines:
+            print(f"[alerts] {stamp} {line}")
+            self._log(f"{stamp} {line}")
+        for d, line in sends:
+            self._send(d, f"{line}\n\n(ChirpWatcher, {stamp})")
+        if crit_changed and self.on_critical_change:
+            try:
+                self.on_critical_change()
+            except Exception:
+                pass
+        return lines
+
+    def station_alert(self, rule: str, message: str | None, pol: Policy | None = None):
+        """A station-wide alert (message) or its end (None), e.g. check_unreachable."""
+        cur = self.state.get(STATION, {})
+        current = {k: v["msg"] for k, v in cur.items() if k != rule}
+        if message:
+            current[rule] = message
+        self.update(STATION, current, pol)
 
     def keep_only(self, birds: set):
-        if set(self.state) - birds:
-            self.state = {b: v for b, v in self.state.items() if b in birds}
-            self.save()
+        with self._lock:
+            gone = set(self.state) - set(birds) - {STATION}
+            if gone:
+                self.state = {b: v for b, v in self.state.items() if b not in gone}
+                self.save()
+        if gone and self.on_critical_change:
+            self.on_critical_change()
+
+    def critical(self) -> dict[str, float | None]:
+        """The critical alerts standing now: {"bird: rule": onset (epoch)}. For the watchdog."""
+        with self._lock:
+            return {f"{b}: {k}": v.get("t") for b, a in self.state.items() for k, v in a.items()
+                    if v.get("d") == "critical"}
+
+    def standing(self) -> list[str]:
+        """The standing alerts that are not critical (and not ignored), as lines."""
+        with self._lock:
+            return [f"{b}: {v['msg']} (since {v.get('since', '?')[11:]})" for b, a in self.state.items()
+                    for v in a.values() if v.get("d") in ("log", "local")]
 
     def save(self):
         p = _state_path(self.out)
@@ -179,6 +339,38 @@ class Alerter:
             os.replace(tmp, p)
         except OSError:
             pass
+
+
+def health_summary(version: str, up_sec: float, rows: list[tuple[str, str, dict]], critical: dict,
+                   standing: list[str], now: float | None = None) -> str:
+    """The body of a watchdog ping: one head line, a line per bird, the standing alerts.
+    `rows`: (bird, watcher state, station_report.bird_summary). Bird names and numbers only:
+    no paths, no file names, no host."""
+    now = now if now is not None else time.time()
+    head = (f"ChirpWatcher {version} - up {_dur(up_sec)} - {'PROBLEM' if critical else 'OK'} - "
+            f"{len(rows)} bird{'s' if len(rows) != 1 else ''}")
+    out = [head]
+    if critical:
+        out += ["CRITICAL:"] + [f"! {c}" for c in sorted(critical)]
+    for name, state, s in rows:
+        parts = [state or "-"]
+        if s.get("newest_mtime"):
+            parts.append(f"newest file {_dur(max(0.0, now - float(s['newest_mtime'])))} ago")
+        parts.append(f"{s.get('files_today', 0):,} files today")
+        so_far = float((s.get("so_far") or {}).get("so_far") or 0)
+        usual = s.get("usual")
+        song = f"song {so_far / 60:.1f} min"
+        if usual and usual > 0:
+            song += f" ({100 * so_far / usual:.0f}% of usual by now)"
+        parts.append(song)
+        if s.get("pending"):
+            parts.append(f"{s['pending']:,} waiting")
+        if s.get("errors_today"):
+            parts.append(f"{s['errors_today']} unreadable today")
+        out.append(f"- {name}: " + ", ".join(parts))
+    if standing:
+        out += ["Standing (not critical):"] + [f"- {x}" for x in standing]
+    return "\n".join(out)
 
 
 def log_lines(out_dir: Path, day: dt.date) -> list[str]:

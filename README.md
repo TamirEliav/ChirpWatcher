@@ -544,7 +544,7 @@ days side by side.
 
 **Alerts.** The watcher checks every bird about once a minute and reports when something
 starts and when it is over (to its log, `alerts.log` in the station output folder, the GUI
-and the station page; and to your phone if a channel is set):
+and the station page):
 
 ```yaml
 alerts:
@@ -553,16 +553,60 @@ alerts:
   no_song_by: "10:00"            # no song yet by then (with recordings coming in)
   low_song_percent: 30           # song so far under 30% of the usual by now
   error_files: 20                # unreadable files in a day
-  webhook_url: https://ntfy.sh/<your-private-topic>   # or a Slack / Teams / Discord webhook
-  command: null                  # or any command; gets CHIRPWATCHER_TITLE and CHIRPWATCHER_MESSAGE
 ```
 
-`chirpwatcher alerts --test` (GUI: *Send test alert*) checks the channel.
+**Off the PC: one healthchecks.io check, and a watchdog.** Every alert needs the watcher to
+be running to be sent, so none of them can tell you that the PC restarted for a forced
+update, was switched off, or that the watcher crashed or froze. So ChirpWatcher reports to
+one [healthchecks.io](https://healthchecks.io) check (free, or self-hosted Healthchecks),
+and the judging happens there:
+
+* While the watcher is running **and nothing critical stands**, it pings the check every
+  `ping_minutes` ("all is well", with a short status of every bird). If the pings stop for
+  longer than the grace period set on healthchecks.io, it notifies you.
+* A **critical** alert takes the check down at once (`/fail`); it stays down, re-posted every
+  `refail_minutes`, until the alert is over. Every other alert, and every "ok again", is an
+  entry in the check's timeline (`/log`) that notifies nobody.
+* A frozen watcher goes quiet rather than saying "all is well": the ping is withheld when its
+  status has not moved for `stale_minutes`.
+* How you are told (e-mail, phone app, ntfy, Slack, Teams, Telegram...) is set up on
+  healthchecks.io as the check's integrations: one place, one thing to test.
+
+```yaml
+alerts:
+  url: https://hc-ping.com/<uuid>   # or leave it empty and set CHIRPWATCHER_HC_URL (url_env)
+  ping_minutes: 5                    # set the check's Period to 5 min and Grace to ~30 min
+  rules:                             # what each alert is worth: critical | log | local | ignore
+    no_files: critical               # (these four are the defaults)
+    processing_stopped: critical
+    no_song: log
+    low_song: log
+    error_files: log
+```
+
+`critical` is "go and look now"; `log` is read when you look; `local` stays on this PC
+(alerts.log, GUI, station page); `ignore` is only written to alerts.log. Any bird may
+override a rule (e.g. `no_song: critical` for one bird). Keep `critical` for what cannot
+wait: one check has one state, and while something critical stands the check is already
+down, so the watcher dying in that time would go unnoticed. When posts to the check keep
+failing, that is said locally (`check_unreachable`), since it cannot be said through the
+check. Stopping the watcher posts a "stopped" entry and the check goes down after its
+grace: pause the check on healthchecks.io for a planned stop. The GUI's watcher panel shows
+what the check was last told.
+
+`chirpwatcher alerts --test` (GUI: *Send test alert*) posts a test entry to the check's
+timeline. It never says "all is well", so pressing it cannot bring a check that is down for
+a real reason back up. healthchecks.io accepts pings to any address, so look for the entry
+on the website.
+
+The old `alerts.webhook_url` and `alerts.command` are gone (since 0.15): the watcher refuses
+to start while either is set, rather than run with its alerts silently going nowhere. Add
+the same destination as an integration of the check, then remove the setting.
 
 **Daily digest.** When a day ends the watcher writes `digests/<day>.html` and `.txt` in the
 station output folder: per bird song minutes, bouts, change from the day before and from the
 7-day median, first/last song, files, hours recorded, errors, and the day's alerts. With
-`digest.send: true` it is also sent through the alert channels and/or e-mailed
+`digest.send: true` it is also put in the healthchecks.io check's timeline and/or e-mailed
 (`digest.email`: `to`, `from`, `smtp_host`, `smtp_port`, `username`; the password is read
 from the environment variable named by `password_env`, never from the file).
 

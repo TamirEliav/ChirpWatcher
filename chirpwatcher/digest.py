@@ -109,11 +109,16 @@ def write(station, day: dt.date) -> Path:
 
 
 def send(cfg, day: dt.date, text: str, page: str) -> list[str]:
-    """E-mail (digest.email) and/or the alert channels (digest.send). Returns what was used."""
+    """E-mail (digest.email) and/or the healthchecks.io check (digest.send: a /log entry, which never
+    changes the check's state). Returns what was used."""
     g = cfg.get("digest") or {}
     used = []
     if g.get("send"):
-        used += alerts.notify(cfg.get("alerts") or {}, f"ChirpWatcher digest {day}", text, wait=True)
+        from chirpwatcher import healthcheck
+        a = cfg.get("alerts") or {}
+        check = healthcheck.Check(healthcheck.resolve_url(a) if a.get("enabled", True) else "")
+        if check.available and check.log(f"ChirpWatcher digest {day}\n\n{text}"):
+            used.append("healthchecks.io")
     em = g.get("email") or {}
     to = em.get("to") or []
     if isinstance(to, str):

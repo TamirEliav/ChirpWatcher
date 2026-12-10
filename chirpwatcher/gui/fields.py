@@ -13,6 +13,12 @@ from PyQt5.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDateEdit,
                              QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 CPU = os.cpu_count() or 4
+RULE_CHOICES = ["critical", "log", "local", "ignore"]
+RULE_HELP = ("critical: the healthchecks.io check goes down at once and you are notified ('go and look'); "
+             "while it stands no 'all is well' ping goes out, so keep it for what cannot wait.\n"
+             "log: an entry in the check's timeline; nobody is notified.\n"
+             "local: alerts.log, the GUI and the station page only.\n"
+             "ignore: written to alerts.log, nothing else.")
 
 # (section title, advanced?, [(key, label, kind, options, help)])
 SECTIONS = [
@@ -112,7 +118,28 @@ SECTIONS = [
     ("Alerts", False, [
         ("alerts.enabled", "Alerts", "bool", None,
          "The watcher warns when a bird stops being recorded, sings far less than usual, or fails. Alerts show "
-         "on the station page and here, and go to alerts.log in the output folder."),
+         "on the station page and here, go to alerts.log in the output folder, and to the healthchecks.io "
+         "check below."),
+        ("alerts.url", "Healthchecks.io ping URL", "str", None,
+         "The ONE place alerts leave this PC: https://hc-ping.com/<uuid> (or a self-hosted Healthchecks). "
+         "Create a check there (Period 5 min, Grace 30 min) and add how you want to be told (e-mail, phone "
+         "app, ntfy, Slack, Teams...) as its integrations. While the watcher runs and nothing critical "
+         "stands it pings 'all is well'; a critical alert takes the check down at once; other alerts are "
+         "entries in its timeline. If the PC restarts, is switched off, or the watcher dies or freezes, the "
+         "pings stop and healthchecks.io tells you. Empty = nothing leaves the PC. Send test alert checks it."),
+        ("alerts.url_env", "Or read it from environment variable", "str", None,
+         "When this environment variable is set, its value is used instead of the URL above."),
+        ("alerts.ping_minutes", "Ping every (min)", "float", (1, 1440, 1),
+         "How often 'all is well' is sent. Set the check's Period to this and its Grace to a few times it."),
+        ("alerts.refail_minutes", "Repeat a failure every (min)", "float", (1, 1440, 5),
+         "While something critical stands, /fail is posted again this often: the timeline says 'still "
+         "failing', and a /fail lost on the way is corrected. (healthchecks.io notifies on a change, so this "
+         "does not nag; its Account Settings > Email Reports can remind you hourly or daily.)"),
+        ("alerts.stale_minutes", "Frozen after (min)", "float", (2, 1440, 5),
+         "The watcher's status not moving for this long counts as frozen: the ping is withheld, so the "
+         "check goes down. Long enough for writing a large report."),
+        ("alerts.max_per_hour", "At most alerts an hour", "int", (1, 1000),
+         "A cap on what is sent to the check; an alert storm teaches people to ignore it."),
         ("alerts.active_hours", "Only between hours", "pair", (0, 24),
          "e.g. 7 and 21 for lights on: no alerts at night."),
         ("alerts.no_files_minutes", "No new recording for (min)", "optfloat", (1, 10000, 5, 60),
@@ -122,15 +149,18 @@ SECTIONS = [
          "Song so far today below this share of the bird's usual by the same time (median of the 7 days "
          "before; only when that usual is at least 5 min)."),
         ("alerts.error_files", "Unreadable files per day", "int", (0, 100000), "0 = off."),
-        ("alerts.webhook_url", "Send to web address", "str", None,
-         "Each alert is POSTed here: an ntfy.sh topic (phone notifications), a Slack/Teams/Discord incoming "
-         "webhook, a healthchecks.io URL... Empty = off."),
-        ("alerts.command", "Or run command", "str", None,
-         "Run with the message in the environment variables CHIRPWATCHER_TITLE and CHIRPWATCHER_MESSAGE."),
+        ("alerts.rules.no_files", "No new recording is", "choice", RULE_CHOICES, RULE_HELP),
+        ("alerts.rules.processing_stopped", "Processing stopped is", "choice", RULE_CHOICES, RULE_HELP),
+        ("alerts.rules.error_files", "Unreadable files are", "choice", RULE_CHOICES, RULE_HELP),
+        ("alerts.rules.no_song", "No song yet is", "choice", RULE_CHOICES, RULE_HELP),
+        ("alerts.rules.low_song", "Little song is", "choice", RULE_CHOICES, RULE_HELP),
+        ("alerts.rules.check_unreachable", "Check unreachable is", "choice", ["local", "ignore"],
+         "Said in alerts.log, the watcher log and here when posts to the check keep failing. It cannot be "
+         "sent through the check it is about."),
         ("digest.enabled", "Daily digest", "bool", None,
          "When a day ends, write a one-page summary of every bird (digests folder in the output folder)."),
-        ("digest.send", "Send the digest with the alerts", "bool", None,
-         "Also send the digest text to the web address / command above."),
+        ("digest.send", "Send the digest to the check", "bool", None,
+         "Also put the digest text in the healthchecks.io check's timeline (a log entry: nobody is notified)."),
         ("digest.email.to", "E-mail the digest to", "strlist", None, "Comma-separated addresses. Empty = off."),
         ("digest.email.smtp_host", "SMTP server", "str", None, "e.g. smtp.gmail.com (port and login below)."),
         ("digest.email.smtp_port", "SMTP port", "int", (1, 65535), ""),

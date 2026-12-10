@@ -411,6 +411,23 @@ class LogView(QPlainTextEdit):
 
 
 # ========================================================= station overview ==
+
+def _healthcheck_text(h: dict, running: bool) -> tuple[str, str | None]:
+    """The watcher's healthchecks.io state in words, and a colour (None = normal)."""
+    if not running:
+        return "watcher not running: no pings (the check goes down after its grace period)", MUTED_C
+    if not h:
+        return "-", None
+    if not h.get("configured"):
+        return f"not configured ({h.get('why') or 'no ping URL'}): alerts stay on this PC", MUTED_C
+    last = h.get("last") or "starting"
+    when = h.get("last_post_at")
+    txt = last + (f"; last post: {h.get('last_post')} at {str(when)[11:16]}" if when else "")
+    if h.get("last_post_ok") is False:
+        txt += f", NOT delivered ({h.get('last_detail')})"
+    bad = h.get("critical") or h.get("last_post_ok") is False or last.startswith("withheld")
+    return txt, BAD_C if bad else OK_C
+
 class StationPage(QWidget):
     """Watcher details, one row per bird, the watcher log."""
 
@@ -430,6 +447,16 @@ class StationPage(QWidget):
             g.addWidget(lab, i % 4, (i // 4) * 2)
             g.addWidget(val, i % 4, (i // 4) * 2 + 1)
             self.info[k] = val
+        lab = QLabel("Healthchecks.io:")
+        lab.setStyleSheet(f"color:{MUTED_C}")
+        lab.setToolTip("The one check alerts go to (Settings, Alerts). 'All is well' is pinged while the watcher "
+                       "runs and nothing critical stands; a critical alert takes the check down.")
+        val = QLabel("-")
+        val.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        val.setWordWrap(True)
+        g.addWidget(lab, 4, 0)
+        g.addWidget(val, 4, 1, 1, 3)
+        self.info["healthcheck"] = val
         g.setColumnStretch(1, 1)
         g.setColumnStretch(3, 1)
         wb = QGroupBox("Watcher (one process for all birds)")
@@ -486,6 +513,9 @@ class StationPage(QWidget):
         i["model"].setText(f"{st.get('model') or '-'} on {dev}" if running else "-")
         i["cpu"].setText(self._proc_usage(pid) if running else "-")
         i["disk"].setText(self._disk())
+        txt, color = _healthcheck_text(st.get("healthcheck") or {}, running)
+        i["healthcheck"].setText(txt)
+        i["healthcheck"].setStyleSheet(f"color:{color}" if color else "")
         self.log.tail(runtime.log_path(self.win.station.root_dir))
 
     def _proc_usage(self, pid) -> str:

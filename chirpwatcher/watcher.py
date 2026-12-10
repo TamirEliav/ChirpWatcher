@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import sys
 import time
 import traceback
 from pathlib import Path
@@ -92,8 +93,25 @@ class Watcher:
         self.status = runtime.Status(self.out)
         self.poll = float(self.base["watch"]["poll_seconds"])
         self.last_index = 0.0
-        from chirpwatcher.alerts import Alerter
-        self.alerter = Alerter(self.out)
+        from chirpwatcher import alerts, healthcheck
+        problems = alerts.config_problems(self.station)
+        if problems:
+            sys.exit("The watcher does not start with these alert settings:\n  " + "\n  ".join(problems))
+        a = self.base.get("alerts") or {}
+        url = healthcheck.resolve_url(a) if a.get("enabled", True) else ""
+        self.check = healthcheck.Check(url)
+        self.pinger = healthcheck.Pinger(
+            self.check, self.health, lambda: self.alerter.critical(),
+            interval_sec=float(a.get("ping_minutes") or 5) * 60,
+            refail_sec=float(a.get("refail_minutes") or 60) * 60,
+            on_unreachable=lambda msg: self.alerter.station_alert(
+                "check_unreachable", msg, alerts.policy(self.base)))
+        self.alerter = alerts.Alerter(self.out, self.check, int(a.get("max_per_hour") or 10),
+                                      on_critical_change=self.pinger.wake)
+        self.stale_sec = float(a.get("stale_minutes") or 30) * 60
+        self.health_text = ""   # the ping body, rebuilt with every alert check
+        self.health_at = 0.0    # monotonic time of the last alert check
+        self.started = time.time()
         self.last_alerts = 0.0
         self.digest_checked = None
 
@@ -280,13 +298,14 @@ class Watcher:
         self.last_index = time.time()
 
     def check_alerts(self, force: bool = False):
-        """Every bird's alerts (about once a minute): new ones are logged and sent, cleared ones too."""
+        """Every bird's alerts (about once a minute): new ones are logged and sent, cleared ones too.
+        Also rebuilds the watchdog's ping body: the watcher getting here is what "alive" means."""
         if not force and time.time() - self.last_alerts < 60:
             return
         self.last_alerts = time.time()
-        from chirpwatcher.alerts import check_bird
+        from chirpwatcher import __version__, alerts
         from chirpwatcher.station_report import bird_summary
-        names = set()
+        names, rows = set(), []
         for b in self.station.birds:
             name = b["name"]
             names.add(name)
@@ -295,11 +314,45 @@ class Watcher:
                 cur = {}
                 if b.get("enabled", True):
                     run = self.runs.get(name)
-                    cur = check_bird(cfg, bird_summary(cfg), run.error if run else "could not start (see log)")
-                self.alerter.update(name, cur, self.base.get("alerts"))
+                    s = bird_summary(cfg)
+                    rows.append((name, (run.info.get("state") if run and not run.error else "error"), s))
+                    cur = alerts.check_bird(cfg, s, run.error if run else "could not start (see log)")
+                self.alerter.update(name, cur, alerts.policy(cfg))
             except Exception as err:
                 print(f"[alerts] {name}: check failed: {type(err).__name__}: {err}")
         self.alerter.keep_only(names)
+        self.health_text = alerts.health_summary(__version__, time.time() - self.started, rows,
+                                                 self.alerter.critical(), self.alerter.standing())
+        self.health_at = time.monotonic()
+        if force:
+            self.pinger.wake()
+
+    def health(self):
+        """For the watchdog thread: (alive, ping body, why not). Alive = the watcher is still publishing
+        (its status moved within alerts.stale_minutes) and has checked the alerts within that time."""
+        now = time.monotonic()
+        moved = now - self.status.touched
+        checked = now - self.health_at if self.health_at else float("inf")
+        if moved > self.stale_sec:
+            return False, "", (f"the watcher has not published its status for {moved / 60:.0f} min "
+                               f"(frozen, or stopping)",)
+        if checked > self.stale_sec:
+            return False, "", (("the alerts have not been checked yet" if not self.health_at else
+                                f"the alerts have not been checked for {checked / 60:.0f} min"),)
+        return True, self.health_text, ()
+
+    def healthcheck_state(self) -> dict:
+        """What the check is doing, for status.json and the GUI. Never the URL."""
+        c, p = self.check, self.pinger
+        if not c.available:
+            from chirpwatcher.healthcheck import url_problem, resolve_url
+            a = self.base.get("alerts") or {}
+            return {"configured": False,
+                    "why": "alerts are off" if not a.get("enabled", True) else url_problem(resolve_url(a))}
+        return {"configured": True, "last": p.last, "critical": sorted(self.alerter.critical()),
+                "last_post_ok": c.last_ok, "last_post": c.last_kind, "last_detail": c.last_detail,
+                "last_post_at": dt.datetime.fromtimestamp(c.last_at).isoformat(sep=" ", timespec="seconds")
+                if c.last_at else None, "stats": dict(c.stats)}
 
     def daily_digest(self):
         """Once a day ends: write (and send) its digest."""
@@ -333,7 +386,8 @@ class Watcher:
         total = {k: sum(r.totals[k] for r in self.runs.values()) for k in ("files", "errors", "windows",
                                                                            "busy_seconds")}
         self.status.update(force=True, birds=birds, totals=total,
-                           pending=sum(r.pending for r in self.runs.values()), **fields)
+                           pending=sum(r.pending for r in self.runs.values()),
+                           healthcheck=self.healthcheck_state(), **fields)
 
     # -------------------------------------------------------------- loop --
     def run(self):
@@ -344,10 +398,19 @@ class Watcher:
               f"Ctrl+C or the GUI to stop")
         self.status.update(force=True, state="starting", config=str(self.path), poll_seconds=self.poll,
                            threads=self.base["resources"]["max_threads"], station=True)
+        self.check_alerts(force=True)
+        if self.pinger.available:
+            print(f"[alerts] healthchecks.io check: 'all is well' every {self.pinger.interval / 60:.0f} min while "
+                  f"the watcher runs and nothing critical stands; critical alerts take it down at once")
+            self.pinger.start()
+        else:
+            print(f"[alerts] no healthchecks.io check ({self.healthcheck_state().get('why')}): alerts stay on "
+                  f"this PC (alerts.log, the GUI, the station page)")
         for r in self.runs.values():
             if stop():
                 break
             self.start_reports(r)
+            self.check_alerts()
         self.station_index(force=True)
         try:
             while not stop():
@@ -368,6 +431,7 @@ class Watcher:
                         self.publish()
                     if not done:
                         break
+                    self.check_alerts()  # a backlog can take hours: alerts and the watchdog go on
                     for r in list(self.runs.values()):  # files that arrived during the backlog
                         if not r.error and not stop():
                             self.discover(r)
@@ -404,6 +468,11 @@ class Watcher:
                     runtime.release_bird(r.dir)
                 else:
                     r.close()
+            self.check.flush()  # the alerts already queued for the check go out first
+            crashed = sys.exc_info()[0]
+            self.pinger.stop(farewell=f"ChirpWatcher stopped ({crashed.__name__})." if crashed else
+                             "ChirpWatcher stopped cleanly. No pings until it is started again (pause the "
+                             "check on healthchecks.io for a planned stop).")
             self.publish(state="stopped", stopped=runtime._now())
             runtime.clear_stop(self.out)
             runtime.release_lock(self.out)
