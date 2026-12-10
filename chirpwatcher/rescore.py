@@ -12,17 +12,10 @@ import numpy as np
 
 
 def load_embeddings(output_dir: Path) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """path -> (window starts, embeddings). Later files win (re-runs overwrite)."""
-    out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for f in sorted((output_dir / "embeddings").glob("*.npz")):
-        z = np.load(f, allow_pickle=False)
-        paths, starts, emb = z["path"], z["start"], z["embedding"]
-        order = np.argsort(paths, kind="stable")
-        paths, starts, emb = paths[order], starts[order], emb[order]
-        bounds = np.flatnonzero(np.r_[True, paths[1:] != paths[:-1], True])
-        for a, b in zip(bounds[:-1], bounds[1:]):
-            out[str(paths[a])] = (starts[a:b], emb[a:b])
-    return out
+    """path -> (window starts, embeddings) of every recording (the last run of each)."""
+    from chirpwatcher.embstore import open_embeddings
+    with open_embeddings(output_dir) as db:
+        return db.load_all()
 
 
 def requeue_missing_embeddings(cfg, store) -> int:
@@ -30,13 +23,9 @@ def requeue_missing_embeddings(cfg, store) -> int:
     between a database commit and the next embeddings file) go back in the queue."""
     if not cfg["perch"]["store_embeddings"]:
         return 0
-    have: set[str] = set()
-    for f in (cfg.output_dir / "embeddings").glob("*.npz"):
-        try:
-            with np.load(f, allow_pickle=False) as z:
-                have.update(map(str, np.unique(z["path"])))
-        except Exception:
-            continue
+    from chirpwatcher.embstore import open_embeddings
+    with open_embeddings(cfg.output_dir) as db:
+        have = db.paths()
     scored = [r[0] for r in store.con.execute(
         "SELECT path FROM files WHERE t2_done=1 AND COALESCE(t2_skipped, 0)=0 AND n_windows > 0")]
     missing = [p for p in scored if p not in have]

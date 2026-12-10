@@ -42,29 +42,31 @@ def _signature(cfg, store) -> str:
 
 def _load(p: Path, sig: str) -> dict:
     empty = {"day": np.array([], "U10"), "path": np.array([], "U1"), "start": np.zeros(0, np.float32),
-             "emb": np.zeros((0, 0), np.float16), "seen": {}, "files": []}
+             "emb": np.zeros((0, 0), np.float16), "seen": {}, "seq": 0}
     if not p.exists():
         return empty
     try:
         with np.load(p, allow_pickle=False) as z:
             meta = json.loads(str(z["meta"]))
-            if meta.get("sig") != sig:
+            if meta.get("sig") != sig or "seq" not in meta:  # (before 0.14 it counted .npz files: redo)
                 return empty
             return {"day": z["day"], "path": z["path"], "start": z["start"], "emb": z["emb"],
-                    "seen": meta["seen"], "files": meta["files"]}
+                    "seen": meta["seen"], "seq": int(meta["seq"])}
     except Exception:
         return empty
 
 
 def update_sample(cfg, store, progress=print) -> dict:
-    """The per-day sample of song-window embeddings, brought up to date with new embedding files."""
+    """The per-day sample of song-window embeddings, brought up to date with newly saved embeddings."""
     from chirpwatcher.segment import effective_threshold
     p, _ = _paths(cfg)
     sig = _signature(cfg, store)
     s = _load(p, sig)
-    files = sorted((cfg.output_dir / "embeddings").glob("*.npz"))
-    new = [f for f in files if f.name not in set(s["files"])]
-    if not new:
+    from chirpwatcher.embstore import open_embeddings
+    db = open_embeddings(cfg.output_dir, say=progress)
+    last = db.max_seq()
+    if last <= s["seq"]:
+        db.close()
         return s
     shift = int(cfg["report"]["day_start_hour"])
     thr = effective_threshold(cfg, store)
@@ -73,24 +75,19 @@ def update_sample(cfg, store, progress=print) -> dict:
     day = (pd.to_datetime(w["rec_time"], format="ISO8601", errors="coerce") - pd.Timedelta(hours=shift)).dt.date
     song = {(pth, round(float(st), 3)): str(d) for pth, st, d in zip(w["path"], w["start"], day)}
     cap = int(cfg["development"]["per_day"])
-    rng = np.random.default_rng(len(s["files"]))
+    rng = np.random.default_rng(s["seq"])
     days, paths, starts = list(s["day"]), list(s["path"]), list(s["start"])
     embs = list(s["emb"]) if len(s["emb"]) else []
     by_day: dict[str, list[int]] = {}
     for i, d in enumerate(days):
         by_day.setdefault(str(d), []).append(i)
     seen = dict(s["seen"])
-    for f in new:
-        try:
-            with np.load(f, allow_pickle=False) as z:
-                fp, fs = z["path"], z["start"]
-                hit = [j for j in range(len(fp)) if (str(fp[j]), round(float(fs[j]), 3)) in song]
-                if not hit:
-                    continue
-                E = z["embedding"][hit]
-        except Exception as err:
-            progress(f"[development] skipped {f.name}: {type(err).__name__}: {err}")
+    for _, path, fs, emb in db.since(s["seq"]):
+        hit = [j for j in range(len(fs)) if (path, round(float(fs[j]), 3)) in song]
+        if not hit:
             continue
+        E = emb[hit]
+        fp = [path] * len(fs)
         for k, j in enumerate(hit):
             d = song[(str(fp[j]), round(float(fs[j]), 3))]
             seen[d] = seen.get(d, 0) + 1
@@ -105,13 +102,14 @@ def update_sample(cfg, store, progress=print) -> dict:
                     paths[i], starts[i], embs[i] = str(fp[j]), float(fs[j]), E[k]
     out = {"day": np.array(days, "U10"), "path": np.array(paths), "start": np.array(starts, np.float32),
            "emb": np.array(embs, np.float16) if embs else np.zeros((0, 0), np.float16), "seen": seen,
-           "files": [f.name for f in files]}
+           "seq": last}
+    db.close()
     from chirpwatcher import guard
     guard.refuse(p, cfg)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.stem + ".tmp.npz")
     np.savez(tmp, day=out["day"], path=out["path"], start=out["start"], emb=out["emb"],
-             meta=json.dumps({"sig": sig, "seen": seen, "files": out["files"]}))
+             meta=json.dumps({"sig": sig, "seen": seen, "seq": last}))
     tmp.replace(p)
     return out
 

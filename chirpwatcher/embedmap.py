@@ -83,33 +83,28 @@ def sample(w: pd.DataFrame, max_points: int, day_start_hour: int = 0, seed: int 
 
 
 def _embeddings(output_dir: Path, w: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """Embeddings of the rows of w (path, start), reading one stored file at a time."""
+    """Embeddings of the rows of w (path, start), read from the bird's embeddings database."""
+    from chirpwatcher.embstore import open_embeddings
     want: dict[str, dict[float, int]] = {}
     for i, (p, s) in enumerate(zip(w["path"], w["start"])):
         want.setdefault(p, {})[round(float(s), 3)] = i
     ok = np.zeros(len(w), bool)
     out: np.ndarray | None = None
-    for f in sorted((output_dir / "embeddings").glob("*.npz")):  # later files win, as in rescore
-        with np.load(f, allow_pickle=False) as z:
-            paths = z["path"]
-            hit = np.isin(paths, list(want))
-            if not hit.any():
-                continue
-            idx = np.flatnonzero(hit)
-            starts, emb = z["start"][idx], None
-            rows, dest = [], []
-            for k, j in enumerate(idx):
-                i = want[str(paths[j])].get(round(float(starts[k]), 3))
-                if i is not None:
-                    rows.append(j)
-                    dest.append(i)
-            if not rows:
-                continue
-            emb = z["embedding"][rows]
-            if out is None:
-                out = np.zeros((len(w), emb.shape[1]), np.float32)
-            out[dest] = emb
-            ok[dest] = True
+    with open_embeddings(output_dir) as db:
+        got = db.get_many(want)
+    for p, (starts, emb) in got.items():
+        rows, dest = [], []
+        for j, st in enumerate(starts):
+            i = want[p].get(round(float(st), 3))
+            if i is not None:
+                rows.append(j)
+                dest.append(i)
+        if not rows:
+            continue
+        if out is None:
+            out = np.zeros((len(w), emb.shape[1]), np.float32)
+        out[dest] = emb[rows]
+        ok[dest] = True
     if out is None:
         out = np.zeros((len(w), 0), np.float32)
     return ok, out

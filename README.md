@@ -239,7 +239,8 @@ are under the new root, nothing is analysed (rather than everything again) and i
 2. Stop the watcher (or switch the bird off) and save any syllable corrections to file
    (corrections only in the browser do not travel).
 3. Compress the bird's data folder (non-solid 7z, see above) and copy the archive over, and copy
-   the bird's output folder (`<output_root>/BF_25-128`, with its database files) into the other
+   the bird's output folder (`<output_root>/BF_25-128`, with its database files:
+   `chirpwatcher.sqlite` and `embeddings.sqlite`, each with any `-wal`/`-shm` next to it) into the other
    station's output folder. If its reference comes from the species library, copy `species_songs`
    too.
 4. On the analysis PC: *Import bird...* (or `chirpwatcher import-bird bird_settings.yaml --root
@@ -393,6 +394,15 @@ onset, offset, score). After `rescore`/`rethreshold` they are re-cut automatical
 changing the `bout_*` settings run `chirpwatcher bouts`. Databases made before bouts
 existed get them on the next `scan` or when the watcher starts (`bouts --missing` does
 the same by hand).
+
+**Stored embeddings** (`perch.store_embeddings`, on by default: what `rescore`, the sound map,
+starter clips and song development use instead of running Perch again) are kept in one file per
+bird, `<output>/embeddings.sqlite`: one row per recording, replaced when it is analysed again.
+Before 0.14 they were thousands of small files in `<output>/embeddings/`; the first time a newer
+ChirpWatcher opens them it moves them into the database once (a few seconds per thousand files),
+checks every recording against the files, and removes the files (a file it cannot read is kept
+and said so). The database is about 15% bigger than the compressed files were, and reading all
+of a bird's embeddings is a few times faster.
 
 ### Reports
 

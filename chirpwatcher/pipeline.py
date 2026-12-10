@@ -1,7 +1,6 @@
 """Discovery + processing of recordings (tiers 0-2)."""
 from __future__ import annotations
 
-import datetime as dt
 import os
 import time
 from pathlib import Path
@@ -279,13 +278,7 @@ class Processor:
     def _write_embeddings(self):
         if not self._emb_buf:
             return
-        d = self.cfg.output_dir / "embeddings"
-        from chirpwatcher import guard
-        guard.refuse(d, self.cfg)
-        d.mkdir(parents=True, exist_ok=True)
-        paths = np.concatenate([[p] * len(s) for p, s, _ in self._emb_buf])
-        starts = np.concatenate([s for _, s, _ in self._emb_buf])
-        emb = np.concatenate([e for _, _, e in self._emb_buf])
-        name = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".npz"
-        np.savez_compressed(d / name, path=paths, start=starts, embedding=emb, model=self.scorer.tag)
+        from chirpwatcher.embstore import open_embeddings
+        with open_embeddings(self.cfg.output_dir) as db:
+            db.put(self._emb_buf, self.scorer.tag)
         self._emb_buf = []
