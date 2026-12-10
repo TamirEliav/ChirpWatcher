@@ -417,6 +417,9 @@ SPEC_CSS = """
 #cwmodal .selk.bad { background:rgba(209,73,91,.12); }
 #cwmodal .selk.on { outline:2px solid #1e88e5; outline-offset:1px; }
 #cwspec .msg { color:#d1495b; }
+.cwplay { font-size:10px; line-height:1; padding:1px 4px; cursor:pointer; border:1px solid var(--line);
+          border-radius:3px; background:var(--card); color:var(--fg); }
+.cwplay:hover { border-color:#1e88e5; color:#1e88e5; }
 #cwspec { position:sticky; top:0; z-index:10; }
 #cwspec .cwchip { display:inline-flex; align-items:center; border:1px solid var(--line); border-radius:10px;
                   padding:0 1px 0 8px; margin-right:4px; font-weight:600; }
@@ -439,6 +442,7 @@ SPEC_JS = r"""
   // ---- the page's recordings list (reports/recordings.js, loaded when first needed)
   let files = null, hasArc = false;
   const loadList = () => files || (files = new Promise((ok, bad) => {
+    const inline = !!window.CW_FILES;  // a day page carries its own list
     const s = document.createElement('script');
     s.src = 'recordings.js';
     s.onload = () => {
@@ -455,7 +459,7 @@ SPEC_JS = r"""
           roots: d.roots.map(r => r.split('/').filter(x => x && !/:$/.test(x)))});
     };
     s.onerror = () => bad(new Error('recordings.js is missing; rebuild the report'));
-    document.head.appendChild(s);
+    if (inline) s.onload(); else document.head.appendChild(s);
   }));
   const enc = p => p.split('/').map(encodeURIComponent).join('/');
   // Where the recording was when it was analysed, as a URL this page can use.
@@ -1905,6 +1909,18 @@ SPEC_JS = r"""
     rate: () => rate,
   };
 
+  // [data-cwopen]: a button that opens that recording in the player (spectrograms switched on first)
+  document.addEventListener('click', async e => {
+    const b = e.target.closest && e.target.closest('[data-cwopen]');
+    if (!b) return;
+    e.preventDefault();
+    if (!on) {
+      if (!cb.checked) { cb.checked = true; cb.dispatchEvent(new Event('change')); }
+      for (let k = 0; k < 100 && !on && cb.checked; k++) await new Promise(r => setTimeout(r, 100));
+      if (!on) return;
+    }
+    backTo = null; open(norm(+b.dataset.cwopen));
+  });
   function hook() {
     document.querySelectorAll('.js-plotly-plot').forEach(gd => {
       if (gd._cw || !gd.on) return;
@@ -2123,6 +2139,11 @@ def daily_page(df_day: pd.DataFrame, bouts_day: pd.DataFrame, day: dt.date, days
     song = df_day[df_day["status"] == "song"]
     shift = int(cfg["report"]["day_start_hour"])
 
+    # this day's recordings, numbered for its plots, examples and table (the page's own list)
+    a = df_day[df_day["t2_done"] == 1]
+    files_js, fidx = inline_recordings(reports_dir, sorted(set(a["path"]) | set(bouts_day["path"])),
+                                       cfg["watch"]["roots"])
+
     i = days.index(day)
     prev_l = f'<a href="{days[i - 1]}.html">&larr; {days[i - 1]}</a>' if i > 0 else ""
     next_l = f'<a href="{days[i + 1]}.html">{days[i + 1]} &rarr;</a>' if i + 1 < len(days) else ""
@@ -2146,6 +2167,7 @@ def daily_page(df_day: pd.DataFrame, bouts_day: pd.DataFrame, day: dt.date, days
         ("analysed up to / pending", f"{latest:%H:%M} / {pending:,}" if pd.notna(latest) else f"- / {pending:,}"),
     ]))
     parts.append("<h2>Per source</h2>" + _summary_table(df_day))
+    parts.append(files_js + SPEC_BAR.format(where="the score plot"))
 
     # Activity through the day: files by status, song time and bouts; bin size from the buttons.
     t0 = pd.Timestamp(day) + pd.Timedelta(hours=shift)
@@ -2169,19 +2191,25 @@ def daily_page(df_day: pd.DataFrame, bouts_day: pd.DataFrame, day: dt.date, days
     fig.update_yaxes(rangemode="tozero")
     parts.append(_fig_html(fig, top=95))
 
-    # Every analysed file: time of day vs. max song score.
-    a = df_day[df_day["t2_done"] == 1]
+    # Every analysed file: time of day vs. max song score; and every song bout (its spectrogram and
+    # player from either; the bouts also frame the bouts in the player).
     fig = go.Figure()
     for src in sources:
         d = a[a["source"].astype(str) == src]
         fig.add_scattergl(x=d["rec_time"], y=d["song_score_max"], mode="markers", name=src,
-                          marker=dict(size=5, opacity=0.6),
+                          marker=dict(size=5, opacity=0.6), customdata=_ids(d, False, fidx),
                           text=[Path(p).name for p in d["path"]],
                           hovertemplate="%{text}<br>%{x|%H:%M:%S}<br>score %{y:.2f}<extra></extra>")
+    if len(bouts_day):
+        fig.add_scattergl(x=bouts_day["time"], y=bouts_day["score"], mode="markers", name="song bouts",
+                          marker=dict(size=6, opacity=0.6, color=SONG_C, symbol="diamond", line=dict(width=0)),
+                          customdata=_ids(bouts_day, True, fidx),
+                          text=[f"{du:.1f} s bout" for du in bouts_day["dur"]],
+                          hovertemplate="%{x|%H:%M:%S} · score %{y:.2f} · %{text}<extra></extra>")
     thr = _threshold(cfg, df_day)
     fig.add_hline(y=thr, line_dash="dot", annotation_text=f"threshold {thr}")
-    fig.update_layout(title="Max song score per file", height=320, yaxis=dict(range=[-0.02, 1.02], title="score"),
-                      xaxis=_tod_axis(t0))
+    fig.update_layout(title="Max song score per file, and song bouts", height=360,
+                      yaxis=dict(range=[-0.02, 1.02], title="score"), xaxis=_tod_axis(t0))
     parts.append(_fig_html(fig))
 
     # Song examples spread over the day.
@@ -2189,13 +2217,20 @@ def daily_page(df_day: pd.DataFrame, bouts_day: pd.DataFrame, day: dt.date, days
     if len(ex):
         parts.append("<h2>Song examples</h2>"
                      '<p class="note">The best-scoring bout from each part of the day. ' + EXAMPLES_NOTE
-                     + "</p>" + gallery(ex, reports_dir, all_bouts=bouts_day))
+                     + "</p>" + gallery(ex, reports_dir, all_bouts=bouts_day, file_index=fidx))
 
     # Top song files.
     top = song.sort_values(["song_time", "song_score_max"], ascending=False).head(int(cfg["report"]["top_n_files"]))
     if len(top):
+        from chirpwatcher import archives
+
+        def name(p):  # play button (spectrogram and player in the page), and a link unless inside an archive
+            btn = (f'<button type="button" class="cwplay" data-cwopen="{fidx[p]}" title="open its spectrogram and '
+                   f'player">&#9654;</button> ' if p in fidx else "")
+            n = html.escape(Path(p).name)
+            return btn + (n if archives.split(p) is not None else f'<a href="{Path(p).as_uri()}">{n}</a>')
         rows = "".join(
-            f'<tr><td class="l"><a href="{Path(p).as_uri()}">{html.escape(Path(p).name)}</a></td>'
+            f'<tr><td class="l">{name(p)}</td>'
             f'<td class="l">{html.escape(str(s))}</td><td>{t:%H:%M:%S}</td><td>{dur:.1f}</td>'
             f"<td>{st:.1f}</td><td>{nb}</td><td>{sc:.2f}</td><td>{nw}/{nt}</td></tr>"
             for p, s, t, dur, st, nb, sc, nw, nt in zip(
@@ -2645,6 +2680,20 @@ def write_recordings(reports_dir: Path, paths, roots) -> dict:
     whose port and token it holds) or from a folder the user picks (wherever the data is now).
     Front-coded (shared prefix length + rest), because neighbouring names share most characters.
     Returns path -> number used by the plots."""
+    data, idx = recordings_data(reports_dir, paths, roots)
+    (reports_dir / "recordings.js").write_text("window.CW_FILES = " + json.dumps(data) + ";\n", encoding="utf-8")
+    return idx
+
+
+def inline_recordings(reports_dir: Path, paths, roots) -> tuple[str, dict]:
+    """The recordings list inside a page (a day page: written on its own, so its numbers must not
+    depend on the overview's list). Returns (script tag, path -> number)."""
+    data, idx = recordings_data(reports_dir, paths, roots)
+    return "<script>window.CW_FILES = " + json.dumps(data).replace("</", "<\\/") + ";</script>", idx
+
+
+def recordings_data(reports_dir: Path, paths, roots) -> tuple[dict, dict]:
+    """The recordings list (see write_recordings) and path -> number."""
     rp = [Path(r) for r in roots]
     entries = []
     for path in paths:
@@ -2671,8 +2720,7 @@ def write_recordings(reports_dir: Path, paths, roots) -> dict:
     from chirpwatcher import recserve
     data = {"roots": [r.as_posix() for r in rp], "rel_roots": rel_roots, "data": "\n".join(lines),
             "serve": recserve.settings()}  # ChirpWatcher's recordings server on this computer
-    (reports_dir / "recordings.js").write_text("window.CW_FILES = " + json.dumps(data) + ";\n", encoding="utf-8")
-    return {path: i for i, (_, path) in enumerate(entries)}
+    return data, {path: i for i, (_, path) in enumerate(entries)}
 
 
 def _ms(ts: pd.Series) -> np.ndarray:

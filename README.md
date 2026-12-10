@@ -368,8 +368,10 @@ the same by hand).
   under the map shows one day's windows in red over the earlier days in grey (later days
   hidden); ▶ play steps through the days, so the song island can be seen forming.
 * **Per day** (`reports/YYYY-MM-DD.html`): song time, bouts and files through the day
-  (bin size buttons), max song score per file, eight spectrogram examples spread over the
-  day, and the files with the most song.
+  (bin size buttons), max song score per file with the day's song bouts, eight spectrogram
+  examples spread over the day, and the files with the most song (▶ opens one in the player).
+  "Show spectrograms" works here as in the overview: point at a dot of the score plot for its
+  spectrogram, click it to open the player.
 
 **Finding your way in the overview.** The overview is grouped into sections (Day by day, Time of
 day, Every bout, Sound map, Song development, Song examples, Days). A **Contents** sidebar
@@ -396,9 +398,10 @@ A date set in the page only lives in that browser; set `ref_date` to make it per
 Each song example shows its whole file (scroll sideways): every song bout found in it is
 shaded red and the example bout is also framed.
 Play starts at the bout and a line follows the sound; click the spectrogram to play from
-that point. Images are cached in `reports/examples/`. The players link to the original WAV
-files (by a path relative to the reports folder), so they play only on a PC that has the
-recordings.
+that point; drag over it to play just that part. Images are cached in `reports/examples/`.
+The players link to the original WAV files (by a path relative to the reports folder); a
+recording inside a `.7z` / `.zip` archive (or one the link does not reach) is read the way
+"Show spectrograms" reads it.
 
 **Spectrogram of any dot.** "Show spectrograms" above the raster (on by default; untick it to turn the pop-ups off):
 with the pointer on a dot of the raster, the song score plot or the sound map, a pop-up shows that bout's

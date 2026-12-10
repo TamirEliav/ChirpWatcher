@@ -64,6 +64,7 @@ def test_reports_with_bouts_and_examples(tmp_path):
     out = write_reports(cfg, store)
     day = (out / "2026-07-16.html").read_text(encoding="utf-8")
     assert "Song examples" in day and "song bouts" in day
+    assert 'id="cwspec"' in day and "window.CW_FILES = " in day and 'data-cwopen="0"' in day and 'data-fi="0"' in day
     assert len(list((out / "examples").glob("*.png"))) == 1
     idx = (out / "index.html").read_text(encoding="utf-8")
     assert "histogram2d" in idx and "one dot per bout" in idx and "one per day" in idx
