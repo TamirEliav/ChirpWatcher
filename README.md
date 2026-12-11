@@ -411,10 +411,39 @@ twenty. So the reports count three things:
 * **song time**: the summed length of the bouts, so it measures how much the bird sang,
   not how many 5 s windows or files contained song.
 
+**Bout edges by sound content** (`song.refine_edges`, on by default). The cut above uses
+loudness, so noise, wing flaps and calls next to the song end up inside the bout, a bout
+whose last 5 s window scored a little too low is cut at the window edge, and a call that
+shares a window with song can become a "bout" of its own. A second pass fixes the edges:
+
+1. Each sound event (a tier-1 run, millisecond edges) at a bout's edge is given to Perch
+   on its own: the 0.5 s around it in the middle of a 5 s input, the rest replaced by the
+   file's own quietest background. Its similarity to the bird's song reference says
+   whether that event is song. (Perch scores one such event as reliably as a whole
+   window; it does not depend on where in the window the sound is.)
+2. From each edge it walks inward, dropping events that are not song, up to the first song
+   event; then outward over events closer than the bout gap, adding those that are song.
+3. With `song.refine_keep_intro` (on), events just before the first song syllable that score
+   between non-song and song (introductory notes) stay in the bout. A bout with no song
+   event is removed.
+
+Only the edges are scored, about 4-5 Perch inputs per bout, while the audio is already
+read for the first pass. The thresholds are calibrated per bird from its own data (song:
+midway between the 95th percentile of sound events in recordings without song and the 5th
+percentile of events from the middle of song bouts; intro notes from that 95th percentile)
+and saved in `models/refine_calibration.json`; `song.refine_threshold` and
+`song.refine_intro_threshold` fix them instead. Until a new bird has enough song to
+calibrate (8 good bouts and 8 recordings without song), its bouts are first-pass only and
+are refined once it has. The event scores are kept (`event_scores` table) and each bout
+keeps its first-pass edges (`raw_onset`, `raw_offset`), so `chirpwatcher bouts` re-cuts
+without Perch for events already scored. Song files analysed before this existed, or with
+other settings, are refined by `chirpwatcher bouts`, or by the watcher a few hundred at a
+time when it has no new recordings to analyse.
+
 Bouts are found while a file is analysed and kept in the database (`bouts` table: file,
 onset, offset, score, and `cont` = 1 for the part of a bout that continues the previous
 recording's). After `rescore`/`rethreshold` they are re-cut automatically; after
-changing the `bout_*` settings run `chirpwatcher bouts`. The `join_files` settings need no
+changing the `bout_*` or `refine_*` settings run `chirpwatcher bouts`. The `join_files` settings need no
 re-cut: they take effect when the reports are next written. Databases made before bouts
 existed get them on the next `scan` or when the watcher starts (`bouts --missing` does
 the same by hand).
@@ -491,7 +520,7 @@ A date set in the page only lives in that browser; set `ref_date` to make it per
 
 Each song example shows its whole file (scroll sideways). Every song bout found in it has
 red edge lines on the spectrogram and a labelled red bar under it (solid for the example
-bout, pale for the others); what is not song bout is dimmed.
+bout, pale for the others).
 Play starts at the bout and a line follows the sound; click the spectrogram to play from
 that point; drag over it to play just that part. Images are cached in `reports/examples/`.
 The players link to the original WAV files (by a path relative to the reports folder); a

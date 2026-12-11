@@ -102,6 +102,7 @@ class Processor:
         self._ref_sig: str | None = None
         self.perch_enabled = bool(cfg["perch"]["enabled"])
         self._emb_buf: list[tuple[str, np.ndarray, np.ndarray]] = []
+        self._refiner = None  # refine.Refiner, while the scorer stays the same
 
     def _ensure_model(self):
         # Reference clips added or removed (e.g. to the species library) take effect without a restart.
@@ -114,6 +115,7 @@ class Processor:
                 print(f"[song] {self.cfg.bird + ': ' if self.cfg.bird else ''}reference songs changed: "
                       "re-reading them (re-score to apply them to earlier files)")
                 self.scorer = None
+                self._refiner = None
                 self._ref_sig = sig
         if self.scorer is None and self.model is not None:
             from chirpwatcher.song import SongScorer
@@ -140,6 +142,7 @@ class Processor:
         todo = self.store.pending(self.perch_enabled, limit)
         stats = {"files": 0, "t1": 0, "t2": 0, "skipped": 0, "errors": 0, "windows": 0, "seconds": 0.0}
         if not todo:
+            self._refine_rest(should_stop, progress)
             return stats
         if self.perch_enabled:
             if self.model is None and on_file:
@@ -158,14 +161,14 @@ class Processor:
             try:
                 x, sr = audio.load_mono(path, self.cfg["perch"]["channel"])
                 t1 = features.compute(x, sr, self.cfg["tier1"])
-                wins = starts = None
+                wins = starts = x32 = None
                 if self.perch_enabled and not t2_done and t1.sound_sec >= gate:
                     from chirpwatcher.perch import SAMPLE_RATE, frame
-                    wins, starts = frame(audio.resample(x, sr, SAMPLE_RATE), self.cfg["perch"]["window_seconds"],
-                                         self.cfg["perch"]["hop_seconds"])
-                return t1, wins, starts, None
+                    x32 = audio.resample(x, sr, SAMPLE_RATE).astype(np.float32)
+                    wins, starts = frame(x32, self.cfg["perch"]["window_seconds"], self.cfg["perch"]["hop_seconds"])
+                return t1, wins, starts, x32, None
             except Exception as err:
-                return None, None, None, err
+                return None, None, None, None, err
 
         from collections import deque
         from concurrent.futures import ThreadPoolExecutor
@@ -182,7 +185,7 @@ class Processor:
                     break
                 if on_file:
                     on_file(i, len(todo), path)
-                t1, wins, starts, err = ahead.popleft().result()
+                t1, wins, starts, x32, err = ahead.popleft().result()
                 try:
                     if err is not None:
                         raise err
@@ -197,7 +200,8 @@ class Processor:
                                                       "vocal_score_max": 0.0, "vocal_windows": 0}, [], [])
                             stats["skipped"] += 1
                         else:
-                            queue.append({"path": path, "source": source, "t1": t1, "wins": wins, "starts": starts})
+                            queue.append({"path": path, "source": source, "t1": t1, "wins": wins, "starts": starts,
+                                          "x32": x32})
                             n_queued_windows += len(wins)
                             if n_queued_windows >= bs * 4:
                                 stats["t2"] += self._flush(queue, stats)
@@ -224,8 +228,48 @@ class Processor:
         self.store.commit()
         from chirpwatcher import joins
         joins.link(self.cfg, self.store)  # bouts running into the next recording (back to back)
+        self._refine_rest(should_stop, progress)
         stats["seconds"] = time.time() - t_start
         return stats
+
+    # ---- bout edges (refine.py) -----------------------------------------------------------
+    def _refiner_ready(self):
+        """The Refiner, when its thresholds are known (calibrated, or fixed in the settings)."""
+        from chirpwatcher import refine
+        if not refine.enabled(self.cfg) or self.scorer is None:
+            return None
+        if self._refiner is None:
+            self._refiner = refine.Refiner(self.cfg, self.store, self.model, self.scorer)
+        return self._refiner if self._refiner.ready() else None
+
+    REFINE_PER_RUN = 300  # song files refined after a run (the rest in later runs: new files first)
+
+    def _refine_rest(self, should_stop=None, progress: bool = True):
+        """Refine song files whose bouts are first-pass only or from other settings: a new bird
+        once it can be calibrated, older results after an update or a change of settings."""
+        from chirpwatcher import refine
+        if not refine.enabled(self.cfg):
+            return
+        if self.model is None:
+            # Perch is loaded only for song files never refined; files refined with older settings
+            # are caught up the next time Perch is loaded anyway (new recordings, `chirpwatcher bouts`).
+            if not self.store.con.execute("SELECT 1 FROM files WHERE t2_done = 1 AND COALESCE(is_song, 0) = 1 "
+                                          "AND error IS NULL AND refined IS NULL LIMIT 1").fetchone():
+                return
+            self._ensure_model()
+        ref = refine.Refiner(self.cfg, self.store, self.model, self.scorer)
+        if not ref.ready():
+            return  # not enough data to calibrate yet, and no thresholds in the settings
+        key = ref.cal["key"]
+        if not refine.outdated(self.store, key, limit=1):
+            return
+        r = refine.catch_up(self.cfg, self.store, self.model, self.scorer, should_stop, progress,
+                            max_files=self.REFINE_PER_RUN, refiner=ref)
+        if r["files"]:
+            self._refiner = ref
+            who = f"{self.cfg.bird}: " if self.cfg.bird else ""
+            print(f"[refine] {who}{r['files']:,} song files: {r['bouts']:,} bouts, {r['perch']:,} Perch inputs, "
+                  f"{r['seconds']:.0f}s" + (f" ({r['left']:,} files left for the next runs)" if r["left"] else ""))
 
     def _flush(self, queue: list[dict], stats: dict) -> int:
         allw = np.concatenate([q["wins"] for q in queue])
@@ -246,6 +290,7 @@ class Processor:
         vthr = float(self.cfg["song"]["vocal_threshold"])
         win_s = float(self.cfg["perch"]["window_seconds"])
         k = 0
+        results = []
         for q in queue:
             n = len(q["wins"])
             sc, vc = scores[k:k + n], vocal[k:k + n]
@@ -261,6 +306,7 @@ class Processor:
                     q["t1"], [r[1] for r in rows], [r[2] for r in rows], thr, win_s,
                     float(self.cfg["song"]["bout_gap_seconds"]), float(self.cfg["song"]["bout_min_seconds"]))
             n_song = int(np.nansum(sc >= thr)) if scored else None
+            results.append((q, bouts))
             self.store.save_t2(q["path"], {
                 "t2_skipped": 0, "t2_model": self.scorer.tag, "n_windows": n,
                 "song_score_max": float(np.nanmax(sc)) if scored else None,
@@ -273,6 +319,16 @@ class Processor:
             if self.cfg["perch"]["store_embeddings"]:
                 self._emb_buf.append((q["path"], q["starts"], emb[k:k + n].astype(np.float16)))
             k += n
+        # Bout edges by what the sound is, while the audio is still here (refine.py). Until the bird
+        # can be calibrated the first-pass bouts stay, and _refine_rest refines them later.
+        ref = self._refiner_ready()
+        song = [(q, b) for q, b in results if b]
+        if ref is not None and song:
+            files = [{"path": q["path"], "source": q["source"], "t1": q["t1"], "x32": q["x32"], "bouts": b} for q, b in song]
+            for path, b in ref.refine(files).items():
+                self.store.save_bouts(path, b, refined=ref.cal["key"])
+        for q in queue:
+            q["x32"] = None
         if sum(len(b[1]) for b in self._emb_buf) >= 5000:
             self._write_embeddings()
         return len(queue)

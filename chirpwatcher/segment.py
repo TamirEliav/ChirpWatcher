@@ -3,7 +3,8 @@
 New files get their bouts while they are processed. This recomputes them for
 files analysed before bouts existed, and after the threshold or reference
 changed (rethreshold / rescore). Only files with at least one song window need
-their audio re-read (tier 1 only, no Perch), so it is quick.
+their audio re-read. With bout-edge refinement on (refine.py) Perch scores the
+sound events at the bouts' edges; scores already in the database are reused.
 """
 from __future__ import annotations
 
@@ -23,7 +24,8 @@ def effective_threshold(cfg, store) -> float:
 
 
 def resegment(cfg, store, only_missing: bool = False, threshold: float | None = None,
-              progress: bool = True) -> dict:
+              progress: bool = True, refiner=None) -> dict:
+    """refiner: a refine.Refiner to set the bout edges by what the sound is (None: first pass only)."""
     thr = effective_threshold(cfg, store) if threshold is None else float(threshold)
     con = store.con
     missing = " AND song_bouts IS NULL" if only_missing else ""
@@ -40,6 +42,19 @@ def resegment(cfg, store, only_missing: bool = False, threshold: float | None = 
     win_s = float(cfg["perch"]["window_seconds"])
     gap, mn = float(cfg["song"]["bout_gap_seconds"]), float(cfg["song"]["bout_min_seconds"])
     t0, n_bouts, errors = time.time(), 0, 0
+    refined = refiner is not None and refiner.ready()
+    sr32 = refiner.sr if refined else None
+    batch: list[dict] = []
+
+    def flush():
+        nonlocal n_bouts
+        res = refiner.refine(batch) if refined else {}
+        for f in batch:
+            b = res.get(f["path"], []) if refined else f["bouts"]
+            store.save_bouts(f["path"], b, refined=refiner.cal["key"] if refined else None)
+            n_bouts += len(b)
+        batch.clear()
+
     for i, path in enumerate(todo):
         w = con.execute("SELECT start, score FROM windows WHERE path=? ORDER BY idx", (path,)).fetchall()
         try:
@@ -52,19 +67,27 @@ def resegment(cfg, store, only_missing: bool = False, threshold: float | None = 
             continue
         scores = [np.nan if s is None else float(s) for _, s in w]
         vocal, bouts = features.song_bouts(t1, [s for s, _ in w], scores, thr, win_s, gap, mn)
-        store.save_bouts(path, bouts)
         con.execute("UPDATE files SET song_sec=? WHERE path=?", (vocal, path))
-        n_bouts += len(bouts)
+        f = {"path": path, "t1": t1, "bouts": bouts}
+        if refined and bouts:
+            f["source"] = con.execute("SELECT source FROM files WHERE path=?", (path,)).fetchone()[0]
+            f["x32"] = audio.resample(x, sr, sr32).astype(np.float32)
+        batch.append(f)
+        if len(batch) >= 100:
+            flush()
         if (i + 1) % 500 == 0:
             con.commit()
             if progress:
-                print(f"  bouts: {i + 1}/{len(todo)} song files ({(i + 1) / (time.time() - t0):.0f}/s)", flush=True)
+                print(f"  bouts: {i + 1}/{len(todo)} song files ({(i + 1) / (time.time() - t0):.0f}/s)"
+                      + (f", {refiner.perch_inputs:,} Perch inputs" if refined else ""), flush=True)
+    flush()
     con.commit()
     from chirpwatcher import joins
     joins.link(cfg, store)
     joined = con.execute("SELECT COUNT(*) FROM bouts WHERE cont = 1").fetchone()[0]
     return {"threshold": thr, "song_files": len(todo), "bouts": n_bouts, "joined": joined, "empty": n_empty, "errors": errors,
-            "seconds": time.time() - t0}
+            "seconds": time.time() - t0, "refined": refined, "perch": refiner.perch_inputs if refined else 0,
+            "refine_thr": refiner.cal["thr"] if refined else None, "refine_lo": refiner.cal["lo"] if refined else None}
 
 
 def missing_bouts(store) -> int:

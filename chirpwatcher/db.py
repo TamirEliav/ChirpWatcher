@@ -65,6 +65,16 @@ CREATE TABLE IF NOT EXISTS bouts (
     score   REAL,
     PRIMARY KEY (path, idx)
 );
+
+-- Perch scores of single sound events, masked (refine.py): kept so bouts can be re-cut without Perch.
+CREATE TABLE IF NOT EXISTS event_scores (
+    path    TEXT,
+    s       REAL,               -- event start / end (s from file start, 4 decimals)
+    e       REAL,
+    score   REAL,
+    key     TEXT,               -- refine.score_key: model, reference, masking
+    PRIMARY KEY (path, s, e, key)
+);
 """
 
 # Columns added after the first release: (table, column, type).
@@ -75,6 +85,9 @@ MIGRATIONS = [
     ("files", "song_bouts", "INTEGER"),     # number of song bouts (renditions) in the file
     ("files", "song_bout_sec", "REAL"),     # summed bout durations = song time
     ("bouts", "cont", "INTEGER DEFAULT 0"), # 1 = continues the previous file's last bout (joins.py)
+    ("bouts", "raw_onset", "REAL"),         # the bout's edges from the first pass (before refine.py)
+    ("bouts", "raw_offset", "REAL"),
+    ("files", "refined", "TEXT"),           # refine.state_key of the file's bouts (NULL: first pass only)
 ]
 
 
@@ -133,6 +146,7 @@ class Store:
         self.con.executemany("DELETE FROM files WHERE path=?", [(p,) for p in paths])
         self.con.executemany("DELETE FROM windows WHERE path=?", [(p,) for p in paths])
         self.con.executemany("DELETE FROM bouts WHERE path=?", [(p,) for p in paths])
+        self.con.executemany("DELETE FROM event_scores WHERE path=?", [(p,) for p in paths])
         self.con.commit()
 
     # ---- processing ------------------------------------------------------
@@ -167,16 +181,28 @@ class Store:
                              [(path, *w) for w in windows])
         self.save_bouts(path, bouts)
 
-    def save_bouts(self, path: str, bouts: list[tuple[float, float, float]] | None):
-        """Replace a file's bouts; None leaves song_bouts unknown (NULL)."""
+    def save_bouts(self, path: str, bouts: list[tuple] | None, refined: str | None = None):
+        """Replace a file's bouts; None leaves song_bouts unknown (NULL). A bout is (onset, offset,
+        score) from the first pass, or (onset, offset, score, raw_onset, raw_offset) refined with
+        the settings `refined` (refine.state_key)."""
         self.con.execute("DELETE FROM bouts WHERE path=?", (path,))
         if bouts is None:
-            self.con.execute("UPDATE files SET song_bouts=NULL, song_bout_sec=NULL WHERE path=?", (path,))
+            self.con.execute("UPDATE files SET song_bouts=NULL, song_bout_sec=NULL, refined=NULL WHERE path=?", (path,))
             return
-        self.con.executemany("INSERT INTO bouts (path, idx, onset, offset, score) VALUES (?,?,?,?,?)",
-                             [(path, i, *b) for i, b in enumerate(bouts)])
-        self.con.execute("UPDATE files SET song_bouts=?, song_bout_sec=? WHERE path=?",
-                         (len(bouts), float(sum(b[1] - b[0] for b in bouts)), path))
+        rows = [(path, i, b[0], b[1], b[2], *(b[3:5] if len(b) >= 5 else (b[0], b[1]))) for i, b in enumerate(bouts)]
+        self.con.executemany("INSERT INTO bouts (path, idx, onset, offset, score, raw_onset, raw_offset) "
+                             "VALUES (?,?,?,?,?,?,?)", rows)
+        self.con.execute("UPDATE files SET song_bouts=?, song_bout_sec=?, refined=? WHERE path=?",
+                         (len(bouts), float(sum(b[1] - b[0] for b in bouts)), refined, path))
+        if refined is not None:  # the day's pages show the new bouts (watcher: days updated since)
+            self.con.execute("UPDATE files SET updated_at=datetime('now','localtime') WHERE path=?", (path,))
+
+    def event_scores(self, path: str, key: str) -> dict:
+        return {(s, e): v for s, e, v in self.con.execute(
+            "SELECT s, e, score FROM event_scores WHERE path=? AND key=?", (path, key))}
+
+    def save_event_scores(self, rows: list[tuple[str, float, float, float, str]]):
+        self.con.executemany("INSERT OR REPLACE INTO event_scores (path, s, e, score, key) VALUES (?,?,?,?,?)", rows)
 
     def set_error(self, path: str, msg: str):
         self.con.execute("UPDATE files SET error=? WHERE path=?", (msg[:500], path))
@@ -186,18 +212,20 @@ class Store:
         for p in paths:
             self.con.execute("UPDATE files SET t2_done=0, t2_skipped=0, t2_model=NULL, n_windows=NULL, "
                              "song_score_max=NULL, song_windows=NULL, song_sec=NULL, is_song=NULL, "
-                             "vocal_score_max=NULL, vocal_windows=NULL, song_bouts=NULL, song_bout_sec=NULL "
+                             "vocal_score_max=NULL, vocal_windows=NULL, song_bouts=NULL, song_bout_sec=NULL, refined=NULL "
                              "WHERE path=?", (p,))
             self.con.execute("DELETE FROM windows WHERE path=?", (p,))
             self.con.execute("DELETE FROM bouts WHERE path=?", (p,))
+            self.con.execute("DELETE FROM event_scores WHERE path=?", (p,))
         self.con.commit()
 
     def reset_t2(self):
         self.con.execute("UPDATE files SET t2_done=0, t2_skipped=0, t2_model=NULL, n_windows=NULL, "
                          "song_score_max=NULL, song_windows=NULL, song_sec=NULL, is_song=NULL, "
-                         "vocal_score_max=NULL, vocal_windows=NULL, song_bouts=NULL, song_bout_sec=NULL")
+                         "vocal_score_max=NULL, vocal_windows=NULL, song_bouts=NULL, song_bout_sec=NULL, refined=NULL")
         self.con.execute("DELETE FROM windows")
         self.con.execute("DELETE FROM bouts")
+        self.con.execute("DELETE FROM event_scores")
         self.con.commit()
 
     def rethreshold(self, threshold: float) -> int:

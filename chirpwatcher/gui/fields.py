@@ -63,6 +63,16 @@ SECTIONS = [
         ("song.join_files_max_gap_seconds", "Back-to-back recordings: at most apart (s)", "float",
          (0.0, 5.0, 0.05), "Two recordings are back to back when the second starts within this of the end of "
          "the first. The silence across the boundary must still be shorter than the bout join above."),
+        ("song.refine_edges", "Refine bout edges by sound content", "bool", None,
+         "Perch listens to the single sound events at each bout's edges: noise and calls are cut off, song "
+         "cut at a 5 s window edge is added, and a 'bout' without song is removed. About 4-5 extra Perch "
+         "inputs per bout. Re-cut earlier files with `chirpwatcher bouts`."),
+        ("song.refine_keep_intro", "Keep introductory notes", "bool", None,
+         "Notes just before the first song syllable that score between noise and song stay in the bout."),
+        ("song.refine_threshold", "Edge event: song from score", "optfloat", (0.0, 1.0, 0.01, 0.25),
+         "Unchecked: calibrated from the bird's own data (midway between non-song and song events)."),
+        ("song.refine_intro_threshold", "Edge event: intro note from score", "optfloat", (0.0, 1.0, 0.01, 0.15),
+         "Unchecked: calibrated (the score 95% of non-song events stay below)."),
     ]),
     ("Performance", False, [
         ("resources.max_threads", "CPU threads", "int", (1, CPU),

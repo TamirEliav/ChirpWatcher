@@ -82,6 +82,13 @@ song:
                                # 60 s files) is one bout, not one per file
   join_files_max_gap_seconds: 0.1  # files count as back to back when the next starts within this of the
                                # end of the previous (same bird/source)
+  refine_edges: true           # set each bout's edges by what the sound is, not only by how loud it is:
+                               # Perch hears the sound events at the edges one at a time; noise and calls
+                               # are cut off, song cut at a 5 s window edge is added, a "bout" with no song
+                               # is removed (`chirpwatcher bouts` re-cuts after a change)
+  refine_keep_intro: true      # introductory notes just before the first song syllable stay in the bout
+  refine_threshold: null       # event score that counts as song; null = calibrated from the bird's own data
+  refine_intro_threshold: null # event score from which a note before the song is an intro note; null = calibrated
   zero_shot_logit_offset: 0.0
 
 report:

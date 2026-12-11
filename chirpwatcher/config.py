@@ -77,6 +77,10 @@ DEFAULTS: dict[str, Any] = {
         "bout_min_seconds": 0.3,     # shorter bouts are dropped
         "join_files": True,          # a bout running into the next recording (back to back) is one bout
         "join_files_max_gap_seconds": 0.1,  # "back to back": the next file starts within this of the end
+        "refine_edges": True,        # bout edges set by what the sound is: Perch on single sound events (refine.py)
+        "refine_keep_intro": True,   # introductory notes just before the song stay in the bout
+        "refine_threshold": None,    # an event is song when its score >= this (None = calibrated per bird)
+        "refine_intro_threshold": None,  # ... an intro note when >= this (None = calibrated per bird)
     },
     "report": {
         "day_start_hour": 0,         # a "day" starts at this local hour

@@ -1524,25 +1524,21 @@ SPEC_JS = r"""
     if (syl) { a = Math.max(0, cd[4] - 0.5); b = Math.min(d, cd[5] + 0.5); }
     if (b - a > M) { a = Math.floor(Math.min(Math.max(0, (on + off) / 2 - M / 2), d - M)); b = Math.min(d, a + M); }
     const px = t => ((t - a) * pps).toFixed(0), w = Math.max(40, Math.round((b - a) * pps));
-    // Over the spectrogram: what is not song bout dimmed, and each bout's edges as lines (solid: the
+    // Over the spectrogram: each bout's edges as lines (solid: the
     // bout of what was clicked; dashed: the file's other bouts). Under it, the same as a lane of
     // labelled bars, and for a Perch window (a dot of the sound map) a lane of its own with the window.
     let over = '', lanes = '';
     if (!syl) {
       const mine = cd[3] === 1 ? x => x[1] > cd[1] && x[0] < cd[2] : cd[1] >= 0 ? x => Math.abs(x[0] - on) < 1e-3 : () => true;
-      const dim = (u, v) => `<div class="exdim" style="left:${px(u)}px;width:${((v - u) * pps).toFixed(0)}px"></div>`;
-      let t = a, bars = '';
+      let bars = '';
       bouts.forEach((x, j) => {
         if (x[1] <= a || x[0] >= b) return;
-        if (x[0] > t) over += dim(t, x[0]);
-        t = Math.max(t, x[1]);
         const cls = mine(x) ? '' : ' o', lo = Math.max(a, x[0]), hi = Math.min(b, x[1]);
         for (const e of x) if (e >= a && e <= b) over += `<div class="exe${cls}" style="left:${px(e)}px"></div>`;
         const name = (bouts.length > 1 ? `bout ${j + 1} of ${bouts.length}` : 'song bout') + ` &middot; ${(x[1] - x[0]).toFixed(1)} s`;
         bars += `<div class="exbar${cls}" style="left:${px(lo)}px;width:${Math.max(3, (hi - lo) * pps).toFixed(0)}px" ` +
           `title="song ${name}: ${x[0].toFixed(2)}&ndash;${x[1].toFixed(2)} s"><span>${name}</span></div>`;
       });
-      if (t < b) over += dim(t, b);
       over += (au.parts || []).slice(1).filter(p => p.at > a && p.at < b)  // where one recording ends and the next starts
         .map(p => `<div class="exj" style="left:${px(p.at)}px"><span>${esc(p.name)} &rarr;</span></div>`).join('');
       lanes = `<div class="exlane">${bars}</div>`;
@@ -2196,7 +2192,7 @@ def _zero_shot_note(model_tags: str) -> str:
 
 EXAMPLES_NOTE = ("Each row is the whole file (0&ndash;12 kHz; scroll sideways). Every song bout found in it is "
                  "marked: red edge lines on the spectrogram and a labelled red bar under it (solid for the example bout, "
-                 "pale for the others); what is not song bout is dimmed. "
+                 "pale for the others). "
                  "Play starts at the bout and a blue line follows the sound; click the spectrogram to play "
                  "from that point, or drag over it to play just that part (space plays it again). Sound and file links need the recordings on this computer.")
 

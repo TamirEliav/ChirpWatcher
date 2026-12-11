@@ -66,6 +66,7 @@ class BirdRun:
         self.error: str | None = None
         self.since = _db_now(self.store)
         self.last_day = self.last_overview = time.time()
+        self.last_refine = 0.0
         self.info: dict = {"state": "starting"}
         self.totals = {"files": 0, "errors": 0, "windows": 0, "busy_seconds": 0.0}
 
@@ -195,7 +196,12 @@ class Watcher:
         finally:
             runtime.release_bird(r.dir)
 
+    REFINE_IDLE_MINUTES = 10
+
     def process(self, r: BirdRun) -> int:
+        if not r.error and not r.pending and time.time() - r.last_refine >= self.REFINE_IDLE_MINUTES * 60:
+            r.last_refine = time.time()
+            self.refine(r)
         if r.error or not r.pending or not self._hold(r):
             return 0
         stop = lambda: runtime.stop_requested(self.out)  # noqa: E731
@@ -226,6 +232,21 @@ class Watcher:
                 raise
             self._fail(r, err)
             return 0
+        finally:
+            runtime.release_bird(r.dir)
+
+    def refine(self, r: BirdRun):
+        """Bout edges of earlier song files (refine.py), between recordings: a few hundred at a time."""
+        from chirpwatcher import refine
+        if not refine.enabled(r.cfg) or not self._hold(r):
+            return
+        try:
+            r.proc._refine_rest(should_stop=lambda: runtime.stop_requested(self.out), progress=False)
+            self.reports(r, catch_up=True)
+        except BaseException as err:
+            if isinstance(err, KeyboardInterrupt):
+                raise
+            print(f"[watch] {r.name}: refining bout edges failed: {type(err).__name__}: {err}")
         finally:
             runtime.release_bird(r.dir)
 

@@ -205,14 +205,33 @@ def cmd_starter(args):
     print("Listen to the clips, delete the ones that are not song, then follow README.txt in each folder.")
 
 
+def _refiner(cfg, store):
+    """A refine.Refiner with Perch loaded, or None (refinement off, or no song reference)."""
+    from chirpwatcher import refine
+    if not refine.enabled(cfg):
+        return None
+    from chirpwatcher.perch import shared_model
+    from chirpwatcher.song import SongScorer
+    model = shared_model(cfg["perch"]["model"], cfg["resources"]["device"], cfg["resources"].get("wsl"))
+    try:
+        scorer = SongScorer(cfg, model)
+    except SystemExit as e:
+        print(f"[refine] {_who(cfg)}bout edges not refined: {e}")
+        return None
+    return refine.Refiner(cfg, store, model, scorer)
+
+
 def _bouts(cfg, store, only_missing: bool = False, threshold=None):
     from chirpwatcher.segment import missing_bouts, resegment
     if only_missing and not missing_bouts(store):
         return
-    r = resegment(cfg, store, only_missing=only_missing, threshold=threshold)
+    r = resegment(cfg, store, only_missing=only_missing, threshold=threshold, refiner=_refiner(cfg, store))
     print(f"[bouts] {_who(cfg)}{r['bouts']:,} song bouts in {r['song_files']:,} song files "
           f"(threshold {r['threshold']}) in {r['seconds']:.0f}s" + (f"; {r['errors']} unreadable" if r["errors"] else "")
-          + (f"; {r['joined']:,} run on into the next recording and count once" if r.get("joined") else ""))
+          + (f"; {r['joined']:,} run on into the next recording and count once" if r.get("joined") else "")
+          + (f"; edges refined (song >= {r['refine_thr']:.3f}"
+             + (f", intro notes from {r['refine_lo']:.3f}" if r["refine_lo"] is not None else "")
+             + f", {r['perch']:,} Perch inputs)" if r.get("refined") else ""))
 
 
 def cmd_bouts(args):

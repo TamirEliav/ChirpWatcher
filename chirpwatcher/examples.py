@@ -124,17 +124,14 @@ def _ruler(a: float, b: float) -> str:
 
 def bout_marks(bouts, chosen, a: float, b: float, pps: float) -> tuple[str, str]:
     """The song bouts of a spectrogram from a to b s (the same marks as the report player draws):
-    over it, what is not a bout dimmed and each bout's edges as lines (solid for the chosen bout,
+    over it, each bout's edges as lines (solid for the chosen bout,
     dashed for the others); under it, a lane with a bar per bout, labelled. Returns (over, lane)."""
     bouts = sorted((float(on), float(off)) for on, off in bouts)
     x = lambda t: (t - a) * pps
-    over, bars, t, n = [], [], a, len(bouts)
+    over, bars, n = [], [], len(bouts)
     for k, (on, off) in enumerate(bouts, 1):
         if off <= a or on >= b:
             continue
-        if on > t:
-            over.append(f'<div class="exdim" style="left:{x(t):.0f}px;width:{x(on) - x(t):.0f}px"></div>')
-        t = max(t, off)
         me = chosen(on, off)
         cls = "" if me else " o"
         over += [f'<div class="exe{cls}" style="left:{x(e):.0f}px"></div>' for e in (on, off) if a <= e <= b]
@@ -142,8 +139,6 @@ def bout_marks(bouts, chosen, a: float, b: float, pps: float) -> tuple[str, str]
         name = (f"bout {k} of {n}" if n > 1 else "song bout") + f" &middot; {off - on:.1f} s"
         bars.append(f'<div class="exbar{cls}" style="left:{x(lo):.0f}px;width:{max(3.0, x(hi) - x(lo)):.0f}px" '
                     f'title="song {name}: {on:.2f}&ndash;{off:.2f} s"><span>{name}</span></div>')
-    if t < b:
-        over.append(f'<div class="exdim" style="left:{x(t):.0f}px;width:{x(b) - x(t):.0f}px"></div>')
     return "".join(over), f'<div class="exlane">{"".join(bars)}</div>'
 
 
@@ -204,7 +199,6 @@ GALLERY_CSS = """
 .exs { overflow-x:auto; overflow-y:hidden; border-radius:4px; }
 .exw { position:relative; cursor:pointer; }
 .exw img { display:block; background:#fff; }
-.exdim { position:absolute; top:0; height:%dpx; background:rgba(96,106,118,.30); pointer-events:none; }
 .exe { position:absolute; top:0; height:%dpx; width:0; margin-left:-1px; border-left:2px solid #c62839; pointer-events:none; }
 .exe.o { margin-left:0; border-left:1px dashed rgba(198,40,57,.75); }
 .exlane { position:relative; height:15px; margin-top:2px; }
@@ -228,7 +222,7 @@ GALLERY_CSS = """
        background-size:%dpx 4px; background-repeat:repeat-x; }
 .exr span { position:absolute; top:3px; transform:translateX(-50%%); }
 .ex audio { height:30px; width:100%%; max-width:520px; margin-top:4px; }
-""" % (HEIGHT, HEIGHT, HEIGHT, PX_PER_S)
+""" % (HEIGHT, HEIGHT, PX_PER_S)
 
 # Playhead: a line that follows the audio; click the spectrogram to play from that point.
 # The first play starts just before the bout. One example plays at a time.
