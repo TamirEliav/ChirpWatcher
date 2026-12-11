@@ -489,8 +489,9 @@ from, in order:
 
 A date set in the page only lives in that browser; set `ref_date` to make it permanent.
 
-Each song example shows its whole file (scroll sideways): every song bout found in it is
-shaded red and the example bout is also framed.
+Each song example shows its whole file (scroll sideways). Every song bout found in it has
+red edge lines on the spectrogram and a labelled red bar under it (solid for the example
+bout, pale for the others); what is not song bout is dimmed.
 Play starts at the bout and a line follows the sound; click the spectrogram to play from
 that point; drag over it to play just that part. Images are cached in `reports/examples/`.
 The players link to the original WAV files (by a path relative to the reports folder); a
@@ -500,7 +501,8 @@ recording inside a `.7z` / `.zip` archive (or one the link does not reach) is re
 **Spectrogram of any dot.** "Show spectrograms" above the raster (on by default; untick it to turn the pop-ups off):
 with the pointer on a dot of the raster, the song score plot or the sound map, a pop-up shows that bout's
 (or file's) spectrogram; click the dot to open the whole file with a player, the bouts
-shaded and a line following the sound (click the spectrogram to play from there; Esc
+marked the same way (the bout of the clicked dot solid, the file's other bouts pale; a dot of
+the sound map is a 5 s Perch window, shown in a lane of its own under the bouts) and a line following the sound (click the spectrogram to play from there; Esc
 closes). The page does this by itself, no extra program: it reads the WAV files it needs
 and draws them in the browser. Nothing is saved next to the reports except
 `recordings.js`, the list of plotted recordings (paths relative to the bird's recordings

@@ -122,10 +122,35 @@ def _ruler(a: float, b: float) -> str:
     return f'<div class="exr" style="background-position:{-(a % 1) * PX_PER_S:.0f}px 0">{labels}</div>'
 
 
+def bout_marks(bouts, chosen, a: float, b: float, pps: float) -> tuple[str, str]:
+    """The song bouts of a spectrogram from a to b s (the same marks as the report player draws):
+    over it, what is not a bout dimmed and each bout's edges as lines (solid for the chosen bout,
+    dashed for the others); under it, a lane with a bar per bout, labelled. Returns (over, lane)."""
+    bouts = sorted((float(on), float(off)) for on, off in bouts)
+    x = lambda t: (t - a) * pps
+    over, bars, t, n = [], [], a, len(bouts)
+    for k, (on, off) in enumerate(bouts, 1):
+        if off <= a or on >= b:
+            continue
+        if on > t:
+            over.append(f'<div class="exdim" style="left:{x(t):.0f}px;width:{x(on) - x(t):.0f}px"></div>')
+        t = max(t, off)
+        me = chosen(on, off)
+        cls = "" if me else " o"
+        over += [f'<div class="exe{cls}" style="left:{x(e):.0f}px"></div>' for e in (on, off) if a <= e <= b]
+        lo, hi = max(a, on), min(b, off)
+        name = (f"bout {k} of {n}" if n > 1 else "song bout") + f" &middot; {off - on:.1f} s"
+        bars.append(f'<div class="exbar{cls}" style="left:{x(lo):.0f}px;width:{max(3.0, x(hi) - x(lo)):.0f}px" '
+                    f'title="song {name}: {on:.2f}&ndash;{off:.2f} s"><span>{name}</span></div>')
+    if t < b:
+        over.append(f'<div class="exdim" style="left:{x(t):.0f}px;width:{x(b) - x(t):.0f}px"></div>')
+    return "".join(over), f'<div class="exlane">{"".join(bars)}</div>'
+
+
 def gallery(bouts: pd.DataFrame, reports_dir: Path, caption=None, all_bouts: pd.DataFrame | None = None,
             file_index: dict | None = None) -> str:
-    """One row per bout: spectrogram of its whole file with every bout of the file shaded (this one
-    framed) and a player whose position is shown as a moving line; click to play from there.
+    """One row per bout: spectrogram of its whole file with every bout of the file marked (this one
+    solid, see bout_marks) and a player whose position is shown as a moving line; click to play from there.
     `all_bouts` holds the files' other bouts (default: only the given ones). `file_index` (path -> number
     in the page's recordings list) lets the page play a recording from a folder the user picked."""
     from chirpwatcher import audio
@@ -150,15 +175,13 @@ def gallery(bouts: pd.DataFrame, reports_dir: Path, caption=None, all_bouts: pd.
                 else f'<a href="{href}">{html.escape(name)}</a>')
         head = caption(r) if caption else f"{r.time:%H:%M:%S}"   # caption() returns HTML
         w = int(round((b - a) * PX_PER_S))
-        x0, x1 = (float(r.onset) - a) * PX_PER_S, (float(r.offset) - a) * PX_PER_S
+        x0 = (float(r.onset) - a) * PX_PER_S
         fb = by_file.get(r.path)
         if fb is None or not len(fb):
             fb = pd.DataFrame({"onset": [float(r.onset)], "offset": [float(r.offset)]})
         k = int((fb["onset"] < float(r.onset) - 1e-6).sum()) + 1
-        marks = "".join(
-            f'<div class="exo" style="left:{(on - a) * PX_PER_S:.0f}px;width:{max(2.0, (off - on) * PX_PER_S):.0f}px"></div>'
-            for on, off in zip(fb["onset"].astype(float), fb["offset"].astype(float).clip(upper=b))
-            if off > a and on < b and abs(on - float(r.onset)) > 1e-6)
+        over, lane = bout_marks(list(zip(fb["onset"].astype(float), fb["offset"].astype(float))),
+                                lambda on, off: abs(on - float(r.onset)) <= 1e-6, a, b, PX_PER_S)
         which = f"bout {k} of {len(fb)}" if len(fb) > 1 else "the only bout"
         rows.append(
             f'<div class="ex" data-a="{a:.3f}" data-on="{float(r.onset):.3f}" data-pps="{PX_PER_S}"'
@@ -168,8 +191,7 @@ def gallery(bouts: pd.DataFrame, reports_dir: Path, caption=None, all_bouts: pd.
             f'<div class="exs"><div class="exw" style="width:{w}px">'
             f'<img src="examples/{png}" width="{w}" height="{HEIGHT}" alt="song spectrogram" loading="lazy" '
             f'title="0-{FMAX // 1000} kHz; click to play from here, drag to play a part (space: again)">'
-            f'{marks}<div class="exb" style="left:{x0:.0f}px;width:{max(2.0, x1 - x0):.0f}px"></div>'
-            f'<div class="exp" style="left:{x0:.0f}px"></div>{_ruler(a, b)}</div></div>'
+            f'{over}<div class="exp" style="left:{x0:.0f}px"></div>{lane}{_ruler(a, b)}</div></div>'
             f'<audio controls preload="none" src="{href}"></audio></div>')
     return '<div class="gallery">' + "".join(rows) + "</div>"
 
@@ -182,10 +204,16 @@ GALLERY_CSS = """
 .exs { overflow-x:auto; overflow-y:hidden; border-radius:4px; }
 .exw { position:relative; cursor:pointer; }
 .exw img { display:block; background:#fff; }
-.exb { position:absolute; top:0; height:%dpx; background:rgba(209,73,91,.10); border-top:3px solid rgba(209,73,91,.9);
-       border-left:2px solid rgba(209,73,91,.8); border-right:2px solid rgba(209,73,91,.8); pointer-events:none; }
-.exo { position:absolute; top:0; height:%dpx; background:rgba(209,73,91,.10); pointer-events:none;
-       border-top:3px solid rgba(209,73,91,.55); }
+.exdim { position:absolute; top:0; height:%dpx; background:rgba(96,106,118,.30); pointer-events:none; }
+.exe { position:absolute; top:0; height:%dpx; width:0; margin-left:-1px; border-left:2px solid #c62839; pointer-events:none; }
+.exe.o { margin-left:0; border-left:1px dashed rgba(198,40,57,.75); }
+.exlane { position:relative; height:15px; margin-top:2px; }
+.exbar, .exwin { position:absolute; top:0; height:14px; box-sizing:border-box; padding:0 4px; border-radius:2px;
+                 font-size:10px; line-height:14px; white-space:nowrap; overflow:clip; }
+.exbar span, .exwin span { position:sticky; left:2px; }  /* the label stays in view while the bar is */
+.exbar { background:#c62839; color:#fff; font-weight:600; }
+.exbar.o { background:rgba(217,72,91,.16); border:1px solid #d9485b; color:#d9485b; line-height:12px; font-weight:400; }
+.exwin { background:#f2b33d; color:#2b2000; font-weight:600; }
 .exj { position:absolute; top:0; bottom:16px; border-left:2px dashed rgba(60,60,60,.75); pointer-events:none; }
 .exj span { position:absolute; top:3px; left:4px; font-size:10px; white-space:nowrap; color:#333;
             background:rgba(255,255,255,.85); padding:0 3px; border-radius:3px; }

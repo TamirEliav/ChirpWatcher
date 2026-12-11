@@ -1420,7 +1420,10 @@ SPEC_JS = r"""
         `(${(cd[5] - cd[4]).toFixed(1)} s) &middot; ${aname(au)} (${au.dur.toFixed(0)} s)`;
     }
     const n = bouts.length, [a] = span(cd, bouts, au), k = bouts.findIndex(b => Math.abs(b[0] - a) < 1e-3);
-    const what = cd[3] === 1 ? `window ${cd[1].toFixed(1)}&ndash;${cd[2].toFixed(1)} s` + (n ? ` (${n} song bout${n === 1 ? '' : 's'} in the file)` : '')
+    const inw = bouts.filter(x => x[1] > cd[1] && x[0] < cd[2]), j = inw.length === 1 ? bouts.indexOf(inw[0]) : -1;
+    const what = cd[3] === 1 ? `Perch window ${cd[1].toFixed(1)}&ndash;${cd[2].toFixed(1)} s &middot; ` +
+      (j >= 0 ? `in ${n > 1 ? `bout ${j + 1} of ${n}` : 'the only bout'} (${(inw[0][1] - inw[0][0]).toFixed(1)} s at ${inw[0][0].toFixed(1)} s)`
+       : inw.length ? `in ${inw.length} bouts` : 'no song bout in it')
       : cd[1] >= 0 ? (n > 1 ? `bout ${k + 1} of ${n}` : 'the only bout') +
       ` (${(cd[2] - cd[1]).toFixed(1)} s at ${cd[1].toFixed(1)} s)` : `${n} song bout${n === 1 ? '' : 's'}`;
     return `${what} &middot; ${aname(au)} (${au.dur.toFixed(0)} s)` +
@@ -1521,14 +1524,35 @@ SPEC_JS = r"""
     if (syl) { a = Math.max(0, cd[4] - 0.5); b = Math.min(d, cd[5] + 0.5); }
     if (b - a > M) { a = Math.floor(Math.min(Math.max(0, (on + off) / 2 - M / 2), d - M)); b = Math.min(d, a + M); }
     const px = t => ((t - a) * pps).toFixed(0), w = Math.max(40, Math.round((b - a) * pps));
-    const marks = syl ? '' : bouts.filter(x => x[1] > a && x[0] < b && Math.abs(x[0] - on) > 1e-3)
-      .map(x => [Math.max(a, x[0]), Math.min(b, x[1])])
-      .map(x => `<div class="exo" style="left:${px(x[0])}px;width:${Math.max(2, (x[1] - x[0]) * pps).toFixed(0)}px"></div>`).join('')
-      + (au.parts || []).slice(1).filter(p => p.at > a && p.at < b)  // where one recording ends and the next starts
+    // Over the spectrogram: what is not song bout dimmed, and each bout's edges as lines (solid: the
+    // bout of what was clicked; dashed: the file's other bouts). Under it, the same as a lane of
+    // labelled bars, and for a Perch window (a dot of the sound map) a lane of its own with the window.
+    let over = '', lanes = '';
+    if (!syl) {
+      const mine = cd[3] === 1 ? x => x[1] > cd[1] && x[0] < cd[2] : cd[1] >= 0 ? x => Math.abs(x[0] - on) < 1e-3 : () => true;
+      const dim = (u, v) => `<div class="exdim" style="left:${px(u)}px;width:${((v - u) * pps).toFixed(0)}px"></div>`;
+      let t = a, bars = '';
+      bouts.forEach((x, j) => {
+        if (x[1] <= a || x[0] >= b) return;
+        if (x[0] > t) over += dim(t, x[0]);
+        t = Math.max(t, x[1]);
+        const cls = mine(x) ? '' : ' o', lo = Math.max(a, x[0]), hi = Math.min(b, x[1]);
+        for (const e of x) if (e >= a && e <= b) over += `<div class="exe${cls}" style="left:${px(e)}px"></div>`;
+        const name = (bouts.length > 1 ? `bout ${j + 1} of ${bouts.length}` : 'song bout') + ` &middot; ${(x[1] - x[0]).toFixed(1)} s`;
+        bars += `<div class="exbar${cls}" style="left:${px(lo)}px;width:${Math.max(3, (hi - lo) * pps).toFixed(0)}px" ` +
+          `title="song ${name}: ${x[0].toFixed(2)}&ndash;${x[1].toFixed(2)} s"><span>${name}</span></div>`;
+      });
+      if (t < b) over += dim(t, b);
+      over += (au.parts || []).slice(1).filter(p => p.at > a && p.at < b)  // where one recording ends and the next starts
         .map(p => `<div class="exj" style="left:${px(p.at)}px"><span>${esc(p.name)} &rarr;</span></div>`).join('');
-    const fa = Math.max(a, on), fz = Math.min(b, off);
-    const frame = !syl && (cd[1] >= 0 || bouts.length)
-      ? `<div class="exb" style="left:${px(fa)}px;width:${Math.max(2, (fz - fa) * pps).toFixed(0)}px"></div>` : '';
+      lanes = `<div class="exlane">${bars}</div>`;
+      if (cd[3] === 1) {
+        const wa = Math.max(a, cd[1]), wz = Math.min(b, cd[2]);
+        lanes += `<div class="exlane"><div class="exwin" style="left:${px(wa)}px;width:${Math.max(3, (wz - wa) * pps).toFixed(0)}px" ` +
+          `title="the 5 s window Perch scored: the dot you clicked on the sound map"><span>Perch window ` +
+          `${cd[1].toFixed(1)}&ndash;${cd[2].toFixed(1)} s (the dot you clicked)</span></div></div>`;
+      }
+    }
     const step = syl ? 0.5 : 5, tick = syl ? pps / 10 : pps;  // ruler: labels every step s, ticks every 0.1 / 1 s
     let ticks = '';
     for (let t = Math.ceil(a / step) * step; t <= b + 1e-9; t += step)
@@ -1545,7 +1569,7 @@ SPEC_JS = r"""
       'the bout; click a letter (or press <kbd>&larr;</kbd> <kbd>&rarr;</kbd>) to go to that syllable</span></div>' : '';
     body.innerHTML = `<div class="ex" data-a="${a}" data-on="${on}" data-pps="${pps}"${syl ? ' data-pre="0.02"' : ''}>` +
       `<div class="exh">${head(cd, bouts, au)}</div>${ctl}<div class="exrow"><div class="exs"><div class="exw" style="width:${w}px">` +
-      `${marks}${frame}<div class="exp" style="left:${px(on)}px"></div>` +
+      `${over}<div class="exp" style="left:${px(on)}px"></div>${lanes}` +
       `<div class="exr" style="background-position:${(-(a % (tick / pps)) * pps).toFixed(0)}px 0;` +
       `background-size:${tick}px 4px">${ticks}</div></div></div>` +
       `${syl ? '<canvas class="exm" title="the syllable map: this bout\'s syllables in order (dark: played so far)"></canvas>' : ''}</div>` +
@@ -2171,7 +2195,8 @@ def _zero_shot_note(model_tags: str) -> str:
 
 
 EXAMPLES_NOTE = ("Each row is the whole file (0&ndash;12 kHz; scroll sideways). Every song bout found in it is "
-                 "shaded red (bar on top); the example bout is also framed. "
+                 "marked: red edge lines on the spectrogram and a labelled red bar under it (solid for the example bout, "
+                 "pale for the others); what is not song bout is dimmed. "
                  "Play starts at the bout and a blue line follows the sound; click the spectrogram to play "
                  "from that point, or drag over it to play just that part (space plays it again). Sound and file links need the recordings on this computer.")
 
