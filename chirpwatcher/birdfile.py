@@ -5,7 +5,9 @@ references, overrides) to a small YAML file, by default ``<bird output>/bird_set
 that it travels with the bird's output folder. Paths inside the bird's output folder (its song
 reference) are written as ``<output>/...`` and paths in the station's species library as
 ``<species library>/...``, so they follow the folders to wherever they are copied. The station's
-own settings (GPU, threads) are not in it: they belong to each PC.
+own settings (GPU, threads) are not in it: they belong to each PC. Nor is the bird's healthchecks.io
+check (alerts.url / url_env): a settings file gets copied, and a second PC pinging the same check
+would report it healthy while the first is dead. Set the check again where the bird is imported.
 
 ``import_bird`` adds the bird to a station: its output folder is ``<output_root>/<name>`` there
 (copy the bird's output folder in, to keep its analysis), and its recordings are where you say
@@ -51,6 +53,14 @@ def export_bird(st: Station, name: str, out: str | os.PathLike | None = None) ->
     roots = [st._resolve(r).as_posix() for r in _as_list(bird.pop("roots", None) or bird.pop("root", None))]
     bird.pop("root", None)
     bird.pop("output", None)  # an output folder is the importing station's business
+    al = (bird.get("overrides") or {}).get("alerts")
+    if isinstance(al, dict):  # the healthchecks.io check belongs to the PC that watches the bird
+        al.pop("url", None)
+        al.pop("url_env", None)
+        if not al:
+            bird["overrides"].pop("alerts")
+        if not bird["overrides"]:
+            bird.pop("overrides")
     if bird.get("reference"):
         bird["reference"] = [_portable(r, out_dir, lib, st) for r in _as_list(bird["reference"])]
     if bird.get("ref_date"):

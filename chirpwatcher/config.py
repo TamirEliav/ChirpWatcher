@@ -92,9 +92,10 @@ DEFAULTS: dict[str, Any] = {
     },
     "alerts": {                      # checked by the watcher about once a minute (see alerts.py, healthcheck.py)
         "enabled": True,
-        # Off the PC everything goes to ONE healthchecks.io check: the "all is well" ping, the /fail of a
-        # critical alert, the /log of everything else. Notification methods are set up THERE.
-        "url": None,                 # the check's ping URL, https://hc-ping.com/<uuid> (station-wide)
+        # Off the PC a bird's alerts go to ONE healthchecks.io check: the "all is well" ping, the /fail of
+        # a critical alert, the /log of everything else. Notification methods are set up THERE.
+        "url": None,                 # the check's ping URL, https://hc-ping.com/<uuid>; per bird (a shared
+                                     # station: one per person), else the station's. Same URL = same check
         "url_env": "CHIRPWATCHER_HC_URL",  # or an environment variable holding it (wins over url)
         "ping_minutes": 5,           # "all is well", while the watcher is publishing AND nothing critical stands
         "refail_minutes": 60,        # re-post /fail this often while something critical stands

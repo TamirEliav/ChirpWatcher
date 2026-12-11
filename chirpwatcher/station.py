@@ -46,9 +46,9 @@ SPECIES: dict[str, list[str]] = {
 }
 
 # Settings shared by all birds: the watcher is one process with one model.
-STATION_ONLY = ["resources", "perch.model", "watch.poll_seconds", "alerts.url", "alerts.url_env",
-                "alerts.ping_minutes", "alerts.refail_minutes", "alerts.stale_minutes", "alerts.max_per_hour",
-                "alerts.rules.check_unreachable"]
+# (alerts.url / url_env are per bird: a station is often shared, and each person has their own check.)
+STATION_ONLY = ["resources", "perch.model", "watch.poll_seconds",
+                "alerts.ping_minutes", "alerts.refail_minutes", "alerts.stale_minutes", "alerts.max_per_hour"]
 # Settings that have their own field in a bird entry (not set through overrides).
 BIRD_FIELDS = ["watch.roots", "output_dir", "perch.target_labels", "song.threshold", "song.reference.default",
                "report.ref_date", "report.day_label"]

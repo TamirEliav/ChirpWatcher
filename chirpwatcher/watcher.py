@@ -83,6 +83,13 @@ class BirdRun:
         self.proc.model = self.proc.scorer = None
 
 
+class CheckGroup:
+    """One healthchecks.io check, its watchdog, and the birds whose alerts go to it."""
+
+    def __init__(self, check, pinger, birds: list[str]):
+        self.check, self.pinger, self.birds = check, pinger, list(birds)
+
+
 class Watcher:
     def __init__(self, station_path: str | Path):
         self.path = Path(station_path).resolve()
@@ -99,19 +106,19 @@ class Watcher:
         if problems:
             sys.exit("The watcher does not start with these alert settings:\n  " + "\n  ".join(problems))
         a = self.base.get("alerts") or {}
-        url = healthcheck.resolve_url(a) if a.get("enabled", True) else ""
-        self.check = healthcheck.Check(url)
-        self.pinger = healthcheck.Pinger(
-            self.check, self.health, lambda: self.alerter.critical(),
-            interval_sec=float(a.get("ping_minutes") or 5) * 60,
-            refail_sec=float(a.get("refail_minutes") or 60) * 60,
-            on_unreachable=lambda msg: self.alerter.station_alert(
-                "check_unreachable", msg, alerts.policy(self.base)))
-        self.alerter = alerts.Alerter(self.out, self.check, int(a.get("max_per_hour") or 10),
-                                      on_critical_change=self.pinger.wake)
+        # One healthchecks.io check per distinct URL (each bird its own, else the station's), each
+        # with its own watchdog covering only its birds: {url: CheckGroup}. Kept in step with the
+        # station file by sync_checks().
+        self.checks: dict[str, CheckGroup] = {}
+        self.no_check: dict[str, str] = {}      # bird -> why it has no check
+        self.unreachable: dict[str, str] = {}   # url -> "cannot reach" message (from its watchdog)
+        self.pinging = False                    # watchdogs started (after the first alert check)
+        self.alerter = alerts.Alerter(self.out, self._check_for, int(a.get("max_per_hour") or 10),
+                                      on_critical_change=self._wake_checks)
         self.stale_sec = float(a.get("stale_minutes") or 30) * 60
-        self.health_text = ""   # the ping body, rebuilt with every alert check
+        self.health_texts: dict[str, str] = {}  # url -> the ping body, rebuilt with every alert check
         self.health_at = 0.0    # monotonic time of the last alert check
+        self.sync_checks()
         self.started = time.time()
         self.last_alerts = 0.0
         self.digest_checked = None
@@ -156,6 +163,62 @@ class Watcher:
                         self.start_reports(self.runs[name])
                     except Exception as err:
                         print(f"[watch] {name}: reports: {type(err).__name__}: {err}")
+        if not first:
+            from chirpwatcher.alerts import config_problems
+            for prob in config_problems(self.station):
+                print(f"[alerts] warning: {prob}")
+        self.sync_checks()
+
+    # ------------------------------------------------------------ checks --
+    def sync_checks(self):
+        """One check + watchdog per distinct ping URL among the birds; follows station edits."""
+        from chirpwatcher import alerts, healthcheck
+        groups, self.no_check = alerts.check_groups(self.station)
+        a = self.base.get("alerts") or {}
+        for url in [u for u in self.checks if u not in groups]:
+            g = self.checks.pop(url)
+            print(f"[alerts] check of {alerts.check_label(g.birds)}: no bird uses it any more")
+            g.pinger.stop(farewell="No bird of this ChirpWatcher station uses this check any more: no further pings.")
+            self.unreachable.pop(url, None)
+            self.health_texts.pop(url, None)
+        for url, birds in groups.items():
+            g = self.checks.get(url)
+            if g is None:
+                check = healthcheck.Check(url)
+                pinger = healthcheck.Pinger(
+                    check, lambda u=url: self.health(u), lambda u=url: self._critical_of(u),
+                    interval_sec=float(a.get("ping_minutes") or 5) * 60,
+                    refail_sec=float(a.get("refail_minutes") or 60) * 60,
+                    on_unreachable=lambda msg, u=url: self._set_unreachable(u, msg))
+                g = self.checks[url] = CheckGroup(check, pinger, birds)
+                if self.pinging:
+                    print(f"[alerts] new healthchecks.io check for {alerts.check_label(birds)}")
+                    pinger.start()
+            elif g.birds != birds:
+                g.birds = birds
+                g.pinger.wake()
+
+    def _critical_of(self, url: str) -> dict:
+        g = self.checks.get(url)
+        return self.alerter.critical(g.birds) if g else {}
+
+    def _check_for(self, bird: str):
+        for g in self.checks.values():
+            if bird in g.birds:
+                return g.check
+        return None
+
+    def _wake_checks(self):
+        for g in list(self.checks.values()):
+            g.pinger.wake()
+
+    def _set_unreachable(self, url: str, msg: str | None):
+        """From a watchdog thread: posts to this check keep failing (msg) or work again (None). The
+        next alert check turns it into its birds' check_unreachable alert (local by default)."""
+        if msg:
+            self.unreachable[url] = msg
+        else:
+            self.unreachable.pop(url, None)
 
     # ------------------------------------------------------------- birds --
     def _hold(self, r: BirdRun) -> bool:
@@ -326,7 +389,7 @@ class Watcher:
         self.last_alerts = time.time()
         from chirpwatcher import __version__, alerts
         from chirpwatcher.station_report import bird_summary
-        names, rows = set(), []
+        names, rows = set(), {}
         for b in self.station.birds:
             name = b["name"]
             names.add(name)
@@ -336,44 +399,52 @@ class Watcher:
                 if b.get("enabled", True):
                     run = self.runs.get(name)
                     s = bird_summary(cfg)
-                    rows.append((name, (run.info.get("state") if run and not run.error else "error"), s))
+                    rows[name] = (name, (run.info.get("state") if run and not run.error else "error"), s)
                     cur = alerts.check_bird(cfg, s, run.error if run else "could not start (see log)")
+                else:
+                    rows[name] = (name, "switched off (not watched)", {})
+                for url, g in self.checks.items():
+                    if name in g.birds and self.unreachable.get(url):
+                        cur["check_unreachable"] = self.unreachable[url]
                 self.alerter.update(name, cur, alerts.policy(cfg))
             except Exception as err:
                 print(f"[alerts] {name}: check failed: {type(err).__name__}: {err}")
         self.alerter.keep_only(names)
-        self.health_text = alerts.health_summary(__version__, time.time() - self.started, rows,
-                                                 self.alerter.critical(), self.alerter.standing())
+        up = time.time() - self.started
+        self.health_texts = {url: alerts.health_summary(__version__, up, [rows[n] for n in g.birds if n in rows],
+                                                        self.alerter.critical(g.birds), self.alerter.standing(g.birds))
+                             for url, g in list(self.checks.items())}
         self.health_at = time.monotonic()
         if force:
-            self.pinger.wake()
+            self._wake_checks()
 
-    def health(self):
-        """For the watchdog thread: (alive, ping body, why not). Alive = the watcher is still publishing
-        (its status moved within alerts.stale_minutes) and has checked the alerts within that time."""
+    def health(self, url: str):
+        """For the watchdog thread of check `url`: (alive, ping body, why not). Alive = the watcher is
+        still publishing (its status moved within alerts.stale_minutes) and has checked the alerts
+        within that time."""
         now = time.monotonic()
         moved = now - self.status.touched
         checked = now - self.health_at if self.health_at else float("inf")
         if moved > self.stale_sec:
             return False, "", (f"the watcher has not published its status for {moved / 60:.0f} min "
                                f"(frozen, or stopping)",)
-        if checked > self.stale_sec:
-            return False, "", (("the alerts have not been checked yet" if not self.health_at else
+        text = self.health_texts.get(url)
+        if checked > self.stale_sec or text is None:
+            return False, "", (("the alerts have not been checked yet" if not self.health_at or text is None else
                                 f"the alerts have not been checked for {checked / 60:.0f} min"),)
-        return True, self.health_text, ()
+        return True, text, ()
 
     def healthcheck_state(self) -> dict:
-        """What the check is doing, for status.json and the GUI. Never the URL."""
-        c, p = self.check, self.pinger
-        if not c.available:
-            from chirpwatcher.healthcheck import url_problem, resolve_url
-            a = self.base.get("alerts") or {}
-            return {"configured": False,
-                    "why": "alerts are off" if not a.get("enabled", True) else url_problem(resolve_url(a))}
-        return {"configured": True, "last": p.last, "critical": sorted(self.alerter.critical()),
-                "last_post_ok": c.last_ok, "last_post": c.last_kind, "last_detail": c.last_detail,
-                "last_post_at": dt.datetime.fromtimestamp(c.last_at).isoformat(sep=" ", timespec="seconds")
-                if c.last_at else None, "stats": dict(c.stats)}
+        """What each check is doing, for status.json and the GUI: the checks by their birds, and the
+        birds without one. Never a URL."""
+        checks = []
+        for g in list(self.checks.values()):
+            c, p = g.check, g.pinger
+            checks.append({"birds": list(g.birds), "last": p.last, "critical": sorted(self.alerter.critical(g.birds)),
+                           "last_post_ok": c.last_ok, "last_post": c.last_kind, "last_detail": c.last_detail,
+                           "last_post_at": dt.datetime.fromtimestamp(c.last_at).isoformat(sep=" ", timespec="seconds")
+                           if c.last_at else None, "stats": dict(c.stats)})
+        return {"checks": checks, "no_check": dict(self.no_check)}
 
     def daily_digest(self):
         """Once a day ends: write (and send) its digest."""
@@ -389,7 +460,7 @@ class Watcher:
         try:
             p = digest.write(self.station, day)
             text = (p.with_suffix(".txt")).read_text(encoding="utf-8")
-            used = digest.send(self.base, day, text, p.read_text(encoding="utf-8"))
+            used = digest.send(self.base, day, text, p.read_text(encoding="utf-8"), station=self.station)
             print(f"[digest] {p}" + (f" (sent: {', '.join(used)})" if used else ""))
         except Exception as err:
             print(f"[digest] failed: {type(err).__name__}: {err}")
@@ -420,13 +491,16 @@ class Watcher:
         self.status.update(force=True, state="starting", config=str(self.path), poll_seconds=self.poll,
                            threads=self.base["resources"]["max_threads"], station=True)
         self.check_alerts(force=True)
-        if self.pinger.available:
-            print(f"[alerts] healthchecks.io check: 'all is well' every {self.pinger.interval / 60:.0f} min while "
-                  f"the watcher runs and nothing critical stands; critical alerts take it down at once")
-            self.pinger.start()
-        else:
-            print(f"[alerts] no healthchecks.io check ({self.healthcheck_state().get('why')}): alerts stay on "
-                  f"this PC (alerts.log, the GUI, the station page)")
+        from chirpwatcher.alerts import check_label
+        for g in self.checks.values():
+            print(f"[alerts] healthchecks.io check of {check_label(g.birds)}: 'all is well' every "
+                  f"{g.pinger.interval / 60:.0f} min while the watcher runs and nothing critical stands for those "
+                  f"birds; their critical alerts take it down at once")
+            g.pinger.start()
+        self.pinging = True
+        for name, why in self.no_check.items():
+            print(f"[alerts] {name}: no healthchecks.io check ({why}): its alerts stay on this PC "
+                  f"(alerts.log, the GUI, the station page)")
         for r in self.runs.values():
             if stop():
                 break
@@ -489,11 +563,12 @@ class Watcher:
                     runtime.release_bird(r.dir)
                 else:
                     r.close()
-            self.check.flush()  # the alerts already queued for the check go out first
             crashed = sys.exc_info()[0]
-            self.pinger.stop(farewell=f"ChirpWatcher stopped ({crashed.__name__})." if crashed else
-                             "ChirpWatcher stopped cleanly. No pings until it is started again (pause the "
-                             "check on healthchecks.io for a planned stop).")
+            for g in list(self.checks.values()):
+                g.check.flush()  # the alerts already queued for the check go out first
+                g.pinger.stop(farewell=f"ChirpWatcher stopped ({crashed.__name__})." if crashed else
+                              "ChirpWatcher stopped cleanly. No pings until it is started again (pause the "
+                              "check on healthchecks.io for a planned stop).")
             self.publish(state="stopped", stopped=runtime._now())
             runtime.clear_stop(self.out)
             runtime.release_lock(self.out)

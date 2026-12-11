@@ -102,10 +102,12 @@ report:
 
 alerts:                        # checked by the watcher about once a minute
   enabled: true
-  # Everything that leaves this PC goes to ONE healthchecks.io check: the "all is well" ping, the
+  # What leaves this PC about a bird goes to ONE healthchecks.io check: the "all is well" ping, the
   # /fail of a critical alert, the /log entry of everything else. How you are told (e-mail, phone
   # app, ntfy, Slack, Teams...) is set up THERE, as the check's integrations. Set the check's Period
   # to ping_minutes and its Grace to a few times it (e.g. 5 min / 30 min).
+  # In a station, url and url_env can be set per bird (a station shared by a few people: each puts
+  # their own URL on their birds); birds without one use the station's; the same URL = one check.
   url: null                    # https://hc-ping.com/<uuid>; null = nothing leaves the PC
   url_env: CHIRPWATCHER_HC_URL # or set this environment variable instead (it wins)
   ping_minutes: 5              # "all is well": only while the watcher is publishing AND nothing

@@ -4,8 +4,10 @@ The watcher checks every bird about once a minute (:func:`check_bird`). Every al
 and when it is over, is printed in the watcher log, appended to ``<station output>/alerts.log``,
 kept in ``alerts.json`` while it stands, and shown on the station page and in the GUI.
 
-Off the PC, everything goes to ONE healthchecks.io check (``alerts.url``; see
-:mod:`chirpwatcher.healthcheck` for the check and its watchdog). What each rule is worth there is
+Off the PC, a bird's alerts go to ONE healthchecks.io check: its ``alerts.url``. A station is
+often shared, so every bird may have its own (one per person); birds without one use the station's,
+and birds with the same URL share a check (:func:`check_groups`). Each check has its own watchdog,
+which covers only its birds (see :mod:`chirpwatcher.healthcheck`). What each rule is worth there is
 one table, ``alerts.rules`` (defaults in ``config.DEFAULTS``), and every bird may override it:
 
 ``critical``  the check goes down at once (``/fail``) and healthchecks.io notifies. "Go and look."
@@ -39,7 +41,7 @@ RULES = {
     "error_files": "alerts.error_files unreadable files in a day",
     "no_song": "no song yet by alerts.no_song_by",
     "low_song": "song so far below alerts.low_song_percent of the usual by now",
-    "check_unreachable": "the healthchecks.io check cannot be reached (station-wide)",
+    "check_unreachable": "the bird's healthchecks.io check cannot be reached",
 }
 DISPOSITIONS = ("critical", "log", "local", "ignore")
 #: An alert saying "the check cannot be reached" cannot be sent through the check.
@@ -51,7 +53,6 @@ OBSOLETE = {
     "command": "ChirpWatcher now reports through one healthchecks.io check (alerts.url); healthchecks.io "
                "can call a webhook of yours as one of the check's integrations",
 }
-STATION = "(station)"  # the bird key of station-wide alerts in alerts.json
 
 
 def default_rules() -> dict[str, str]:
@@ -117,6 +118,34 @@ def config_problems(station) -> list[str]:
                 out.append(f"{where}: alerts.{k} is no longer used. {why}; then remove alerts.{k}.")
         out += rule_problems(a.get("rules"), f"{where}: alerts.rules")
     return out
+
+
+def check_groups(station) -> tuple[dict[str, list[str]], dict[str, str]]:
+    """({ping URL: [bird names]}, {bird: why it has no check}). A bird's URL is its alerts.url (or
+    the variable named by its alerts.url_env), else the station's; birds sharing a URL share one
+    check. Birds switched off in the station keep their check (listed as not watched), so parking a
+    bird does not take its owner's check down; birds with alerts off have none."""
+    from chirpwatcher.healthcheck import resolve_url, url_problem
+    groups: dict[str, list[str]] = {}
+    none: dict[str, str] = {}
+    for b in station.birds:
+        a = station.config_for(b).get("alerts") or {}
+        if not a.get("enabled", True):
+            none[b["name"]] = "alerts are off"
+            continue
+        url = resolve_url(a)
+        why = url_problem(url)
+        if why:
+            none[b["name"]] = why
+        else:
+            groups.setdefault(url, []).append(b["name"])
+    return groups, none
+
+
+def check_label(birds) -> str:
+    """What logs and the GUI call a check: its birds. Never the URL."""
+    birds = list(birds)
+    return ", ".join(birds[:4]) + (f" +{len(birds) - 4}" if len(birds) > 4 else "") if birds else "no birds"
 
 
 # ------------------------------------------------------------------ rules --
@@ -210,7 +239,8 @@ _LABEL = {"critical": "CRITICAL", "log": "ALERT", "local": "ALERT (local)", "ign
 class Alerter:
     """The standing alerts per bird (alerts.json), alerts.log, and what goes to the check.
 
-    `check` is a :class:`healthcheck.Check` (None or not configured: nothing leaves the PC).
+    `check` is a :class:`healthcheck.Check`, or a function bird -> Check (each bird its own check;
+    None or not configured: nothing leaves the PC).
     `on_critical_change()` is called when a critical alert starts or clears, so the watchdog acts at
     once (it only sets an event). Used from the watcher's thread and read from the watchdog's.
     """
@@ -225,7 +255,7 @@ class Alerter:
         self.on_critical_change = on_critical_change
         self._clock = clock
         self._lock = threading.RLock()
-        self._sent: list[float] = []
+        self._sent: dict[int, list[float]] = {}  # per check
         self.stats = {"sent": 0, "capped": 0}
 
     def _log(self, line: str):
@@ -235,21 +265,27 @@ class Alerter:
         except OSError:
             pass
 
-    def _send(self, d: str, text: str):
-        """To the check: critical = /fail, log (and every "ok again") = /log. Capped per hour."""
-        if self.check is None or not self.check.available or d not in ("critical", "log"):
+    def check_for(self, bird: str):
+        c = self.check(bird) if callable(self.check) else self.check
+        return c if c is not None and c.available else None
+
+    def _send(self, bird: str, d: str, text: str):
+        """To the bird's check: critical = /fail, log (and every "ok again") = /log. Capped per hour
+        and per check."""
+        check = self.check_for(bird)
+        if check is None or d not in ("critical", "log"):
             return
         now = self._clock()
-        self._sent = [t for t in self._sent if now - t < 3600]
-        if len(self._sent) >= self.max_per_hour:
+        sent = self._sent[id(check)] = [t for t in self._sent.get(id(check), []) if now - t < 3600]
+        if len(sent) >= self.max_per_hour:
             # An alert storm teaches people to mute the check. A capped critical alert still takes the
             # check down: the watchdog re-fails for anything critical that started after its last /fail.
             self.stats["capped"] += 1
             print(f"[alerts] not sent (more than {self.max_per_hour} an hour): {text}")
             return
-        self._sent.append(now)
+        sent.append(now)
         self.stats["sent"] += 1
-        self.check.send_later("fail" if d == "critical" else "log", text)
+        check.send_later("fail" if d == "critical" else "log", text)
 
     def update(self, bird: str, current: dict[str, str], pol: Policy | None = None,
                now: dt.datetime | None = None) -> list[str]:
@@ -294,7 +330,7 @@ class Alerter:
             print(f"[alerts] {stamp} {line}")
             self._log(f"{stamp} {line}")
         for d, line in sends:
-            self._send(d, f"{line}\n\n(ChirpWatcher, {stamp})")
+            self._send(bird, d, f"{line}\n\n(ChirpWatcher, {stamp})")
         if crit_changed and self.on_critical_change:
             try:
                 self.on_critical_change()
@@ -302,34 +338,27 @@ class Alerter:
                 pass
         return lines
 
-    def station_alert(self, rule: str, message: str | None, pol: Policy | None = None):
-        """A station-wide alert (message) or its end (None), e.g. check_unreachable."""
-        cur = self.state.get(STATION, {})
-        current = {k: v["msg"] for k, v in cur.items() if k != rule}
-        if message:
-            current[rule] = message
-        self.update(STATION, current, pol)
-
     def keep_only(self, birds: set):
         with self._lock:
-            gone = set(self.state) - set(birds) - {STATION}
+            gone = set(self.state) - set(birds)
             if gone:
                 self.state = {b: v for b, v in self.state.items() if b not in gone}
                 self.save()
         if gone and self.on_critical_change:
             self.on_critical_change()
 
-    def critical(self) -> dict[str, float | None]:
-        """The critical alerts standing now: {"bird: rule": onset (epoch)}. For the watchdog."""
+    def critical(self, birds=None) -> dict[str, float | None]:
+        """The critical alerts standing now (of `birds`, default all): {"bird: rule": onset (epoch)}.
+        For the watchdog of the check those birds share."""
         with self._lock:
-            return {f"{b}: {k}": v.get("t") for b, a in self.state.items() for k, v in a.items()
-                    if v.get("d") == "critical"}
+            return {f"{b}: {k}": v.get("t") for b, a in self.state.items() if birds is None or b in birds
+                    for k, v in a.items() if v.get("d") == "critical"}
 
-    def standing(self) -> list[str]:
-        """The standing alerts that are not critical (and not ignored), as lines."""
+    def standing(self, birds=None) -> list[str]:
+        """The standing alerts (of `birds`) that are not critical (and not ignored), as lines."""
         with self._lock:
             return [f"{b}: {v['msg']} (since {v.get('since', '?')[11:]})" for b, a in self.state.items()
-                    for v in a.values() if v.get("d") in ("log", "local")]
+                    if birds is None or b in birds for v in a.values() if v.get("d") in ("log", "local")]
 
     def save(self):
         p = _state_path(self.out)
@@ -354,6 +383,9 @@ def health_summary(version: str, up_sec: float, rows: list[tuple[str, str, dict]
         out += ["CRITICAL:"] + [f"! {c}" for c in sorted(critical)]
     for name, state, s in rows:
         parts = [state or "-"]
+        if not s:  # not watched (switched off in the station)
+            out.append(f"- {name}: " + parts[0])
+            continue
         if s.get("newest_mtime"):
             parts.append(f"newest file {_dur(max(0.0, now - float(s['newest_mtime'])))} ago")
         parts.append(f"{s.get('files_today', 0):,} files today")

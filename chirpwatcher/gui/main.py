@@ -418,20 +418,29 @@ class LogView(QPlainTextEdit):
 # ========================================================= station overview ==
 
 def _healthcheck_text(h: dict, running: bool) -> tuple[str, str | None]:
-    """The watcher's healthchecks.io state in words, and a colour (None = normal)."""
+    """The watcher's healthchecks.io checks in words (one line each, named by their birds), and a
+    colour (None = normal)."""
     if not running:
-        return "watcher not running: no pings (the check goes down after its grace period)", MUTED_C
+        return "watcher not running: no pings (the checks go down after their grace period)", MUTED_C
     if not h:
         return "-", None
-    if not h.get("configured"):
-        return f"not configured ({h.get('why') or 'no ping URL'}): alerts stay on this PC", MUTED_C
-    last = h.get("last") or "starting"
-    when = h.get("last_post_at")
-    txt = last + (f"; last post: {h.get('last_post')} at {str(when)[11:16]}" if when else "")
-    if h.get("last_post_ok") is False:
-        txt += f", NOT delivered ({h.get('last_detail')})"
-    bad = h.get("critical") or h.get("last_post_ok") is False or last.startswith("withheld")
-    return txt, BAD_C if bad else OK_C
+    from chirpwatcher.alerts import check_label
+    lines, bad = [], False
+    for c in h.get("checks") or []:
+        last = c.get("last") or "starting"
+        when = c.get("last_post_at")
+        txt = f"{check_label(c.get('birds') or [])}: {last}" + (
+            f"; last post: {c.get('last_post')} at {str(when)[11:16]}" if when else "")
+        if c.get("last_post_ok") is False:
+            txt += f", NOT delivered ({c.get('last_detail')})"
+        bad |= bool(c.get("critical") or c.get("last_post_ok") is False or last.startswith("withheld"))
+        lines.append(txt)
+    none = h.get("no_check") or {}
+    if none:
+        lines.append(f"no check: {check_label(sorted(none))} (alerts stay on this PC)")
+    if not lines:
+        return "-", None
+    return "\n".join(lines), (BAD_C if bad else OK_C if h.get("checks") else MUTED_C)
 
 class StationPage(QWidget):
     """Watcher details, one row per bird, the watcher log."""
@@ -454,8 +463,9 @@ class StationPage(QWidget):
             self.info[k] = val
         lab = QLabel("Healthchecks.io:")
         lab.setStyleSheet(f"color:{MUTED_C}")
-        lab.setToolTip("The one check alerts go to (Settings, Alerts). 'All is well' is pinged while the watcher "
-                       "runs and nothing critical stands; a critical alert takes the check down.")
+        lab.setToolTip("The checks alerts go to, by their birds (Settings, Alerts: a URL per bird, or the "
+                       "station's). Each is pinged 'all is well' while the watcher runs and nothing critical "
+                       "stands for its birds; a critical alert of one of them takes it down.")
         val = QLabel("-")
         val.setTextInteractionFlags(Qt.TextSelectableByMouse)
         val.setWordWrap(True)

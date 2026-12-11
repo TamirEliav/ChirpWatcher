@@ -64,19 +64,53 @@ def test_config_problems_refuse_the_old_channels_and_bad_rules():
     assert alerts.config_problems(ok) == []  # an example config's nulls are fine
 
 
-def test_station_only_settings_stay_out_of_birds(tmp_path):
+URL_A = "https://hc-ping.com/anna-uuid"
+
+
+def _station(tmp_path, birds, defaults=None):
     from chirpwatcher.station import Station
-    st = Station({
-        "defaults": {"alerts": {"url": URL, "rules": {"no_song": "critical"}}},
-        "birds": [{"name": "ZF1", "root": str(tmp_path),
-                   "overrides": {"alerts": {"url": "https://elsewhere", "ping_minutes": 1,
-                                            "rules": {"low_song": "critical", "check_unreachable": "ignore"}}}}]},
-        tmp_path / "station.yaml")
-    cfg = st.config_for(st.birds[0])
-    a = cfg["alerts"]
-    assert a["url"] == URL and a["ping_minutes"] == 5  # station-wide: a bird cannot change them
+    (tmp_path / "data").mkdir(exist_ok=True)
+    return Station({"output_root": "out", "defaults": defaults or {"alerts": {"url": URL}},
+                    "birds": [dict(b, root=str(tmp_path / "data")) for b in birds]}, tmp_path / "station.yaml")
+
+
+def test_url_per_bird_timing_per_station(tmp_path):
+    st = _station(tmp_path, [{"name": "ZF1", "overrides": {"alerts": {
+        "url": URL_A, "ping_minutes": 1, "rules": {"low_song": "critical", "check_unreachable": "ignore"}}}}],
+        {"alerts": {"url": URL, "rules": {"no_song": "critical"}}})
+    a = st.config_for(st.birds[0])["alerts"]
+    assert a["url"] == URL_A  # each bird its own check
+    assert a["ping_minutes"] == 5  # station-wide: one watcher, one timing
     assert a["rules"]["no_song"] == "critical" and a["rules"]["low_song"] == "critical"
-    assert a["rules"]["check_unreachable"] == "local"
+    assert a["rules"]["check_unreachable"] == "ignore"
+
+
+def test_check_groups(tmp_path):
+    st = _station(tmp_path, [
+        {"name": "ZF1", "overrides": {"alerts": {"url": URL_A}}},
+        {"name": "ZF2"},
+        {"name": "ZF3", "enabled": False},                       # parked: still on its owner's check
+        {"name": "NG1", "overrides": {"alerts": {"url": URL_A + "/"}}},  # the same check, pasted differently
+        {"name": "NG2", "overrides": {"alerts": {"enabled": False}}},
+        {"name": "NG3", "overrides": {"alerts": {"url": "http://hc-ping.com/x"}}}])
+    groups, none = alerts.check_groups(st)
+    assert groups == {URL_A: ["ZF1", "NG1"], URL: ["ZF2", "ZF3"]}
+    assert none == {"NG2": "alerts are off", "NG3": "the ping URL must start with https:// (not http://)"}
+    assert alerts.check_label(["a", "b", "c", "d", "e", "f"]) == "a, b, c, d +2"
+
+
+def test_exported_bird_settings_leave_the_check_behind(tmp_path):
+    import yaml
+    from chirpwatcher import birdfile
+    st = _station(tmp_path, [{"name": "ZF1", "overrides": {"alerts": {"url": URL_A, "url_env": "ANNA_HC"}}},
+                             {"name": "ZF2", "overrides": {"alerts": {"url": URL_A, "no_song_by": "10:00"}}}])
+    for name in ("ZF1", "ZF2"):
+        p = birdfile.export_bird(st, name, tmp_path / f"{name}.yaml")
+        text = p.read_text(encoding="utf-8")
+        assert URL_A not in text and "ANNA_HC" not in text
+    bird = yaml.safe_load((tmp_path / "ZF2.yaml").read_text(encoding="utf-8"))["bird"]
+    assert bird["overrides"] == {"alerts": {"no_song_by": "10:00"}}
+    assert "overrides" not in yaml.safe_load((tmp_path / "ZF1.yaml").read_text(encoding="utf-8"))["bird"]
 
 
 # ------------------------------------------------------------------- check --
@@ -293,16 +327,60 @@ def watcher(tmp_path):
 
 def test_watcher_health_needs_a_moving_status_and_a_recent_alert_check(watcher):
     import time
-    assert watcher.pinger.available
-    alive, _, why = watcher.health()
+    assert list(watcher.checks) == [URL] and watcher.checks[URL].pinger.available
+    alive, _, why = watcher.health(URL)
     assert not alive and "not been checked yet" in why[0]
-    watcher.health_at, watcher.health_text = time.monotonic(), "ChirpWatcher ... OK"
-    assert watcher.health() == (True, "ChirpWatcher ... OK", ())
+    watcher.health_at, watcher.health_texts = time.monotonic(), {URL: "ChirpWatcher ... OK"}
+    assert watcher.health(URL) == (True, "ChirpWatcher ... OK", ())
     watcher.status.touched -= watcher.stale_sec + 1
-    alive, _, why = watcher.health()
+    alive, _, why = watcher.health(URL)
     assert not alive and "has not published its status" in why[0]
     st = watcher.healthcheck_state()
-    assert st["configured"] and URL not in json.dumps(st)
+    assert st["checks"][0]["birds"] == ["ZF1"] and URL not in json.dumps(st)
+
+
+def test_watcher_one_check_per_person(tmp_path, monkeypatch):
+    """Anna's bird goes to Anna's check; the rest to the station's. Each hears only of its birds."""
+    import yaml
+    from chirpwatcher.watcher import Watcher
+    sent = []  # (which check, suffix, body)
+
+    def post(url, body):
+        who = "anna" if url.startswith(URL_A) else "station" if url.startswith(URL) else url
+        sent.append((who, url[len(URL_A if who == "anna" else URL):] or "ok", body))
+        return 200
+    monkeypatch.setattr(healthcheck, "post_text", post)
+    (tmp_path / "data").mkdir()
+    p = tmp_path / "station.yaml"
+    station = {"output_root": "out", "defaults": {"alerts": {"url": URL}},
+               "birds": [{"name": "ZF1", "root": str(tmp_path / "data"), "overrides": {"alerts": {"url": URL_A}}},
+                         {"name": "ZF2", "root": str(tmp_path / "data")},
+                         {"name": "ZF3", "root": str(tmp_path / "data"), "enabled": False}]}
+    p.write_text(yaml.safe_dump(station))
+    w = Watcher(p)
+    assert {u: g.birds for u, g in w.checks.items()} == {URL_A: ["ZF1"], URL: ["ZF2", "ZF3"]}
+    w.check_alerts(force=True)  # no bird is running here: ZF1 and ZF2 "could not start" (critical)
+    for g in w.checks.values():
+        g.check.flush()
+    assert sorted((who, k) for who, k, _ in sent) == [("anna", "/fail"), ("station", "/fail")]
+    by = {who: b for who, _, b in sent}
+    assert by["anna"].startswith("CRITICAL ZF1:") and by["station"].startswith("CRITICAL ZF2:")
+    assert w._critical_of(URL_A) == {"ZF1: processing_stopped": pytest.approx(time_now(), abs=120)}
+    assert list(w._critical_of(URL)) == ["ZF2: processing_stopped"]
+    assert "ZF1" in w.health_texts[URL_A] and "ZF2" not in w.health_texts[URL_A]
+    assert "ZF3: switched off (not watched)" in w.health_texts[URL]
+    # Anna takes her URL off: ZF1 joins the station's check, hers is let go
+    station["birds"][0].pop("overrides")
+    p.write_text(yaml.safe_dump(station))
+    from chirpwatcher.station import load_station
+    w.station = load_station(p)
+    w.sync_checks()
+    assert {u: g.birds for u, g in w.checks.items()} == {URL: ["ZF1", "ZF2", "ZF3"]}
+
+
+def time_now():
+    import time
+    return time.time()
 
 
 def test_watcher_refuses_the_old_alert_settings(tmp_path):
@@ -328,4 +406,31 @@ def test_a_chirpwatcher_folder_in_the_working_folder_does_not_shadow_the_package
         r = subprocess.run([sys.executable, *safe, "-m", "chirpwatcher", "alerts", "--test", "-c", "station.yaml"],
                            cwd=tmp_path, capture_output=True, text=True, timeout=120)
         assert r.returncode == 0, r.stdout + r.stderr
-        assert "no test sent: no ping URL is set" in r.stdout
+        assert "ZF1: no healthchecks.io check (no ping URL is set" in r.stdout
+        assert "no test sent: no bird has a healthchecks.io check" in r.stdout
+
+
+def test_digest_per_check_has_only_its_birds(tmp_path):
+    import datetime as dt
+    from chirpwatcher import digest
+    st = _station(tmp_path, [{"name": "ZF1"}, {"name": "ZF2"}])
+    day = dt.date(2026, 7, 16)
+    st.root_dir.mkdir(parents=True, exist_ok=True)
+    (st.root_dir / alerts.LOG).write_text(f"{day} 09:00 ALERT ZF1: little song\n{day} 09:01 ALERT ZF2: no song yet\n")
+    text, _ = digest.build(st, day, only={"ZF1"})
+    assert "ZF1" in text and "ZF2" not in text and "little song" in text
+    text, _ = digest.build(st, day)
+    assert "ZF1" in text and "ZF2" in text
+
+
+def test_gui_lists_the_checks_by_their_birds():
+    pytest.importorskip("PyQt5")
+    from chirpwatcher.gui.main import BAD_C, OK_C, _healthcheck_text
+    txt, color = _healthcheck_text({"checks": [
+        {"birds": ["ZF1"], "last": "ok", "last_post": "ok", "last_post_at": "2026-12-12 10:05:00", "last_post_ok": True},
+        {"birds": ["ZF2", "ZF3"], "last": "down (critical: ZF2: no_files)", "critical": ["ZF2: no_files"]}],
+        "no_check": {"NG1": "no ping URL is set"}}, True)
+    assert txt.splitlines() == ["ZF1: ok; last post: ok at 10:05", "ZF2, ZF3: down (critical: ZF2: no_files)",
+                                "no check: NG1 (alerts stay on this PC)"]
+    assert color == BAD_C
+    assert _healthcheck_text({"checks": [{"birds": ["ZF1"], "last": "ok"}]}, True)[1] == OK_C

@@ -600,15 +600,15 @@ alerts:
   error_files: 20                # unreadable files in a day
 ```
 
-**Off the PC: one healthchecks.io check, and a watchdog.** Every alert needs the watcher to
+**Off the PC: a healthchecks.io check, and a watchdog.** Every alert needs the watcher to
 be running to be sent, so none of them can tell you that the PC restarted for a forced
-update, was switched off, or that the watcher crashed or froze. So ChirpWatcher reports to
-one [healthchecks.io](https://healthchecks.io) check (free, or self-hosted Healthchecks),
-and the judging happens there:
+update, was switched off, or that the watcher crashed or froze. So ChirpWatcher reports each
+bird to one [healthchecks.io](https://healthchecks.io) check (free, or self-hosted
+Healthchecks), and the judging happens there:
 
-* While the watcher is running **and nothing critical stands**, it pings the check every
-  `ping_minutes` ("all is well", with a short status of every bird). If the pings stop for
-  longer than the grace period set on healthchecks.io, it notifies you.
+* While the watcher is running **and nothing critical stands for its birds**, it pings the
+  check every `ping_minutes` ("all is well", with a short status of each of its birds). If
+  the pings stop for longer than the grace period set on healthchecks.io, it notifies you.
 * A **critical** alert takes the check down at once (`/fail`); it stays down, re-posted every
   `refail_minutes`, until the alert is over. Every other alert, and every "ok again", is an
   entry in the check's timeline (`/log`) that notifies nobody.
@@ -629,6 +629,24 @@ alerts:
     error_files: log
 ```
 
+**A station shared by a few people.** Each person creates their own check and puts its URL
+on their birds (the bird's Settings, *Alerts*; or `alerts.url` in the bird's `overrides`).
+Birds without a URL of their own use the station's; birds with the same URL share one
+check, which hears only about them: a critical alert of your bird takes your check down,
+not your colleague's. A crash, a freeze or a reboot silences every check at once. A bird
+switched off in the station stays on its check as "not watched", so parking a bird does not
+take its owner's check down. The URL is not in a bird's exported settings: a copied file must
+not make a second PC ping the same check, which would report it healthy while the first is
+dead. Set it again where the bird is imported.
+
+```yaml
+defaults:
+  alerts: {url: https://hc-ping.com/<lab-uuid>}        # every bird without its own
+birds:
+  - name: ZF_26251
+    overrides: {alerts: {url: https://hc-ping.com/<anna-uuid>}}
+```
+
 `critical` is "go and look now"; `log` is read when you look; `local` stays on this PC
 (alerts.log, GUI, station page); `ignore` is only written to alerts.log. Any bird may
 override a rule (e.g. `no_song: critical` for one bird). Keep `critical` for what cannot
@@ -637,9 +655,9 @@ down, so the watcher dying in that time would go unnoticed. When posts to the ch
 failing, that is said locally (`check_unreachable`), since it cannot be said through the
 check. Stopping the watcher posts a "stopped" entry and the check goes down after its
 grace: pause the check on healthchecks.io for a planned stop. The GUI's watcher panel shows
-what the check was last told.
+what each check (named by its birds) was last told.
 
-`chirpwatcher alerts --test` (GUI: *Send test alert*) posts a test entry to the check's
+`chirpwatcher alerts --test` (GUI: *Send test alert*) posts a test entry to every check's
 timeline. It never says "all is well", so pressing it cannot bring a check that is down for
 a real reason back up. healthchecks.io accepts pings to any address, so look for the entry
 on the website.

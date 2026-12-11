@@ -60,13 +60,13 @@ def _change(now: float, ref: float | None) -> str:
     return f"{100 * (now - ref) / ref:+.0f}%"
 
 
-def build(station, day: dt.date) -> tuple[str, str]:
-    """(plain text, HTML) digest of `day` for every enabled bird."""
+def build(station, day: dt.date, only=None) -> tuple[str, str]:
+    """(plain text, HTML) digest of `day` for every enabled bird (of `only`, when given)."""
     from chirpwatcher.report import CSS, THEME_JS
     lines = [f"ChirpWatcher digest for {day:%a %Y-%m-%d}", ""]
     rows = []
     for b in station.birds:
-        if not b.get("enabled", True):
+        if not b.get("enabled", True) or (only is not None and b["name"] not in only):
             continue
         cfg = station.config_for(b)
         r = bird_day(cfg, day)
@@ -85,6 +85,8 @@ def build(station, day: dt.date) -> tuple[str, str]:
                     f'<td>{r["last"] or "-"}</td><td>{r["files"]:,}</td><td>{r["recorded_h"]:.1f}</td>'
                     f'<td>{r["errors"]}</td></tr>')
     al = alerts.log_lines(station.root_dir, day)
+    if only is not None:  # the alerts of these birds only ("... <bird>: <message>")
+        al = [a for a in al if any(f" {n}: " in a for n in only)]
     if al:
         lines += ["", "Alerts:"] + [f"  {a[11:]}" for a in al]
     text = "\n".join(lines)
@@ -108,17 +110,20 @@ def write(station, day: dt.date) -> Path:
     return p
 
 
-def send(cfg, day: dt.date, text: str, page: str) -> list[str]:
-    """E-mail (digest.email) and/or the healthchecks.io check (digest.send: a /log entry, which never
-    changes the check's state). Returns what was used."""
+def send(cfg, day: dt.date, text: str, page: str, station=None) -> list[str]:
+    """E-mail (digest.email) and/or the healthchecks.io checks (digest.send: a /log entry, which never
+    changes a check's state; each check gets the digest of its own birds). Returns what was used."""
     g = cfg.get("digest") or {}
     used = []
-    if g.get("send"):
+    if g.get("send") and station is not None:
         from chirpwatcher import healthcheck
-        a = cfg.get("alerts") or {}
-        check = healthcheck.Check(healthcheck.resolve_url(a) if a.get("enabled", True) else "")
-        if check.available and check.log(f"ChirpWatcher digest {day}\n\n{text}"):
-            used.append("healthchecks.io")
+        from chirpwatcher.alerts import check_groups
+        n = 0
+        for url, birds in check_groups(station)[0].items():
+            own, _ = build(station, day, only=set(birds))
+            n += healthcheck.Check(url).log(f"ChirpWatcher digest {day}\n\n{own}")
+        if n:
+            used.append(f"healthchecks.io ({n} check{'s' if n != 1 else ''})")
     em = g.get("email") or {}
     to = em.get("to") or []
     if isinstance(to, str):

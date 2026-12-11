@@ -137,12 +137,16 @@ SECTIONS = [
          "on the station page and here, go to alerts.log in the output folder, and to the healthchecks.io "
          "check below."),
         ("alerts.url", "Healthchecks.io ping URL", "str", None,
-         "The ONE place alerts leave this PC: https://hc-ping.com/<uuid> (or a self-hosted Healthchecks). "
+         "Where this bird's alerts leave the PC: https://hc-ping.com/<uuid> (or a self-hosted Healthchecks). "
+         "Each bird can have its own (a station shared by a few people: each sets their own on their birds); "
+         "set here in the station's settings it is the URL of every bird without its own. Birds with the same "
+         "URL share one check, and a check only hears about its own birds. "
          "Create a check there (Period 5 min, Grace 30 min) and add how you want to be told (e-mail, phone "
          "app, ntfy, Slack, Teams...) as its integrations. While the watcher runs and nothing critical "
-         "stands it pings 'all is well'; a critical alert takes the check down at once; other alerts are "
-         "entries in its timeline. If the PC restarts, is switched off, or the watcher dies or freezes, the "
-         "pings stop and healthchecks.io tells you. Empty = nothing leaves the PC. Send test alert checks it."),
+         "stands for its birds it pings 'all is well'; a critical alert takes the check down at once; other "
+         "alerts are entries in its timeline. If the PC restarts, is switched off, or the watcher dies or "
+         "freezes, the pings stop and healthchecks.io tells you. Empty = nothing leaves the PC. Send test "
+         "alert checks every check. Not in a bird's exported settings: set it again where it is imported."),
         ("alerts.url_env", "Or read it from environment variable", "str", None,
          "When this environment variable is set, its value is used instead of the URL above."),
         ("alerts.ping_minutes", "Ping every (min)", "float", (1, 1440, 1),

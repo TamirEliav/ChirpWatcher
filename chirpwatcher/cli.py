@@ -428,12 +428,13 @@ def cmd_digest(args):
     print(text)
     print(f"[digest] {p}")
     if args.send:
-        used = digest.send(base, day, text, p.read_text(encoding="utf-8"))
+        used = digest.send(base, day, text, p.read_text(encoding="utf-8"), station=st)
         print(f"[digest] sent: {', '.join(used) if used else 'nothing configured (digest.email / digest.send)'}")
 
 
 def cmd_alerts(args):
-    """Show every bird's alerts now (and what each is worth); --test posts a test entry to the check."""
+    """Show every bird's alerts now (and what each is worth) and its check; --test posts a test entry to
+    every check."""
     st, birds = _setup(args)
     from chirpwatcher import __version__, alerts, healthcheck
     from chirpwatcher.station_report import bird_summary
@@ -443,22 +444,25 @@ def cmd_alerts(args):
         cur = alerts.check_bird(cfg, bird_summary(cfg))
         pol = alerts.policy(cfg)
         print(f"{b['name']}: " + ("; ".join(f"{m} [{pol(k)}]" for k, m in cur.items()) if cur else "no alerts"))
-    url = healthcheck.resolve_url(st.base_config().get("alerts") or {})
-    why = healthcheck.url_problem(url)
-    if args.test:
-        if why:
-            print(f"[alerts] no test sent: {why} (alerts.url, or the variable named by alerts.url_env)")
-            return
+    groups, no_check = alerts.check_groups(st)
+    for name, why in no_check.items():
+        print(f"[alerts] {name}: no healthchecks.io check ({why}; alerts.url, or the variable named by "
+              f"alerts.url_env, of the bird or of the station)")
+    if not groups and args.test:
+        print("[alerts] no test sent: no bird has a healthchecks.io check")
+    for url, names in groups.items():
+        label = alerts.check_label(names)
+        if not args.test:
+            print(f"[alerts] healthchecks.io check of {label}: configured")
+            continue
         # A /log entry, never "all is well": pressing a button proves the URL works, not that this PC is
         # recording (a success ping here would bring a check that is down for a real reason back up).
-        ok = healthcheck.Check(url).log(f"ChirpWatcher {__version__} test: if you read this in the check's "
-                                        f"timeline, alerts reach healthchecks.io. (A log entry: the check's "
-                                        f"state is unchanged.)")
-        print("[alerts] test entry posted: look for it in the check's timeline on healthchecks.io "
+        ok = healthcheck.Check(url).log(f"ChirpWatcher {__version__} test for {', '.join(names)}: if you read "
+                                        f"this in the check's timeline, these birds' alerts reach healthchecks.io. "
+                                        f"(A log entry: the check's state is unchanged.)")
+        print(f"[alerts] test entry posted to the check of {label}: look for it in its timeline on healthchecks.io "
               "(it accepts pings to any address, so check that it arrived)" if ok else
-              "[alerts] the test entry did NOT arrive (see the line above)")
-    else:
-        print(f"[alerts] healthchecks.io check: {'configured' if not why else why}")
+              f"[alerts] the test entry to the check of {label} did NOT arrive (see the line above)")
 
 
 def cmd_development(args):
