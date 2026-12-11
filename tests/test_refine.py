@@ -126,6 +126,9 @@ def test_refiner_with_store(tmp_path):
     first = ref.perch_inputs
     assert 0 < first < len(evs)  # only edge events
 
+    # A song file whose first pass found no bout needs no audio
+    assert ref.refine([{"path": "b.wav", "source": "bird", "t1": t1, "bouts": []}]) == {"b.wav": []}
+
     # Scores are kept: the same bouts again need no Perch
     ref2 = refine.Refiner(cfg, store, _Model(), _Scorer())
     f2 = dict(f)

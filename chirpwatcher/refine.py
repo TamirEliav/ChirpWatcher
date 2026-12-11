@@ -272,6 +272,10 @@ class Refiner:
             """SELECT path, source FROM files WHERE t2_done = 1 AND COALESCE(is_song, 0) = 0
                AND sound_sec >= 0.5 AND error IS NULL ORDER BY RANDOM() LIMIT 40""").fetchall()
         if len(song) < 8 or len(noise) < 8:
+            who = f"{self.cfg.bird}: " if self.cfg.bird else ""
+            print(f"[refine] {who}not calibrated yet, bouts keep their first-pass edges: needs 8 song bouts of 3 s "
+                  f"or more scoring 0.8 or more (has {len(song)}) and 8 recordings with sound but no song "
+                  f"(has {len(noise)})")
             return None
         rng = np.random.default_rng(0)
         reqs = {"song": [], "noise": []}
@@ -309,9 +313,10 @@ class Refiner:
         if self.cal is None:
             self.calibrate()
         thr, lo = self.cal["thr"], self.cal["lo"]
-        for f in files:
+        out = {f["path"]: [] for f in files if not f["bouts"]}  # nothing to refine (and no audio needed)
+        pending = [f for f in files if f["bouts"]]
+        for f in pending:
             self._prepare(f)
-        out, pending = {}, list(files)
         while pending:
             reqs, still = [], []
             for f in pending:
