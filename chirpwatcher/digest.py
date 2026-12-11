@@ -62,7 +62,7 @@ def _change(now: float, ref: float | None) -> str:
 
 def build(station, day: dt.date) -> tuple[str, str]:
     """(plain text, HTML) digest of `day` for every enabled bird."""
-    from chirpwatcher.report import CSS
+    from chirpwatcher.report import CSS, THEME_JS
     lines = [f"ChirpWatcher digest for {day:%a %Y-%m-%d}", ""]
     rows = []
     for b in station.birds:
@@ -90,7 +90,7 @@ def build(station, day: dt.date) -> tuple[str, str]:
     text = "\n".join(lines)
     alert_html = ("<h2>Alerts</h2><ul>" + "".join(f"<li>{html.escape(a[11:])}</li>" for a in al) + "</ul>") if al else ""
     page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>ChirpWatcher digest {day}</title>
-<style>{CSS}</style></head><body><main><h1>ChirpWatcher digest &middot; {day:%a %Y-%m-%d}</h1>
+<script>{THEME_JS}</script><style>{CSS}</style></head><body><main><h1>ChirpWatcher digest &middot; {day:%a %Y-%m-%d}</h1>
 <div class="tbl"><table><tr><th class="l">Bird</th><th>Song (min)</th><th>Bouts</th><th>vs day before</th>
 <th>vs usual (7-day median)</th><th>First song</th><th>Last song</th><th>Files</th><th>Recorded (h)</th><th>Errors</th></tr>
 {''.join(rows)}</table></div>{alert_html}</main></body></html>"""

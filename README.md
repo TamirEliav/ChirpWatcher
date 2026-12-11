@@ -459,6 +459,13 @@ of a bird's embeddings is a few times faster.
 
 ### Reports
 
+**Light or dark.** Every page has a switch in its top right corner: *auto* (as the system's
+light or dark setting, followed live), *light* or *dark*, remembered in the browser. In dark
+mode the spectrograms are light ink on dark paper and the heatmaps run from the page's own
+colour (nothing) to light (much). The app has the same choice on its toolbar (*Theme*; auto
+follows Windows' app mode). Pages written before 0.18 get the switch when they are rewritten
+(**Rewrite all reports**).
+
 * **Overview** (`reports/index.html`): daily totals (recorded hours, song time, bouts,
   song files); a day x time-of-day **heatmap** (buttons switch between song time, bouts,
   song files, files and recorded time, and the bin size between 5 and 60 minutes); **song

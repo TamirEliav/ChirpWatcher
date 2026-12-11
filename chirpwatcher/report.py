@@ -36,11 +36,19 @@ def _threshold(cfg, df: pd.DataFrame) -> float:
     tags = " ".join(df["t2_model"].dropna().unique())
     return default_threshold(tags)
 
+# Light or dark: THEME_JS (in each page's <head>) sets <html data-theme> to "light" or "dark" before the
+# page is drawn: the reader's choice (the switch in the corner, remembered in the browser) or, on
+# "auto", the system's (prefers-color-scheme), followed live.
 CSS = """
-:root { --bg:#fafafa; --fg:#1d1f21; --muted:#6b7177; --card:#fff; --line:#e3e5e8; --accent:#d1495b; }
-@media (prefers-color-scheme: dark) {
-  :root { --bg:#16181b; --fg:#e6e6e6; --muted:#9aa0a6; --card:#1f2226; --line:#30343a; --accent:#ff6b7d; }
-}
+:root { --bg:#fafafa; --fg:#1d1f21; --muted:#6b7177; --card:#fff; --line:#e3e5e8; --accent:#d1495b;
+        --spec-bg:#fff; color-scheme:light; }
+:root[data-theme=dark] { --bg:#16181b; --fg:#e6e6e6; --muted:#9aa0a6; --card:#1f2226; --line:#30343a;
+        --accent:#ff6b7d; --spec-bg:#1a1a1a; color-scheme:dark; }
+/* greyscale spectrograms (white paper, dark ink) become dark paper, light ink */
+:root[data-theme=dark] img[src^="examples/"], :root[data-theme=dark] img[src^="data:image/png"] { filter:invert(.9); }
+#cwtheme { position:fixed; top:8px; right:10px; z-index:50; font:13px/1 system-ui, sans-serif; cursor:pointer;
+           background:var(--card); color:var(--muted); border:1px solid var(--line); border-radius:14px; padding:5px 9px; }
+#cwtheme:hover { color:var(--fg); border-color:var(--muted); }
 * { box-sizing: border-box; }
 body { margin:0; background:var(--bg); color:var(--fg);
        font:14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
@@ -67,6 +75,59 @@ a { color:var(--accent); }
 .refbar button { font:inherit; font-size:12px; }
 .dn { color:var(--muted); font-weight:normal; }
 """
+
+THEME_JS = """
+(() => {
+  const K = 'cw-theme', root = document.documentElement, mq = matchMedia('(prefers-color-scheme: dark)');
+  const mode = () => { try { return localStorage.getItem(K) || 'auto'; } catch (e) { return 'auto'; } };
+  const apply = () => { const m = mode(); root.dataset.theme = m === 'auto' ? (mq.matches ? 'dark' : 'light') : m;
+                        root.dataset.themeMode = m; label(); plots(); };
+  // Heatmaps: their colour scales run from pale (little) to strong (much); on a dark page nothing is
+  // the page's own colour and the colours are turned around, so more is lighter. Also after a
+  // chart's own buttons change the scale.
+  const flip = cs => {
+    const c = cs.map(s => s[1]).reverse(), n = c.length;
+    const bg = getComputedStyle(root).getPropertyValue('--card').trim() || '#1f2226';
+    return [[0, bg]].concat(c.map((x, i) => [0.3 + 0.7 * i / Math.max(1, n - 1), x]));
+  };
+  const one = gd => {
+    const dk = root.dataset.theme === 'dark', idx = [], val = [];
+    (gd.data || []).forEach((t, i) => {
+      if (!['heatmap', 'histogram2d', 'contour'].includes(t.type) || !Array.isArray(t.colorscale)) return;
+      const now = JSON.stringify(t.colorscale);
+      if (now !== t._cwOut) t._cwLight = t.colorscale;  // set by the page (or a button): the light scale
+      const want = dk ? flip(t._cwLight) : t._cwLight, w = JSON.stringify(want);
+      t._cwOut = w;
+      if (w !== now) { idx.push(i); val.push(want); }
+    });
+    if (idx.length) { gd._cwBusy = true; Plotly.restyle(gd, {colorscale: val}, idx).then(() => { gd._cwBusy = false; }); }
+  };
+  const plots = () => {
+    if (!window.Plotly) return;
+    document.querySelectorAll('.js-plotly-plot').forEach(gd => {
+      if (!gd._cwHooked && gd.on) {
+        gd._cwHooked = true;
+        gd.on('plotly_restyle', () => { if (!gd._cwBusy) setTimeout(() => one(gd), 0); });
+      }
+      one(gd);
+    });
+  };
+  addEventListener('load', plots);
+  const NAMES = {auto: '&#9680; auto', light: '&#9788; light', dark: '&#9790; dark'};
+  const label = () => { const b = document.getElementById('cwtheme');
+    if (b) { b.innerHTML = NAMES[mode()]; b.title = 'Light or dark page (auto: as the system). Click to change; remembered in this browser.'; } };
+  apply();
+  (mq.addEventListener ? mq.addEventListener('change', apply) : mq.addListener(apply));
+  addEventListener('storage', e => { if (e.key === K) apply(); });  // other tabs
+  addEventListener('DOMContentLoaded', () => {
+    const b = document.createElement('button'); b.id = 'cwtheme'; b.type = 'button';
+    b.onclick = () => { const order = ['auto', 'light', 'dark'], m = order[(order.indexOf(mode()) + 1) % 3];
+                        try { localStorage.setItem(K, m); } catch (e) {} apply(); };
+    document.body.appendChild(b); label();
+  });
+})();
+"""
+
 
 # Contents of a long page (the overview): built in the page from its <section class="cwsec">
 # (heading = the section) and the [data-toc] marks inside (panels; data-lv 2 = under a sub-heading).
@@ -210,6 +271,7 @@ def _page(title: str, body: str, ref: dict | None = None, bird: str | None = Non
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)}</title>
+<script>{THEME_JS}</script>
 <script src="plotly.min.js"></script>
 <style>{CSS}{GALLERY_CSS}{SPEC_CSS}{TOC_CSS}</style></head>
 <body><main>{body}</main>{script}</body></html>"""
@@ -378,7 +440,7 @@ SPEC_CSS = """
 #cwpop { position:fixed; z-index:20; display:none; pointer-events:none; background:var(--card);
          border:1px solid var(--line); border-radius:6px; padding:4px 6px; box-shadow:0 4px 14px rgba(0,0,0,.25); }
 #cwpop .pt { font-size:11px; color:var(--muted); margin-bottom:3px; max-width:720px; }
-#cwpop canvas, .ex canvas { display:block; background:#fff; }
+#cwpop canvas, .ex canvas { display:block; background:var(--spec-bg); }
 /* the player: docked at the bottom, the page above it stays in view and usable */
 #cwmodal { position:fixed; left:0; right:0; bottom:0; z-index:30; display:none; justify-content:center;
            pointer-events:none; }
@@ -409,7 +471,7 @@ SPEC_CSS = """
 #cwmodal .seld { display:block; margin-top:3px; }
 #cwmodal .selg { display:flex; flex-wrap:wrap; gap:5px; margin-top:8px; max-height:30vh; overflow:auto; padding:3px; }
 #cwmodal .selk { position:relative; height:64px; border:1px solid var(--line); border-top:3px solid var(--c);
-                 border-radius:3px; background:#fff; cursor:pointer; line-height:0; }
+                 border-radius:3px; background:var(--spec-bg); cursor:pointer; line-height:0; }
 #cwmodal .selk canvas { display:block; }
 #cwmodal .selk span { position:absolute; left:1px; top:1px; font:bold 10px/1 system-ui, sans-serif; color:#fff;
                       background:var(--c); border-radius:2px; padding:1px 3px; }
@@ -1267,9 +1329,10 @@ SPEC_JS = r"""
     const hi = q(0.997), lo = Math.min(q(0.65) + 3, hi - 20);
     const c0 = document.createElement('canvas'); c0.width = nf; c0.height = nb;
     const g = c0.getContext('2d'), img = g.createImageData(nf, nb);
+    const dk = document.documentElement.dataset.theme === 'dark', p0 = dk ? 26 : 255, p1 = dk ? 230 : 0;  // paper, ink
     for (let f = 0; f < nf; f++) for (let k = 0; k < nb; k++) {
       const v = Math.pow(Math.min(1, Math.max(0, (S[f * nb + k] - lo) / (hi - lo))), 0.8), o = ((nb - 1 - k) * nf + f) * 4;
-      img.data[o] = img.data[o + 1] = img.data[o + 2] = 255 * (1 - v); img.data[o + 3] = 255;
+      img.data[o] = img.data[o + 1] = img.data[o + 2] = p0 + (p1 - p0) * v; img.data[o + 3] = 255;
     }
     g.putImageData(img, 0, 0);
     const c = document.createElement('canvas');
@@ -1375,7 +1438,8 @@ SPEC_JS = r"""
     const S = 7, L = LH, o = document.createElement('canvas');
     o.width = c.width; o.height = c.height + 2 * S + L; o.style.background = 'transparent';
     const g = o.getContext('2d'), x = t => (t - a) * pps, B = o.height;
-    g.fillStyle = '#fff'; g.fillRect(0, L + S, c.width, c.height); g.drawImage(c, 0, L + S);
+    g.fillStyle = document.documentElement.dataset.theme === 'dark' ? '#1a1a1a' : '#fff';
+    g.fillRect(0, L + S, c.width, c.height); g.drawImage(c, 0, L + S);
     g.fillStyle = 'rgba(128,128,128,.6)';
     g.fillRect(x(cd[4]), L, (cd[5] - cd[4]) * pps, 1); g.fillRect(x(cd[4]), B - 1, (cd[5] - cd[4]) * pps, 1);
     const all = boutSyllables(cd), labels = [];
@@ -3919,7 +3983,7 @@ GRAPH_CSS = """
 .cwgraph .gtip { position:absolute; display:none; z-index:5; pointer-events:none; background:var(--card); max-width:280px;
                  border:1px solid var(--line); border-radius:6px; padding:4px 6px; font-size:11px; color:var(--muted);
                  box-shadow:0 4px 14px rgba(0,0,0,.25); }
-.cwgraph .gtip img { display:block; height:56px; background:#fff; margin-bottom:3px; }
+.cwgraph .gtip img { display:block; height:56px; background:var(--spec-bg); margin-bottom:3px; }
 """
 
 # The transition graph: nodes = syllable types (size = how common), arrows = transitions (width and

@@ -197,3 +197,21 @@ def test_recent_stations(app, tmp_path, monkeypatch):
     items[1].trigger()
     assert w.path == str(sa.resolve()) and recent_read(prefs["recent"])[0] == str(sa.resolve())
     w.close()
+
+
+def test_theme_dark_and_back(app):
+    from PyQt5.QtGui import QPalette
+    from chirpwatcher.gui import theme
+    light = app.palette().color(QPalette.Window).lightness()
+    assert theme.apply("dark", app) and theme.is_dark()
+    assert app.palette().color(QPalette.Window).lightness() < 80
+    assert theme.mpl_colors()["face"] != "white"
+    assert not theme.apply("light", app) and not theme.is_dark()
+    assert app.palette().color(QPalette.Window).lightness() == light
+
+
+def test_report_pages_have_the_theme_switch():
+    from chirpwatcher.report import CSS, THEME_JS, _page
+    page = _page("t", "<p>x</p>")
+    assert THEME_JS in page and page.index(THEME_JS) < page.index("plotly.min.js")  # before the page is drawn
+    assert ":root[data-theme=dark]" in CSS and "cw-theme" in THEME_JS

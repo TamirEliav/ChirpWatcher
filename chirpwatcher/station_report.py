@@ -12,7 +12,7 @@ import sqlite3
 from pathlib import Path
 
 from chirpwatcher import runtime
-from chirpwatcher.report import CSS
+from chirpwatcher.report import CSS, THEME_JS
 from chirpwatcher.station import Station, species_labels
 
 OK_C, WARN_C, BAD_C, MUTED_C = "#2e8b57", "#d08a00", "#c0392b", "#8a9097"
@@ -330,6 +330,7 @@ Click a bird for its reports.</p>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="300">
 <title>ChirpWatcher station</title>
+<script>{THEME_JS}</script>
 <script src="plotly.min.js"></script>
 <style>{CSS}{STATION_CSS}</style></head>
 <body><main>{body}</main></body></html>"""

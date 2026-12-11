@@ -36,7 +36,7 @@ from chirpwatcher.station import (BIRD_FIELDS, NAME_RE, SPECIES, STATION_FILE_DE
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 DETACHED = (0x00000008 | 0x00000200) if sys.platform == "win32" else 0  # DETACHED_PROCESS | NEW_PROCESS_GROUP
 
-OK_C, WARN_C, BAD_C, MUTED_C = "#2e8b57", "#d08a00", "#c0392b", "#777777"
+OK_C, WARN_C, BAD_C, MUTED_C = "#33a066", "#d08a00", "#d0453a", "#868b90"  # readable on light and dark
 
 # What the GUI opens when started without a file (a file given on the command line always wins)
 START_MODES = ("empty", "station", "last", "file")
@@ -1565,6 +1565,26 @@ class MainWindow(QMainWindow):
         ver.setStyleSheet(f"color:{MUTED_C}; padding: 0 6px")
         self.statusBar().addPermanentWidget(ver)
 
+        # Light or dark (theme.py): auto follows Windows, checked every 20 s
+        from chirpwatcher.gui import theme
+        self.theme_btn = QToolButton()
+        self.theme_btn.setPopupMode(QToolButton.InstantPopup)
+        self.theme_btn.setToolTip("Light or dark windows (auto: as Windows' app mode). The report pages have "
+                                  "their own switch, in their top right corner.")
+        menu, self.theme_group = QMenu(self), QActionGroup(self)
+        for mode in theme.MODES:
+            a = menu.addAction(mode)
+            a.setCheckable(True)
+            a.setData(mode)
+            self.theme_group.addAction(a)
+        self.theme_group.triggered.connect(lambda a: self._set_theme(a.data()))
+        self.theme_btn.setMenu(menu)
+        tb.addWidget(self.theme_btn)
+        self._theme_label()
+        self.theme_timer = QTimer(self)
+        self.theme_timer.timeout.connect(self._theme_follow)
+        self.theme_timer.start(20000)
+
         self.resize(1250, 900)
         if path and Path(path).exists():
             self.load(path)
@@ -1679,6 +1699,34 @@ class MainWindow(QMainWindow):
     def _start_mode(self) -> str:
         m = self.prefs.value("start_mode")
         return m if m in START_MODES else START_DEFAULT
+
+    # ---- light or dark ------------------------------------------------------------------------
+    def _theme_mode(self) -> str:
+        from chirpwatcher.gui import theme
+        m = self.prefs.value("theme", "auto")
+        return m if m in theme.MODES else "auto"
+
+    def _theme_label(self):
+        from chirpwatcher.gui import theme
+        m = self._theme_mode()
+        self.theme_btn.setText({"auto": "◐ Theme: auto", "light": "☀ Theme: light",
+                                "dark": "☾ Theme: dark"}[m])
+        for a in self.theme_group.actions():
+            a.setChecked(a.data() == m)
+        self._theme_dark = theme.is_dark()
+
+    def _set_theme(self, mode: str):
+        from chirpwatcher.gui import theme
+        self.prefs.setValue("theme", mode)
+        theme.apply(mode)
+        self._theme_label()
+
+    def _theme_follow(self):
+        """auto: Windows' app mode changed."""
+        from chirpwatcher.gui import theme
+        if self._theme_mode() == "auto" and theme.system_dark() != theme.is_dark():
+            theme.apply("auto")
+            self._theme_label()
 
     def _start_menu_update(self):
         last, f, cwd = self.prefs.value("last_config"), self.prefs.value("start_file"), os.getcwd()
@@ -2144,6 +2192,8 @@ class MainWindow(QMainWindow):
 def main(config_path: str | None = None):
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("ChirpWatcher")
+    from chirpwatcher.gui import theme
+    theme.apply(QSettings("ChirpWatcher", "gui").value("theme", "auto"), app)
     if config_path is None and len(sys.argv) > 1 and sys.argv[-1].endswith((".yaml", ".yml")):
         config_path = sys.argv[-1]
     w = MainWindow(config_path)

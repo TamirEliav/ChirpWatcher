@@ -47,7 +47,10 @@ class Clip:
 
 def spectrogram_pixmap(path: str, a: float, b: float, pps: int = PPS, height: int = H) -> QPixmap:
     from chirpwatcher.examples import spectrogram_image
+    from chirpwatcher.gui import theme
     img = spectrogram_image(path, a, b, pps=pps, height=height)
+    if theme.is_dark():  # dark paper, light ink
+        img = img.point(lambda v: int(26 + (255 - v) * (230 - 26) / 255))
     data = img.tobytes()
     q = QImage(data, img.width, img.height, img.width, QImage.Format_Grayscale8).copy()
     return QPixmap.fromImage(q)
@@ -531,9 +534,14 @@ class MapPanel(QWidget):
         self.dlg, self.m = dlg, m.reset_index(drop=True)
         self.win = float(m.attrs.get("meta", {}).get("window", 5.0))
         self.xy = self.m[["x", "y"]].to_numpy(np.float64)
-        self.fig = Figure(figsize=(6, 6), tight_layout=True)
+        from chirpwatcher.gui import theme
+        self.mc = theme.mpl_colors()
+        self.fig = Figure(figsize=(6, 6), tight_layout=True, facecolor=self.mc["face"])
         self.canvas = FigureCanvasQTAgg(self.fig)
         self.ax = self.fig.add_subplot(111)
+        self.ax.set_facecolor(self.mc["face"])
+        for sp in self.ax.spines.values():
+            sp.set_color(self.mc["grid"])
         self.ax.set_xticks([])
         self.ax.set_yticks([])
         self.toolbar = NavigationToolbar2QT(self.canvas, self)
@@ -604,7 +612,7 @@ class MapPanel(QWidget):
                                    for k in m["cluster"]])
             for k, g in m[m["cluster"] >= 0].groupby("cluster"):
                 self.labels.append(self.ax.annotate(str(k + 1), (g["x"].median(), g["y"].median()), fontsize=10,
-                                                    weight="bold", ha="center", va="center", color="#222"))
+                                                    weight="bold", ha="center", va="center", color=self.mc["edge"]))
         elif mode == "day":
             d = ((m["time"] - m["time"].min()).dt.total_seconds() / 86400).to_numpy()
             self.sc.set_cmap("viridis")
@@ -629,7 +637,7 @@ class MapPanel(QWidget):
         k = [(p, round(s, 2)) in keys for p, s in zip(self.m["path"], self.m["start"])]
         sel = self.m[np.array(k, bool)] if len(k) else self.m.iloc[:0]
         if len(sel):
-            self.marked = self.ax.scatter(sel["x"], sel["y"], s=30, facecolors="none", edgecolors="#111",
+            self.marked = self.ax.scatter(sel["x"], sel["y"], s=30, facecolors="none", edgecolors=self.mc["edge"],
                                           linewidths=0.9)
         self.canvas.draw_idle()
 

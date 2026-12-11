@@ -198,7 +198,7 @@ GALLERY_CSS = """
 .exh a { color:var(--muted); }
 .exs { overflow-x:auto; overflow-y:hidden; border-radius:4px; }
 .exw { position:relative; cursor:pointer; }
-.exw img { display:block; background:#fff; }
+.exw img { display:block; background:var(--spec-bg, #fff); }
 .exe { position:absolute; top:0; height:%dpx; width:0; margin-left:-1px; border-left:2px solid #c62839; pointer-events:none; }
 .exe.o { margin-left:0; border-left:1px dashed rgba(198,40,57,.75); }
 .exlane { position:relative; height:15px; margin-top:2px; }
@@ -211,6 +211,8 @@ GALLERY_CSS = """
 .exj { position:absolute; top:0; bottom:16px; border-left:2px dashed rgba(60,60,60,.75); pointer-events:none; }
 .exj span { position:absolute; top:3px; left:4px; font-size:10px; white-space:nowrap; color:#333;
             background:rgba(255,255,255,.85); padding:0 3px; border-radius:3px; }
+:root[data-theme=dark] .exj { border-left-color:rgba(225,225,225,.7); }
+:root[data-theme=dark] .exj span { color:#ddd; background:rgba(22,24,27,.85); }
 .exp { position:absolute; top:0; height:%dpx; width:2px; margin-left:-1px; background:#1e88e5;
        box-shadow:0 0 3px #1e88e5; pointer-events:none; display:none; }
 .ex.on .exp { display:block; }
