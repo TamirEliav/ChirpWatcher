@@ -60,7 +60,10 @@ def resegment(cfg, store, only_missing: bool = False, threshold: float | None = 
             if progress:
                 print(f"  bouts: {i + 1}/{len(todo)} song files ({(i + 1) / (time.time() - t0):.0f}/s)", flush=True)
     con.commit()
-    return {"threshold": thr, "song_files": len(todo), "bouts": n_bouts, "empty": n_empty, "errors": errors,
+    from chirpwatcher import joins
+    joins.link(cfg, store)
+    joined = con.execute("SELECT COUNT(*) FROM bouts WHERE cont = 1").fetchone()[0]
+    return {"threshold": thr, "song_files": len(todo), "bouts": n_bouts, "joined": joined, "empty": n_empty, "errors": errors,
             "seconds": time.time() - t0}
 
 

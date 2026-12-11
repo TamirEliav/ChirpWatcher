@@ -75,6 +75,8 @@ DEFAULTS: dict[str, Any] = {
         "zero_shot_logit_offset": 0.0,  # added to the target logit before the sigmoid
         "bout_gap_seconds": 0.5,     # song sound closer than this = one bout (rendition)
         "bout_min_seconds": 0.3,     # shorter bouts are dropped
+        "join_files": True,          # a bout running into the next recording (back to back) is one bout
+        "join_files_max_gap_seconds": 0.1,  # "back to back": the next file starts within this of the end
     },
     "report": {
         "day_start_hour": 0,         # a "day" starts at this local hour

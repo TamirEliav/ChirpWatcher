@@ -57,6 +57,12 @@ SECTIONS = [
          "Song sound separated by less than this counts as one bout. Re-cut with `chirpwatcher bouts`."),
         ("song.bout_min_seconds", "Shortest song bout (s)", "float", (0.0, 5.0, 0.1),
          "Shorter bouts are dropped."),
+        ("song.join_files", "Join bouts across back-to-back recordings", "bool", None,
+         "A song that runs from the end of one recording into the next (a recorder writing e.g. 60 s files) "
+         "counts as one bout, and the player shows the two recordings as one."),
+        ("song.join_files_max_gap_seconds", "Back-to-back recordings: at most apart (s)", "float",
+         (0.0, 5.0, 0.05), "Two recordings are back to back when the second starts within this of the end of "
+         "the first. The silence across the boundary must still be shorter than the bout join above."),
     ]),
     ("Performance", False, [
         ("resources.max_threads", "CPU threads", "int", (1, CPU),

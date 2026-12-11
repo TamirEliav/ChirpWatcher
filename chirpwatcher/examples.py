@@ -21,6 +21,7 @@ FMAX = 12000
 def pick_examples(bouts: pd.DataFrame, k: int = 8) -> pd.DataFrame:
     """Up to k bouts spread over the day: the best-scoring bout of each time slice.
     Very short bouts are avoided when longer ones exist."""
+    bouts = _one_file(bouts)
     if bouts.empty:
         return bouts
     b = bouts.sort_values("time").reset_index(drop=True)
@@ -34,8 +35,15 @@ def pick_examples(bouts: pd.DataFrame, k: int = 8) -> pd.DataFrame:
     return b.loc[picks]
 
 
+def _one_file(bouts: pd.DataFrame) -> pd.DataFrame:
+    """Bouts inside one recording (an example image shows one file; a bout running into the next
+    recording is seen whole in the page's player)."""
+    return bouts[bouts["n_files"] == 1] if "n_files" in bouts else bouts
+
+
 def best_per_day(bouts: pd.DataFrame, n_days: int = 40) -> pd.DataFrame:
     """The best bout of each day (score, preferring bouts of at least 1 s), newest days first."""
+    bouts = _one_file(bouts)
     if bouts.empty:
         return bouts
     b = bouts.assign(_ok=bouts["dur"] >= 1.0)
@@ -149,7 +157,7 @@ def gallery(bouts: pd.DataFrame, reports_dir: Path, caption=None, all_bouts: pd.
         k = int((fb["onset"] < float(r.onset) - 1e-6).sum()) + 1
         marks = "".join(
             f'<div class="exo" style="left:{(on - a) * PX_PER_S:.0f}px;width:{max(2.0, (off - on) * PX_PER_S):.0f}px"></div>'
-            for on, off in zip(fb["onset"].astype(float), fb["offset"].astype(float))
+            for on, off in zip(fb["onset"].astype(float), fb["offset"].astype(float).clip(upper=b))
             if off > a and on < b and abs(on - float(r.onset)) > 1e-6)
         which = f"bout {k} of {len(fb)}" if len(fb) > 1 else "the only bout"
         rows.append(
@@ -178,6 +186,9 @@ GALLERY_CSS = """
        border-left:2px solid rgba(209,73,91,.8); border-right:2px solid rgba(209,73,91,.8); pointer-events:none; }
 .exo { position:absolute; top:0; height:%dpx; background:rgba(209,73,91,.10); pointer-events:none;
        border-top:3px solid rgba(209,73,91,.55); }
+.exj { position:absolute; top:0; bottom:16px; border-left:2px dashed rgba(60,60,60,.75); pointer-events:none; }
+.exj span { position:absolute; top:3px; left:4px; font-size:10px; white-space:nowrap; color:#333;
+            background:rgba(255,255,255,.85); padding:0 3px; border-radius:3px; }
 .exp { position:absolute; top:0; height:%dpx; width:2px; margin-left:-1px; background:#1e88e5;
        box-shadow:0 0 3px #1e88e5; pointer-events:none; display:none; }
 .ex.on .exp { display:block; }

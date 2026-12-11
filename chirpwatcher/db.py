@@ -74,6 +74,7 @@ MIGRATIONS = [
     ("windows", "vocal", "REAL"),
     ("files", "song_bouts", "INTEGER"),     # number of song bouts (renditions) in the file
     ("files", "song_bout_sec", "REAL"),     # summed bout durations = song time
+    ("bouts", "cont", "INTEGER DEFAULT 0"), # 1 = continues the previous file's last bout (joins.py)
 ]
 
 
@@ -221,8 +222,10 @@ class Store:
         df["rec_time"] = pd.to_datetime(df["rec_time"], format="ISO8601", errors="coerce")
         return df
 
-    def bouts_df(self, paths: list[str] | None = None) -> pd.DataFrame:
-        """Bouts joined with their file's recording time; adds absolute onset 'time'."""
+    def bouts_df(self, paths: list[str] | None = None, joined: bool = False) -> pd.DataFrame:
+        """Bouts joined with their file's recording time; adds absolute onset 'time'.
+        joined: one row per bout, a bout that runs into the next recording(s) as one row
+        (see joins.collapse; with `paths`, only pieces of those files are read)."""
         q = "SELECT b.*, f.rec_time, f.source FROM bouts b JOIN files f ON f.path = b.path"
         if paths is None:
             df = pd.read_sql_query(q, self.con)
@@ -237,6 +240,9 @@ class Store:
         df["rec_time"] = pd.to_datetime(df["rec_time"], format="ISO8601", errors="coerce")
         df["time"] = df["rec_time"] + pd.to_timedelta(df["onset"].astype(float), unit="s")
         df["dur"] = df["offset"].astype(float) - df["onset"].astype(float)
+        if joined:
+            from chirpwatcher.joins import collapse
+            df = collapse(df)
         return df
 
     def windows_df(self, paths: list[str] | None = None) -> pd.DataFrame:

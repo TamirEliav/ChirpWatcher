@@ -211,7 +211,8 @@ def _bouts(cfg, store, only_missing: bool = False, threshold=None):
         return
     r = resegment(cfg, store, only_missing=only_missing, threshold=threshold)
     print(f"[bouts] {_who(cfg)}{r['bouts']:,} song bouts in {r['song_files']:,} song files "
-          f"(threshold {r['threshold']}) in {r['seconds']:.0f}s" + (f"; {r['errors']} unreadable" if r["errors"] else ""))
+          f"(threshold {r['threshold']}) in {r['seconds']:.0f}s" + (f"; {r['errors']} unreadable" if r["errors"] else "")
+          + (f"; {r['joined']:,} run on into the next recording and count once" if r.get("joined") else ""))
 
 
 def cmd_bouts(args):

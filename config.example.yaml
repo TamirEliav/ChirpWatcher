@@ -78,6 +78,10 @@ song:
   vocal_threshold: 0.5         # species score above this counts as "bird sound" (calls or song)
   bout_gap_seconds: 0.5        # song sound closer than this is one bout
   bout_min_seconds: 0.3        # shorter bouts are dropped (`chirpwatcher bouts` re-cuts after a change)
+  join_files: true             # a song running across back-to-back recordings (e.g. a recorder writing
+                               # 60 s files) is one bout, not one per file
+  join_files_max_gap_seconds: 0.1  # files count as back to back when the next starts within this of the
+                               # end of the previous (same bird/source)
   zero_shot_logit_offset: 0.0
 
 report:

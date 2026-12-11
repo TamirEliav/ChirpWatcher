@@ -67,7 +67,10 @@ def tables(cfg, df: pd.DataFrame, bouts: pd.DataFrame) -> tuple[pd.DataFrame, pd
         "start_time": b["time"].dt.strftime("%Y-%m-%d %H:%M:%S.%f").str[:-3],
         "duration_s": b["dur"].round(3), "score": b["score"].round(3),
         "file": [here(p) for p in b["path"]], "file_time": b["rec_time"].dt.strftime("%Y-%m-%d %H:%M:%S"),
-        "onset_s": b["onset"].astype(float).round(3), "offset_s": b["offset"].astype(float).round(3)})
+        "onset_s": b["onset"].astype(float).round(3), "offset_s": b["offset"].astype(float).round(3),
+        # a bout that runs into the next recording(s) (song.join_files): how many files, and the others
+        "n_files": b["n_files"] if "n_files" in b else 1,
+        "next_files": [" | ".join(here(q) for q, _ in parts[1:]) for parts in b["parts"]] if "parts" in b else ""})
     return days_t, bouts_t
 
 
@@ -94,7 +97,7 @@ def prepared(cfg, store) -> tuple[pd.DataFrame, pd.DataFrame]:
     from chirpwatcher.report import _prepare, _prepare_bouts
     shift = int(cfg["report"]["day_start_hour"])
     df = _prepare(store.files_df(), shift)
-    bouts = _prepare_bouts(store.bouts_df(), set(df.loc[df["status"] == "song", "path"]), shift)
+    bouts = _prepare_bouts(store.bouts_df(joined=True), set(df.loc[df["status"] == "song", "path"]), shift)
     return df, bouts
 
 
@@ -105,6 +108,35 @@ def pick_spread(times: pd.Series, n: int) -> np.ndarray:
         return np.arange(len(times))
     order = np.argsort(times.to_numpy())
     return np.sort(order[np.linspace(0, len(order) - 1, n).round().astype(int)])
+
+
+def read_span(parts, lo: float, hi: float) -> tuple[np.ndarray, int]:
+    """Audio (int16, frames x channels) from `lo` to `hi` seconds after the start of the first of
+    `parts` ((path, seconds from the first file's start), ...): a bout that runs across back-to-back
+    recordings is read from each of them and put together (silence where they do not meet)."""
+    from chirpwatcher import audio
+    got, sr0 = [], None
+    for path, at in parts:
+        info = audio.info(path)
+        sr, n = int(info["samplerate"]), int(info["frames"])
+        if sr0 is None:
+            sr0 = sr
+        elif sr != sr0:
+            break  # a different sample rate: keep what fits together
+        a, z = max(0, int(round((lo - at) * sr))), min(n, int(round((hi - at) * sr)))
+        if z > a:
+            x, _ = audio.read(path, start=a, stop=z, dtype="int16", always_2d=True)
+            got.append((int(round((at - lo) * sr)) + a, x))
+    if not got:
+        raise ValueError("nothing to read")
+    if len(got) == 1:
+        return got[0][1], sr0
+    ch = min(x.shape[1] for _, x in got)
+    start = min(p for p, _ in got)
+    out = np.zeros((max(p + len(x) for p, x in got) - start, ch), np.int16)
+    for p, x in got:
+        out[p - start:p - start + len(x)] = x[:, :ch]
+    return out, sr0
 
 
 def export_clips(cfg, store, out: Path, days=None, per_day: int = 20, pad: float = 0.5,
@@ -130,11 +162,7 @@ def export_clips(cfg, store, out: Path, days=None, per_day: int = 20, pad: float
     rows = []
     for i, r in enumerate(sel.itertuples()):
         try:
-            info = audio.info(r.path)
-            sr, n = int(info["samplerate"]), int(info["frames"])
-            a = max(0, int((float(r.onset) - pad) * sr))
-            z = min(n, int((float(r.offset) + pad) * sr))
-            x, _ = audio.read(r.path, start=a, stop=z, dtype="int16", always_2d=True)
+            x, sr = read_span(getattr(r, "parts", None) or ((r.path, 0.0),), float(r.onset) - pad, float(r.offset) + pad)
         except Exception as err:
             progress(f"[clips] skipped {r.path}: {type(err).__name__}: {err}")
             continue

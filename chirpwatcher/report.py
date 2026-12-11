@@ -1167,6 +1167,34 @@ SPEC_JS = r"""
     while (decoded.size > 6) decoded.delete(decoded.keys().next().value);
     return v;
   }
+  // A bout that runs into the next recording(s) (back to back, see joins.py): window.CW_JOIN maps a
+  // file number to [next file number, seconds from this file's start to the next one's]. audioSpan
+  // reads on into the next recordings until `until` (seconds from file i's start) and returns them as
+  // one recording: x and a WAV of it (file) on one timeline from file i's start, parts = [{i, name, at}].
+  const joinOf = i => (window.CW_JOIN || {})[i];
+  async function audioSpan(i, until) {
+    const au = await audio(i), nx = joinOf(i);
+    if (!nx || !(until > au.dur + 0.01)) return au;
+    let bu;
+    try { bu = await audioSpan(nx[0], until - nx[1]); } catch (e) { return au; }  // not readable: this one only
+    if (bu.sr !== au.sr) return au;
+    const k = Math.max(0, Math.round(nx[1] * au.sr)), x = new Float32Array(k + bu.x.length);
+    x.set(au.x.subarray(0, Math.min(au.x.length, k)));  // a little overlap: the next file wins
+    x.set(bu.x, k);
+    const parts = [{i, name: au.file.name, at: 0},
+                   ...(bu.parts || [{i: nx[0], name: bu.file.name, at: 0}]).map(p => ({...p, at: p.at + nx[1]}))];
+    const file = new File([wavBlob(x, au.sr)], parts.map(p => p.name.replace(/\.[^.]*$/, '')).join('+') + '.wav',
+                          {type: 'audio/wav'});
+    return {x, sr: au.sr, dur: x.length / au.sr, file, parts};
+  }
+  function wavBlob(x, sr) {  // 16-bit mono WAV
+    const b = new ArrayBuffer(44 + 2 * x.length), v = new DataView(b), str = (o, t) => [...t].forEach((c, k) => v.setUint8(o + k, c.charCodeAt(0)));
+    str(0, 'RIFF'); v.setUint32(4, 36 + 2 * x.length, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+    v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true); v.setUint32(28, 2 * sr, true);
+    v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, 2 * x.length, true);
+    for (let k = 0; k < x.length; k++) v.setInt16(44 + 2 * k, Math.max(-1, Math.min(1, x[k])) * 32767, true);
+    return new Blob([b], {type: 'audio/wav'});
+  }
   function readWav(buf) {
     const dv = new DataView(buf);
     if (buf.byteLength < 44 || dv.getUint32(0) !== 0x52494646 || dv.getUint32(8) !== 0x57415645) return null;
@@ -1371,18 +1399,33 @@ SPEC_JS = r"""
     return o;
   }
   const span = (cd, bouts, au) => cd[1] >= 0 ? [cd[1], cd[2]] : (bouts.length ? bouts[0] : [0, Math.min(au.dur, 5)]);
+  // The bouts to draw for file i's view: its own, those of the recordings stitched after it (au.parts),
+  // and a bout that began in the previous recording (from before 0 s).
+  function boutsIn(i, au) {
+    const out = fileBouts(i).slice();
+    for (const p of (au.parts || []).slice(1)) for (const b of fileBouts(p.i)) out.push([b[0] + p.at, b[1] + p.at]);
+    for (const [k, v] of Object.entries(window.CW_JOIN || {}))
+      if (v[0] === i) for (const b of fileBouts(+k)) if (b[1] > v[1]) out.push([b[0] - v[1], b[1] - v[1]]);
+    return out.sort((u, v) => u[0] - v[0]);
+  }
+  // how far a view reads: a bout's end (into the next recording when it runs on), else the file
+  const reach = cd => cd[3] === SYL || cd[3] === 1 ? 0 : cd[1] >= 0 ? cd[2] : (fileBouts(cd[0])[0] || [0, 0])[1];
+  const audioFor = cd => audioSpan(cd[0], reach(cd));
+  const aname = au => esc(au.parts ? au.parts.map(p => p.name).join(' + ') : au.file.name);
   function head(cd, bouts, au) {
     if (cd[3] === SYL) {
       const n = bouts.length, k = bouts.findIndex(b => Math.abs(b[0] - cd[4]) < 1e-3), s = sylInfo(cd);
       return `syllable <b style="color:${s.color}">${esc(s.name)}</b> (${Math.round((cd[2] - cd[1]) * 1000)} ms at ` +
         `${cd[1].toFixed(2)} s) in ${n > 1 && k >= 0 ? `bout ${k + 1} of ${n}` : 'its bout'} ` +
-        `(${(cd[5] - cd[4]).toFixed(1)} s) &middot; ${esc(au.file.name)} (${au.dur.toFixed(0)} s)`;
+        `(${(cd[5] - cd[4]).toFixed(1)} s) &middot; ${aname(au)} (${au.dur.toFixed(0)} s)`;
     }
     const n = bouts.length, [a] = span(cd, bouts, au), k = bouts.findIndex(b => Math.abs(b[0] - a) < 1e-3);
     const what = cd[3] === 1 ? `window ${cd[1].toFixed(1)}&ndash;${cd[2].toFixed(1)} s` + (n ? ` (${n} song bout${n === 1 ? '' : 's'} in the file)` : '')
       : cd[1] >= 0 ? (n > 1 ? `bout ${k + 1} of ${n}` : 'the only bout') +
       ` (${(cd[2] - cd[1]).toFixed(1)} s at ${cd[1].toFixed(1)} s)` : `${n} song bout${n === 1 ? '' : 's'}`;
-    return `${what} &middot; ${esc(au.file.name)} (${au.dur.toFixed(0)} s)`;
+    return `${what} &middot; ${aname(au)} (${au.dur.toFixed(0)} s)` +
+      (au.parts ? ` &middot; <span title="the song runs on from one recording into the next: shown and played as one">` +
+                  `${au.parts.length} recordings, back to back</span>` : '');
   }
 
   // ---- the switch
@@ -1412,9 +1455,9 @@ SPEC_JS = r"""
   function say(html) { pop.innerHTML = '<div class="pt">' + html + '</div>'; pop.style.display = 'block'; place(); }
   function show(cd) {
     const t = ++tok; clearTimeout(timer);
-    timer = setTimeout(() => audio(cd[0]).then(au => {
+    timer = setTimeout(() => audioFor(cd).then(au => {
       if (t !== tok) return;
-      const bouts = fileBouts(cd[0]), [on, off] = span(cd, bouts, au);
+      const bouts = boutsIn(cd[0], au), [on, off] = span(cd, bouts, au);
       pop.innerHTML = '<div class="pt">' + head(cd, bouts, au) + '</div>';
       if (cd[3] === SYL) {  // zoomed in: half a second either side, at 300 px/s
         const a = Math.max(0, on - 0.5), b = Math.min(au.dur, off + 0.5);
@@ -1460,7 +1503,7 @@ SPEC_JS = r"""
     modal.style.display = 'flex';
     body.innerHTML = '<p class="note">reading the recording&hellip;</p>';
     let au;
-    try { au = await audio(cd[0]); } catch (e) {
+    try { au = await audioFor(cd); } catch (e) {
       body.innerHTML = '<p class="note">' + esc(e.message) + '</p>';
       if (e.url) {  // playing is allowed even where reading is not
         const el = document.createElement('audio');
@@ -1472,16 +1515,20 @@ SPEC_JS = r"""
       showFolder();
       return;
     }
-    const syl = cd[3] === SYL, bouts = fileBouts(cd[0]), [on, off] = span(cd, bouts, au), d = au.dur;
+    const syl = cd[3] === SYL, bouts = syl ? fileBouts(cd[0]) : boutsIn(cd[0], au), [on, off] = span(cd, bouts, au), d = au.dur;
     const pps = syl ? 300 : 90, H = 140, M = syl ? 30 : 60;
     let a = 0, b = d;
     if (syl) { a = Math.max(0, cd[4] - 0.5); b = Math.min(d, cd[5] + 0.5); }
     if (b - a > M) { a = Math.floor(Math.min(Math.max(0, (on + off) / 2 - M / 2), d - M)); b = Math.min(d, a + M); }
     const px = t => ((t - a) * pps).toFixed(0), w = Math.max(40, Math.round((b - a) * pps));
     const marks = syl ? '' : bouts.filter(x => x[1] > a && x[0] < b && Math.abs(x[0] - on) > 1e-3)
-      .map(x => `<div class="exo" style="left:${px(x[0])}px;width:${Math.max(2, (x[1] - x[0]) * pps).toFixed(0)}px"></div>`).join('');
+      .map(x => [Math.max(a, x[0]), Math.min(b, x[1])])
+      .map(x => `<div class="exo" style="left:${px(x[0])}px;width:${Math.max(2, (x[1] - x[0]) * pps).toFixed(0)}px"></div>`).join('')
+      + (au.parts || []).slice(1).filter(p => p.at > a && p.at < b)  // where one recording ends and the next starts
+        .map(p => `<div class="exj" style="left:${px(p.at)}px"><span>${esc(p.name)} &rarr;</span></div>`).join('');
+    const fa = Math.max(a, on), fz = Math.min(b, off);
     const frame = !syl && (cd[1] >= 0 || bouts.length)
-      ? `<div class="exb" style="left:${px(on)}px;width:${Math.max(2, (off - on) * pps).toFixed(0)}px"></div>` : '';
+      ? `<div class="exb" style="left:${px(fa)}px;width:${Math.max(2, (fz - fa) * pps).toFixed(0)}px"></div>` : '';
     const step = syl ? 0.5 : 5, tick = syl ? pps / 10 : pps;  // ruler: labels every step s, ticks every 0.1 / 1 s
     let ticks = '';
     for (let t = Math.ceil(a / step) * step; t <= b + 1e-9; t += step)
@@ -2130,7 +2177,9 @@ EXAMPLES_NOTE = ("Each row is the whole file (0&ndash;12 kHz; scroll sideways). 
 
 BOUT_NOTE = ('<p class="note">Song bout = a run of song sound with no silence longer than {gap} s inside it '
              "(roughly one rendition, motifs and their short gaps included); song time = summed bout "
-             "durations. A song file is a file with at least one song window, whatever its length.</p>")
+             "durations. A song file is a file with at least one song window, whatever its length.{join}</p>")
+JOIN_NOTE = (" A bout that runs from the end of one recording into the next (back to back) counts once, "
+             "with its first recording; the player shows the recordings as one.")
 
 
 def daily_page(df_day: pd.DataFrame, bouts_day: pd.DataFrame, day: dt.date, days: list, cfg,
@@ -2141,8 +2190,10 @@ def daily_page(df_day: pd.DataFrame, bouts_day: pd.DataFrame, day: dt.date, days
 
     # this day's recordings, numbered for its plots, examples and table (the page's own list)
     a = df_day[df_day["t2_done"] == 1]
-    files_js, fidx = inline_recordings(reports_dir, sorted(set(a["path"]) | set(bouts_day["path"])),
-                                       cfg["watch"]["roots"])
+    from chirpwatcher.joins import part_paths
+    files_js, fidx = inline_recordings(reports_dir, sorted(set(a["path"]) | set(bouts_day["path"])
+                                                           | part_paths(bouts_day)), cfg["watch"]["roots"])
+    files_js += _join_js(bouts_day, fidx)
 
     i = days.index(day)
     prev_l = f'<a href="{days[i - 1]}.html">&larr; {days[i - 1]}</a>' if i > 0 else ""
@@ -2244,7 +2295,7 @@ def daily_page(df_day: pd.DataFrame, bouts_day: pd.DataFrame, day: dt.date, days
             '<div class="tbl"><table><thead><tr><th class="l">file</th><th class="l">source</th><th>time</th>'
             "<th>file (s)</th><th>song (s)</th><th>bouts</th><th>max score</th><th>song windows</th></tr></thead>"
             f"<tbody>{rows}</tbody></table></div>")
-    parts.append(BOUT_NOTE.format(gap=cfg["song"]["bout_gap_seconds"]))
+    parts.append(BOUT_NOTE.format(gap=cfg["song"]["bout_gap_seconds"], join=JOIN_NOTE if cfg["song"].get("join_files", True) else ""))
     return _page(f"ChirpWatcher {day}", "".join(parts), ref=ref, bird=cfg.bird)
 
 
@@ -2791,8 +2842,16 @@ SPEC_BAR = ('<div class="refbar" id="cwspec"><label><input type="checkbox"> Show
 def _overview_paths(df: pd.DataFrame, bouts: pd.DataFrame) -> set:
     """Recordings the overview's plots and examples point at."""
     _, sf_song, sf_other, _ = _score_files(df)
+    from chirpwatcher.joins import part_paths
     return (set(df.loc[df["status"] == "song", "path"]) | set(bouts["path"]) | set(sf_song["path"])
-            | set(sf_other["path"]) | set(best_per_day(bouts, 60)["path"]))
+            | set(sf_other["path"]) | set(best_per_day(bouts, 60)["path"]) | part_paths(bouts))
+
+
+def _join_js(bouts: pd.DataFrame, fidx: dict) -> str:
+    """window.CW_JOIN for the player: bouts that run into the next recording (joins.page_links)."""
+    from chirpwatcher.joins import page_links
+    links = page_links(bouts, fidx)
+    return f"<script>window.CW_JOIN = {json.dumps(links)};</script>" if links else ""
 
 
 def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, reports_dir: Path,
@@ -2857,7 +2916,8 @@ def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, r
     if fidx is None:
         fidx = write_recordings(reports_dir, sorted(_overview_paths(df, bouts)), cfg["watch"]["roots"])
     # The spectrogram bar stays outside the sections, so it stays at the top all the way down.
-    parts.append(SPEC_BAR.format(where="the raster, score plot" + (" or sound map" if m is not None else "")))
+    parts.append(_join_js(bouts, fidx)
+                 + SPEC_BAR.format(where="the raster, score plot" + (" or sound map" if m is not None else "")))
     parts.append(_section("bouts", "Every bout", "".join([
         _anchor("raster", "Song raster") + _raster(song, bouts, days, shift, fidx, events),
         _anchor("scores", "Song score over time") + _score_plot(df, bouts, days, _threshold(cfg, df), fidx,
@@ -2874,7 +2934,7 @@ def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, r
                                         all_bouts=bouts[bouts["path"].isin(set(ex["path"]))], file_index=fidx)))
 
     parts.append(_section("days", "Days", _summary_table(df, link_days=True)
-                          + BOUT_NOTE.format(gap=cfg["song"]["bout_gap_seconds"])))
+                          + BOUT_NOTE.format(gap=cfg["song"]["bout_gap_seconds"], join=JOIN_NOTE if cfg["song"].get("join_files", True) else "")))
     return _page("ChirpWatcher overview", "".join(parts), ref=ref, bird=cfg.bird)
 
 
@@ -4499,9 +4559,12 @@ def write_reports(cfg, store, only_days: set | None = None, overview: bool = Tru
     if df.empty:
         print("[report] no files in the database yet")
         return out
+    from chirpwatcher import joins
+    if joins.link(cfg, store):  # the settings changed since the bouts were linked: counts first
+        df = store.files_df()
     shift = int(cfg["report"]["day_start_hour"])
     df = _prepare(df, shift)
-    bouts = _prepare_bouts(store.bouts_df(), set(df.loc[df["status"] == "song", "path"]), shift)
+    bouts = _prepare_bouts(store.bouts_df(joined=True), set(df.loc[df["status"] == "song", "path"]), shift)
     tags = ", ".join(sorted(t for t in df["t2_model"].dropna().unique())) or "none"
     days = sorted(df["day"].unique())
     ref = day_ref(cfg, df)

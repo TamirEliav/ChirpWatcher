@@ -108,6 +108,8 @@ def _song_bouts(cfg, store, bouts: pd.DataFrame | None = None) -> pd.DataFrame:
     if bouts is None:
         from chirpwatcher.exports import prepared
         _, bouts = prepared(cfg, store)
+    if "n_files" in bouts:  # syllables are cut from one recording: not bouts running into the next
+        bouts = bouts[bouts["n_files"] == 1]
     return bouts[(bouts["offset"] - bouts["onset"]) >= 0.2]
 
 

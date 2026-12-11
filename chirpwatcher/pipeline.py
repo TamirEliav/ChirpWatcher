@@ -222,6 +222,8 @@ class Processor:
             stats["t2"] += self._flush(queue, stats)
         self._write_embeddings()
         self.store.commit()
+        from chirpwatcher import joins
+        joins.link(self.cfg, self.store)  # bouts running into the next recording (back to back)
         stats["seconds"] = time.time() - t_start
         return stats
 

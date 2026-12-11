@@ -402,13 +402,20 @@ twenty. So the reports count three things:
 * **song bouts**: stretches of song inside a file. Sound (tier 1) inside windows scored as
   song is cut into runs; runs closer than `song.bout_gap_seconds` (0.5 s) are joined and
   runs shorter than `song.bout_min_seconds` (0.3 s) dropped. A bout is a burst of song
-  (one or more motifs), not a motif count;
+  (one or more motifs), not a motif count. A bout that runs from the end of one recording
+  into the next is one bout when the recordings are back to back (`song.join_files`, on by
+  default: the next file starts within `song.join_files_max_gap_seconds`, 0.1 s, of the end
+  of the previous one, and the silence across the boundary is shorter than the bout gap).
+  It counts with its first recording, and the report's player shows and plays the
+  recordings as one, with a dashed line where one ends;
 * **song time**: the summed length of the bouts, so it measures how much the bird sang,
   not how many 5 s windows or files contained song.
 
 Bouts are found while a file is analysed and kept in the database (`bouts` table: file,
-onset, offset, score). After `rescore`/`rethreshold` they are re-cut automatically; after
-changing the `bout_*` settings run `chirpwatcher bouts`. Databases made before bouts
+onset, offset, score, and `cont` = 1 for the part of a bout that continues the previous
+recording's). After `rescore`/`rethreshold` they are re-cut automatically; after
+changing the `bout_*` settings run `chirpwatcher bouts`. The `join_files` settings need no
+re-cut: they take effect when the reports are next written. Databases made before bouts
 existed get them on the next `scan` or when the watcher starts (`bouts --missing` does
 the same by hand).
 
