@@ -618,6 +618,11 @@ Healthchecks), and the judging happens there:
 * While the watcher is running **and nothing critical stands for its birds**, it pings the
   check every `ping_minutes` ("all is well", with a short status of each of its birds). If
   the pings stop for longer than the grace period set on healthchecks.io, it notifies you.
+  Each bird's status, and every alert sent to the check, says how much it sang today against
+  its usual by this time of day (the median of the recorded days of the week before, as on the
+  station page), e.g. `song today 12.0 min, usual by now 16.7 min (72%, normal); a whole day
+  usually 50 min`. The words follow the station page's colours: above usual from 130%, normal
+  from 70%, low from 35%, very low below that.
 * A **critical** alert takes the check down at once (`/fail`); it stays down, re-posted every
   `refail_minutes`, until the alert is over. Every other alert, and every "ok again", is an
   entry in the check's timeline (`/log`) that notifies nobody.

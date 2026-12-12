@@ -138,9 +138,10 @@ def song_so_far(con, shift: int, now: dt.datetime | None = None, n_days: int = U
     prev = [d for d in prev if d in rec_days]
     so_far = float(cum(today, np.array([now_s]))[0])
     usual = float(np.median([cum(d, np.array([now_s]))[0] for d in prev])) if len(prev) >= 3 else None
+    usual_day = float(np.median([cum(d, np.array([86400.0]))[0] for d in prev])) if len(prev) >= 3 else None
     g_now = grid[grid <= now_s]
     curve_usual = (np.median([cum(d, grid) for d in prev], axis=0) / 60).round(2).tolist() if len(prev) >= 3 else []
-    return {"today": today, "so_far": so_far, "usual": usual, "n_usual": len(prev),
+    return {"today": today, "so_far": so_far, "usual": usual, "usual_day": usual_day, "n_usual": len(prev),
             "grid_min": (grid / 60).tolist(), "curve_today": (cum(today, g_now) / 60).round(2).tolist(),
             "curve_usual": curve_usual}
 

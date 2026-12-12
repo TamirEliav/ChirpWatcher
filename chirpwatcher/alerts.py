@@ -288,9 +288,10 @@ class Alerter:
         check.send_later("fail" if d == "critical" else "log", text)
 
     def update(self, bird: str, current: dict[str, str], pol: Policy | None = None,
-               now: dt.datetime | None = None) -> list[str]:
+               now: dt.datetime | None = None, note: str = "") -> list[str]:
         """Record this check's alerts of `bird` ({rule: message}); new and cleared ones are logged and
-        sent by their disposition. Returns the new lines."""
+        sent by their disposition (with `note`, e.g. the bird's song today, under the line). Returns
+        the new lines."""
         pol = pol or Policy()
         now = now or dt.datetime.now()
         stamp = f"{now:%Y-%m-%d %H:%M}"
@@ -330,7 +331,7 @@ class Alerter:
             print(f"[alerts] {stamp} {line}")
             self._log(f"{stamp} {line}")
         for d, line in sends:
-            self._send(bird, d, f"{line}\n\n(ChirpWatcher, {stamp})")
+            self._send(bird, d, f"{line}\n" + (f"{bird}: {note}\n" if note else "") + f"\n(ChirpWatcher, {stamp})")
         if crit_changed and self.on_critical_change:
             try:
                 self.on_critical_change()
@@ -370,6 +371,28 @@ class Alerter:
             pass
 
 
+def song_text(s: dict) -> str:
+    """Today's song so far against the usual by this time of day, in one short line (for the pings
+    and the alerts). `s`: station_report.bird_summary. The usual is the median of the recorded days
+    of the week before, as on the station page, with its colour bands as words."""
+    sf = (s or {}).get("so_far") or {}
+    today = float(sf.get("so_far") or 0)
+    usual = sf.get("usual")
+    txt = f"song today {today / 60:.1f} min"
+    if usual is None:
+        return txt + f" (no usual yet: {sf.get('n_usual', 0)} of the 3 recorded days it needs)"
+    if usual < 60:  # usually (almost) no song by this time of day
+        txt += f", usually quiet by now ({usual / 60:.1f} min)"
+    else:
+        r = today / usual
+        word = ("above usual" if r >= 1.3 else "normal" if r >= 0.7 else "low" if r >= 0.35 else "very low")
+        txt += f", usual by now {usual / 60:.1f} min ({100 * r:.0f}%, {word})"
+    day = sf.get("usual_day")
+    if day:
+        txt += f"; a whole day usually {day / 60:.0f} min"
+    return txt
+
+
 def health_summary(version: str, up_sec: float, rows: list[tuple[str, str, dict]], critical: dict,
                    standing: list[str], now: float | None = None) -> str:
     """The body of a watchdog ping: one head line, a line per bird, the standing alerts.
@@ -389,12 +412,7 @@ def health_summary(version: str, up_sec: float, rows: list[tuple[str, str, dict]
         if s.get("newest_mtime"):
             parts.append(f"newest file {_dur(max(0.0, now - float(s['newest_mtime'])))} ago")
         parts.append(f"{s.get('files_today', 0):,} files today")
-        so_far = float((s.get("so_far") or {}).get("so_far") or 0)
-        usual = s.get("usual")
-        song = f"song {so_far / 60:.1f} min"
-        if usual and usual > 0:
-            song += f" ({100 * so_far / usual:.0f}% of usual by now)"
-        parts.append(song)
+        parts.append(song_text(s))
         if s.get("pending"):
             parts.append(f"{s['pending']:,} waiting")
         if s.get("errors_today"):

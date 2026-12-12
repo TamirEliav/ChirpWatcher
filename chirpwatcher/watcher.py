@@ -395,18 +395,19 @@ class Watcher:
             names.add(name)
             try:
                 cfg = self.station.config_for(b)
-                cur = {}
+                cur, note = {}, ""
                 if b.get("enabled", True):
                     run = self.runs.get(name)
                     s = bird_summary(cfg)
                     rows[name] = (name, (run.info.get("state") if run and not run.error else "error"), s)
                     cur = alerts.check_bird(cfg, s, run.error if run else "could not start (see log)")
+                    note = alerts.song_text(s)
                 else:
                     rows[name] = (name, "switched off (not watched)", {})
                 for url, g in self.checks.items():
                     if name in g.birds and self.unreachable.get(url):
                         cur["check_unreachable"] = self.unreachable[url]
-                self.alerter.update(name, cur, alerts.policy(cfg))
+                self.alerter.update(name, cur, alerts.policy(cfg), note=note)
             except Exception as err:
                 print(f"[alerts] {name}: check failed: {type(err).__name__}: {err}")
         self.alerter.keep_only(names)

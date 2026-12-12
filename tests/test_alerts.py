@@ -233,16 +233,59 @@ def test_alerter_takes_over_state_from_before(tmp_path):
 
 def test_health_summary_has_no_paths():
     now = 1_800_000_000.0
-    s = {"newest_mtime": now - 120, "files_today": 1234, "so_far": {"so_far": 600}, "usual": 1200, "pending": 5,
-         "errors_today": 0}
+    s = {"newest_mtime": now - 120, "files_today": 1234, "pending": 5, "errors_today": 0,
+         "so_far": {"so_far": 600, "usual": 1200, "usual_day": 3720, "n_usual": 7}}
     text = alerts.health_summary("0.15.0", 3 * 3600, [("ZF1", "idle", s)], {}, ["ZF2: little song (since 09:00)"],
                                  now=now)
     assert text.splitlines()[0] == "ChirpWatcher 0.15.0 - up 3.0 h - OK - 1 bird"
-    assert "- ZF1: idle, newest file 2 min ago, 1,234 files today, song 10.0 min (50% of usual by now), " \
-           "5 waiting" in text
+    assert "- ZF1: idle, newest file 2 min ago, 1,234 files today, song today 10.0 min, usual by now 20.0 min " \
+           "(50%, low); a whole day usually 62 min, 5 waiting" in text
     assert "Standing (not critical):" in text and "ZF2: little song" in text
     assert "\\" not in text and "/" not in text
     assert "PROBLEM" in alerts.health_summary("x", 60, [], {"ZF1: no_files": None}, [])
+
+
+def test_song_text_against_the_usual():
+    def t(today, usual, day=None, n=7):
+        return alerts.song_text({"so_far": {"so_far": today, "usual": usual, "usual_day": day, "n_usual": n}})
+    assert t(900, 1000, 3000) == "song today 15.0 min, usual by now 16.7 min (90%, normal); a whole day usually 50 min"
+    assert t(1500, 1000).endswith("(150%, above usual)")
+    assert t(500, 1000).endswith("(50%, low)") and t(100, 1000).endswith("(10%, very low)")
+    assert t(30, 20) == "song today 0.5 min, usually quiet by now (0.3 min)"
+    assert t(0, None, n=1) == "song today 0.0 min (no usual yet: 1 of the 3 recorded days it needs)"
+    assert alerts.song_text({}).startswith("song today 0.0 min (no usual yet")
+
+
+def test_alert_posts_carry_the_song(tmp_path):
+    c, posts = _check()
+    a = alerts.Alerter(tmp_path, c)
+    a.update("ZF1", {"no_files": "no new recording for 2 h"}, alerts.Policy(), note="song today 3.0 min")
+    a.update("ZF1", {}, alerts.Policy(), note="song today 4.0 min")
+    c.flush()
+    assert [b.splitlines()[:2] for _, b in posts.sent] == [
+        ["CRITICAL ZF1: no new recording for 2 h", "ZF1: song today 3.0 min"],
+        ["ok again ZF1: no new recording for 2 h", "ZF1: song today 4.0 min"]]
+    assert all("song" not in x for x in alerts.log_lines(tmp_path, dt.date.today()))  # alerts.log stays short
+
+
+def test_usual_whole_day(tmp_path):
+    import sqlite3
+    from chirpwatcher import station_report as sr
+    con = sqlite3.connect(tmp_path / "x.db")
+    con.execute("CREATE TABLE files (path TEXT, rec_time TEXT, is_song INT, error TEXT)")
+    con.execute("CREATE TABLE bouts (path TEXT, onset REAL, offset REAL)")
+    now = dt.datetime(2026, 7, 16, 12, 0)
+
+    def rec(t, sec):
+        con.execute("INSERT INTO files VALUES (?,?,1,NULL)", (str(t), str(t)))
+        con.execute("INSERT INTO bouts VALUES (?,0,?)", (str(t), sec))
+    for k, (morning, evening) in enumerate([(600, 1200), (300, 900), (900, 600)], start=1):
+        d = now - dt.timedelta(days=k)
+        rec(d.replace(hour=8), morning)
+        rec(d.replace(hour=18), evening)
+    rec(now.replace(hour=9), 120)
+    sf = sr.song_so_far(con, 0, now=now)
+    assert (sf["so_far"], sf["usual"], sf["usual_day"], sf["n_usual"]) == (120, 600, 1500, 3)  # day totals 30, 20, 25 min
 
 
 # ---------------------------------------------------------------- watchdog --
