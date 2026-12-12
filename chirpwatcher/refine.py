@@ -15,6 +15,9 @@ whether the event is song.
     at the start, intro notes), up to the first event that is not
   * a bout with no song event is removed; bouts that come closer than bout_gap_seconds are joined;
     bouts shorter than bout_min_seconds are dropped
+  * split (song.refine_split): inside a bout, song events bout_gap_seconds or more apart split it,
+    whatever is between them (calls and noise no longer hold a bout together, as silence does not);
+    found by scoring the middle of each such stretch, not every event
 Only the next event of every open edge is scored, in one Perch batch for many files at a time
 (about 4-5 Perch inputs per bout). Event scores are kept in the database (event_scores), so
 re-cutting bouts later (`chirpwatcher bouts`) needs Perch only for events never scored.
@@ -111,16 +114,21 @@ def state_key(cfg, skey: str, thr: float, lo: float | None) -> str:
     """What a file's refined bouts depend on (files.refined)."""
     s = cfg["song"]
     return hashlib.sha1(json.dumps([skey, round(thr, 4), None if lo is None else round(lo, 4),
-                                    s["bout_gap_seconds"], s["bout_min_seconds"], cfg["tier1"]],
+                                    s["bout_gap_seconds"], s["bout_min_seconds"], cfg["tier1"],
+                                    bool(s.get("refine_split", True))],
                                    sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
 # ---- the walk ---------------------------------------------------------------------------------
 
-def walk(evs, bouts, score_of, thr: float, lo: float | None, gap: float, min_len: float):
+def walk(evs, bouts, score_of, thr: float, lo: float | None, gap: float, min_len: float, split: bool = False):
     """Refine one file's bouts. `score_of(j)` returns event j's score or None (not scored yet).
     Returns (needed, result): the event indices still to score, or ([], refined bouts
-    [(on, off, score, raw_on, raw_off)]) once every edge is settled."""
+    [(on, off, score, raw_on, raw_off)]) once every edge is settled.
+    split: inside a bout, song events `gap` or more apart split it, whatever (not song) is between
+    them. Found without scoring every event: between two song events at least `gap` apart, the
+    event nearest the middle is scored, and so on, until each such stretch is broken up by song
+    or is known to hold none. A piece after a split keeps the intro notes just before its song."""
     need, done = [], []
     for on, off, sc in bouts:
         inside = [j for j, (s, e) in enumerate(evs) if e > on and s < off]
@@ -166,8 +174,31 @@ def walk(evs, bouts, score_of, thr: float, lo: float | None, gap: float, min_len
                 end += 1
             else:
                 break
-        if not blocked:
+        if blocked:
+            continue
+        if not split:
             done.append((evs[start][0], evs[end][1], sc, on, off))
+            continue
+        sg = [j for j in range(start, end + 1) if (score_of(j) or 0.0) >= thr]
+        asks = []
+        for a, b in zip(sg, sg[1:]):
+            if evs[b][0] - evs[a][1] >= gap:
+                unk = [i for i in range(a + 1, b) if score_of(i) is None]
+                if unk:
+                    mid = (evs[a][1] + evs[b][0]) / 2
+                    asks.append(min(unk, key=lambda i: abs((evs[i][0] + evs[i][1]) / 2 - mid)))
+        if asks:
+            need += asks
+            continue
+        p0 = start
+        for a, b in zip(sg, sg[1:]):
+            if evs[b][0] - evs[a][1] >= gap:  # all between is scored, none of it song
+                done.append((evs[p0][0], evs[a][1], sc, on, off))
+                p0 = b
+                while (lo is not None and p0 - 1 > a and lo <= score_of(p0 - 1) < thr
+                       and evs[p0][0] - evs[p0 - 1][1] < gap):
+                    p0 -= 1
+        done.append((evs[p0][0], evs[end][1], sc, on, off))
     if need:
         return sorted(set(need)), None
     done.sort()
@@ -193,6 +224,7 @@ class Refiner:
         self.skey = score_key(cfg, scorer)
         s = cfg["song"]
         self.gap, self.min_len = float(s["bout_gap_seconds"]), float(s["bout_min_seconds"])
+        self.split = bool(s.get("refine_split", True))
         self.cal = None
         self.perch_inputs = 0
 
@@ -321,7 +353,7 @@ class Refiner:
             reqs, still = [], []
             for f in pending:
                 need, res = walk(f["evs"], f["bouts"], lambda j, f=f: f["cache"].get(f["evs"][j]), thr, lo,
-                                 self.gap, self.min_len)
+                                 self.gap, self.min_len, self.split)
                 if need:
                     reqs += [(f, j) for j in need]
                     still.append(f)

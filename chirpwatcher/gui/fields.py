@@ -67,6 +67,9 @@ SECTIONS = [
          "Perch listens to the single sound events at each bout's edges: noise and calls are cut off, song "
          "cut at a 5 s window edge is added, and a 'bout' without song is removed. About 4-5 extra Perch "
          "inputs per bout. Re-cut earlier files with `chirpwatcher bouts`."),
+        ("song.refine_split", "Split bouts where the song stops", "bool", None,
+         "A pause in the song as long as the bout join above splits the bout even when calls or noise fill it: "
+         "only song holds a bout together. Perch checks the middle of each such pause (a few more inputs per bout)."),
         ("song.refine_keep_intro", "Keep introductory notes", "bool", None,
          "Notes just before the first song syllable that score between noise and song stay in the bout."),
         ("song.refine_threshold", "Edge event: song from score", "optfloat", (0.0, 1.0, 0.01, 0.25),

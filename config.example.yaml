@@ -87,6 +87,8 @@ song:
                                # are cut off, song cut at a 5 s window edge is added, a "bout" with no song
                                # is removed (`chirpwatcher bouts` re-cuts after a change)
   refine_keep_intro: true      # introductory notes just before the first song syllable stay in the bout
+  refine_split: true           # split a bout where its song stops for bout_gap_seconds or more, even if
+                               # calls or noise fill the pause (only song holds a bout together)
   refine_threshold: null       # event score that counts as song; null = calibrated from the bird's own data
   refine_intro_threshold: null # event score from which a note before the song is an intro note; null = calibrated
   zero_shot_logit_offset: 0.0

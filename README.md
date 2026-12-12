@@ -426,8 +426,17 @@ shares a window with song can become a "bout" of its own. A second pass fixes th
 3. With `song.refine_keep_intro` (on), events just before the first song syllable that score
    between non-song and song (introductory notes) stay in the bout. A bout with no song
    event is removed.
+4. With `song.refine_split` (on), only song holds a bout together: where the song stops for
+   `song.bout_gap_seconds` (0.5 s) or more, the bout is split, even when calls or noise fill
+   the pause (before, any sound bridged it and a bout ended only at 0.5 s of silence). Perch
+   does not score every event for this: between two song events 0.5 s or more apart it
+   scores the event nearest the middle, and so on, until the pause is broken up by song or
+   is known to hold none. The part after a split keeps the intro notes just before its song.
+   On ZF_26251 this split 9% of random bouts and a third of the bouts in files with a bout
+   of 5 s or more, at about 4 more Perch inputs per bout (13 for long bouts).
 
-Only the edges are scored, about 4-5 Perch inputs per bout, while the audio is already
+Only the edges (and, to split, the middle of long pauses) are scored, about 4-5 Perch inputs
+per bout for the edges, while the audio is already
 read for the first pass. The thresholds are calibrated per bird from its own data (song:
 midway between the 95th percentile of sound events in recordings without song and the 5th
 percentile of events from the middle of song bouts; intro notes from that 95th percentile)

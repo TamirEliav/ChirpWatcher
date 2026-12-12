@@ -10,11 +10,11 @@ SR = 32000
 THR, LO = 0.5, 0.3
 
 
-def _walk(evs, scores, bouts, lo=LO, gap=0.5, min_len=0.3):
+def _walk(evs, scores, bouts, lo=LO, gap=0.5, min_len=0.3, split=False):
     """Run the walk to the end, 'scoring' from a fixed list; returns (bouts, events scored)."""
     known, asked = {}, []
     while True:
-        need, res = refine.walk(evs, bouts, known.get, THR, lo, gap, min_len)
+        need, res = refine.walk(evs, bouts, known.get, THR, lo, gap, min_len, split)
         if not need:
             return res, asked
         for j in need:
@@ -61,6 +61,60 @@ def test_bouts_that_come_close_are_joined_and_short_dropped():
     scores = [0.9, 0.1, 0.9, 0.9]
     res, _ = _walk(evs, scores, [(0.0, 0.7, 0.8), (0.9, 1.2, 0.9), (3.0, 3.1, 0.7)])
     assert [r[:3] for r in res] == [(0.0, 1.2, 0.9)]  # 0.4 s apart once trimmed; 3.0-3.1 too short
+
+
+def _train(t0, t1, step=0.1, dur=0.06):
+    return [(round(t, 3), round(t + dur, 3)) for t in np.arange(t0, t1 - 1e-9, step)]
+
+
+def test_split_where_calls_fill_a_pause_in_the_song():
+    # song 0-2 s, then calls 2.0-3.0 s (every 0.1 s: no silence of 0.5 s), then song 3.0-5.0 s
+    song1, calls, song2 = _train(0, 2), _train(2, 3), _train(3, 5)
+    evs = song1 + calls + song2
+    scores = [0.9] * len(song1) + [0.1] * len(calls) + [0.9] * len(song2)
+    bout = [(0.0, 5.0, 0.9)]
+    res, asked = _walk(evs, scores, bout, split=True)
+    assert [r[:2] for r in res] == [(song1[0][0], song1[-1][1]), (song2[0][0], song2[-1][1])]
+    assert all(r[3:] == (0.0, 5.0) for r in res)  # both keep the first-pass edges
+    assert len(asked) < len(evs) / 2  # not every event is scored
+    res, _ = _walk(evs, scores, bout, split=False)
+    assert len(res) == 1
+
+    # a short pause (0.3 s of calls) does not split
+    evs = _train(0, 2) + _train(2, 2.3) + _train(2.3, 4)
+    scores = [0.9] * 20 + [0.1] * 3 + [0.9] * 17
+    res, _ = _walk(evs, scores, [(0.0, 4.0, 0.9)], split=True)
+    assert len(res) == 1
+
+
+def test_split_keeps_intro_notes_of_the_next_part():
+    song1, calls, intro, song2 = _train(0, 2), _train(2, 3), _train(3, 3.3), _train(3.3, 5)
+    evs = song1 + calls + intro + song2
+    scores = [0.9] * len(song1) + [0.1] * len(calls) + [0.4] * len(intro) + [0.9] * len(song2)
+    res, _ = _walk(evs, scores, [(0.0, 5.0, 0.9)], split=True)
+    assert [round(r[0], 3) for r in res] == [0.0, 3.0]  # the second part starts at its intro notes
+
+
+def test_split_finds_what_scoring_everything_finds():
+    rng = np.random.default_rng(4)
+    for _ in range(40):
+        evs = _train(0, 8, step=0.12)
+        scores = list(np.where(rng.random(len(evs)) < 0.75, 0.9, 0.1))
+        for a in rng.integers(0, len(evs), 3):  # a few stretches without song
+            for i in range(a, min(len(evs), a + int(rng.integers(2, 9)))):
+                scores[i] = 0.1
+        scores[0] = scores[-1] = 0.9
+        res, _ = _walk(evs, scores, [(0.0, 8.0, 0.9)], lo=None, split=True)
+        # scoring every event: song events closer than 0.5 s are one bout
+        full = []
+        for (s, e), v in zip(evs, scores):
+            if v < THR:
+                continue
+            if full and s - full[-1][1] < 0.5:
+                full[-1][1] = e
+            else:
+                full.append([s, e])
+        assert [tuple(r[:2]) for r in res] == [tuple(b) for b in full if b[1] - b[0] >= 0.3]
 
 
 def test_masked_keeps_the_event_in_the_middle():
