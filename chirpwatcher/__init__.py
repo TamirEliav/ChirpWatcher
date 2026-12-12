@@ -2,7 +2,7 @@
 import os
 import sys
 
-__version__ = "0.19.0"
+__version__ = "0.20.0"
 
 # Conda on Windows keeps numpy's BLAS/LAPACK DLLs in <env>\Library\bin, which is
 # only on PATH after `conda activate`. Without it numpy.linalg crashes the
