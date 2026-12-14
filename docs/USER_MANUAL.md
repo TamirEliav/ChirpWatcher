@@ -38,9 +38,25 @@ for every bird:
 * for juveniles, how the song develops: similarity to a target song, syllable types and
   their order (syntax).
 
-It does this while the recordings come in, so today's page is a few minutes behind the
-recorder, and it can send you an alert when a bird stops singing or a recorder stops
-recording.
+### Two ways to use it
+
+**Live ("online"), on the recording PC.** ChirpWatcher runs next to the recorder, watches
+the recordings folders and analyses each file as soon as it is finished. Today's page is a
+few minutes behind the recorder, the station page shows every bird's song so far against
+its usual, and it can alert you when a bird stops singing or a recorder stops recording.
+See [Getting started](#22-your-first-bird-in-the-control-panel) and
+[Watching recordings as they arrive](#6-watching-recordings-as-they-arrive).
+
+**Offline, on recordings you already have.** Point ChirpWatcher at the folders of past
+experiments, or at `.7z` / `.zip` archives of them, and it analyses them once and writes
+the same reports. Use it to look back at a finished experiment, to work on a bird away from
+the recording PC, or to get a quick overview of every bird you have recorded: add them all
+to one station and each gets its overview page. See
+[Analysing recordings you already have](#24-analysing-recordings-you-already-have-offline).
+
+The two mix freely: the same station can hold birds being recorded now and birds from
+past experiments, and a bird analysed live can later be compressed into an archive or moved
+to another PC with all its results ([section 11](#11-moving-a-bird-to-another-place-or-pc)).
 
 ### How a recording is analysed
 
@@ -136,7 +152,59 @@ Open the reports from the output folder:
 * station page: `chirpwatcher_output/index.html`
 * the bird's overview: `chirpwatcher_output/ZF_26251/reports/index.html`
 
-### 2.4 What to do next
+### 2.4 Analysing recordings you already have (offline)
+
+For recordings that are finished (a past experiment, data copied from the recording PC, an
+archive), add the birds the same way and analyse them once.
+
+1. **Add each bird** (**Add...** in the control panel, or `chirpwatcher add-bird`). Its
+   root can be:
+   * the bird's recordings folder (with any day subfolders below it);
+   * a `.7z` or `.zip` archive of it (**Archive...** in the wizard). It is read in place,
+     never extracted. Compress 7z archives *non-solid* for fast reading
+     ([section 10](#10-recordings-in-archives));
+   * a folder holding several archives of the same bird.
+
+   One station can hold all your birds, from any experiment, so you can keep one station
+   as a catalogue of everything you have recorded. Birds you do not want analysed now can
+   stay in the list switched off.
+
+2. **Analyse them**, either:
+   * **all birds**: `chirpwatcher scan` (or `--bird NAME` for some), which analyses
+     everything not analysed yet, writes the reports and stops. In the control panel,
+     **Start watching** does the same and then simply waits for new files: stop it when the
+     backlog is done (the station overview shows what is left);
+   * **one bird**: its Tools tab, **Analyse everything now**.
+
+   Each recording is analysed once; running `scan` again only picks up what is new, so you
+   can stop at any time and carry on later.
+
+3. **Look at the results.** The station page (`<output_root>/index.html`) lists every bird
+   with a link to its overview. Its numbers and plots are about *today and the last 30
+   days*, made for live watching, so for older experiments open each bird's **overview
+   page**: it covers all of the bird's days, whenever they were.
+
+**How long it takes.** On 4 CPU threads, a day of about 12 hours of audio (about 1,800
+files) takes about 25 minutes, so a month of one bird is roughly half a day. Raise
+`resources.max_threads` on a PC that has nothing else to do, or run Perch on an NVIDIA GPU
+(typically 10-30 times faster, [section 13](#13-cpu-and-gpu)). Near-silent files skip
+Perch, so quiet recordings go faster. Within each bird the newest recordings are done
+first, so the latest days appear first in the reports.
+
+**Without song examples.** For a quick first look, analyse with the species library (or
+nothing) as the reference, then pick the bird's own song clips
+([5.3](#53-a-bird-whose-songs-you-do-not-have-yet)) and re-score: re-scoring reuses the
+stored Perch results and takes seconds to minutes, not another full analysis.
+
+**Live-only features.** Alerts, the healthchecks.io watchdog and the daily digest are for
+birds being recorded now. A past bird gets no new recordings, so while the watcher runs it
+raises a "no new recording" alert, which by default is critical and takes its
+healthchecks.io check down. For such birds, untick *Alerts* in the bird's Settings tab
+(`alerts: {enabled: false}` in its overrides), switch the bird off once it is analysed, or
+keep past experiments in a station of their own. The station page also marks them amber or
+red, since their newest file is old; that only means "nothing new", not a problem.
+
+### 2.5 What to do next
 
 * **Check that song is found correctly.** Open the overview, look at the song score plot
   and play a few bouts above and below the threshold line. If the bird has no song
@@ -304,7 +372,7 @@ The window title shows the ChirpWatcher version.
   library, or Perch's species score), the reference folders, the threshold, *re-score* and
   *re-flag*, the species library, the starter-clip steps and **Choose clips...**
   ([section 5.2](#52-choosing-song-clips-in-the-control-panel)).
-* **Tools**: analyse now, rewrite reports, re-run Perch, rebuild the sound map, train a
+* **Tools**: analyse everything now, rewrite reports, re-run Perch, rebuild the sound map, train a
   song head, export tables and song clips, song development (update plots, tutor
   similarity, redo syllables).
 
@@ -556,8 +624,11 @@ by the watcher, a few hundred at a time, when it has no new recordings to analys
 
 ## 6. Watching recordings as they arrive
 
+This section is about live use. For recordings that are already complete, see
+[2.4](#24-analysing-recordings-you-already-have-offline).
+
 ```powershell
-chirpwatcher watch           # or Start in the control panel
+chirpwatcher watch           # or Start watching in the control panel
 ```
 
 * **Only finished files.** Chirp writes each recording to a `.tmp` file and renames it to
@@ -699,7 +770,7 @@ A date set only in the page lives only in that browser; set `ref_date` to make i
 ### 7.8 Tables
 
 `reports/data/days.csv` and `bouts.csv` are rewritten with every overview, for your own
-statistics ([9.5](#95-tables-and-clips)).
+statistics ([9.6](#96-tables-and-clips)).
 
 ---
 
