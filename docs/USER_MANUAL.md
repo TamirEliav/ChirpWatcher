@@ -65,7 +65,10 @@ browser.
 
 ### 2.1 Install
 
-You need [Miniconda or Anaconda](https://docs.conda.io/en/latest/miniconda.html) and git.
+You need [Miniforge](https://github.com/conda-forge/miniforge) and git. Miniforge
+installs conda set up for the free conda-forge channel, which is where ChirpWatcher's
+environment comes from. On Windows, run the commands below in the *Miniforge Prompt* (from
+the Start menu).
 
 ```powershell
 git clone https://github.com/TamirEliav/ChirpWatcher.git

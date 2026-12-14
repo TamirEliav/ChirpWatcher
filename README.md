@@ -19,7 +19,7 @@ sound model, compared with a few examples of the bird's own song.
 
 ## Install
 
-You need [Miniconda](https://docs.conda.io/en/latest/miniconda.html) and git.
+You need [Miniforge](https://github.com/conda-forge/miniforge) (conda) and git.
 
 ```powershell
 git clone https://github.com/TamirEliav/ChirpWatcher.git
