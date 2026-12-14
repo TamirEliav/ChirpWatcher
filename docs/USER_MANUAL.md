@@ -28,7 +28,7 @@ rest when you need it.
 
 ## 1. What ChirpWatcher does
 
-ChirpWatcher is a first-pass triage tool for bird recordings made with Chirp or Sound
+ChirpWatcher is a first-pass triage tool for bird recordings made with [Chirp](https://github.com/TamirEliav/Chirp) or Sound
 Analysis Pro (SAP). Instead of opening thousands of WAV files a day in Audacity, you get,
 for every bird:
 

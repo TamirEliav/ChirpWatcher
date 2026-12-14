@@ -2,7 +2,7 @@
 
 **Know every morning whether your birds sang, without opening a single WAV file.**
 
-ChirpWatcher analyses the recordings that Chirp or Sound Analysis Pro writes and gives you
+ChirpWatcher analyses the recordings that [Chirp](https://github.com/TamirEliav/Chirp) or Sound Analysis Pro writes and gives you
 a web page per bird: how much was recorded, when the bird sang, how much (song time and
 bouts), with spectrograms you can play. It finds song with Google's
 [Perch](https://www.kaggle.com/models/google/bird-vocalization-classifier) bird sound model,
