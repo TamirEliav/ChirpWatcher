@@ -3156,7 +3156,7 @@ def map_section(m: pd.DataFrame, cfg, thr: float, fidx: dict) -> str:
                       coloraxis=dict(colorscale=score_scale, cmin=0, cmax=1,
                                      colorbar=dict(title="song score", thickness=12)),
                       xaxis=dict(showticklabels=False, title="", zeroline=False),
-                      yaxis=dict(showticklabels=False, title="", zeroline=False, scaleanchor="x"),
+                      yaxis=dict(showticklabels=False, title="", zeroline=False),
                       dragmode="zoom")
 
     rows = []
@@ -3686,7 +3686,7 @@ def syllable_section(cfg, days, shift, events=(), fidx=None) -> str:
                                         font=dict(size=11), buttons=drag)],
                       coloraxis=dict(showscale=False, colorscale="Viridis"),
                       xaxis=dict(showticklabels=False, title="", zeroline=False),
-                      yaxis=dict(showticklabels=False, title="", zeroline=False, scaleanchor="x"), dragmode="zoom")
+                      yaxis=dict(showticklabels=False, title="", zeroline=False), dragmode="zoom")
 
     t = t[t["type"] != sy.NOISE].reset_index(drop=True)  # sounds marked "not a syllable": map only
 
