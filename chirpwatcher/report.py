@@ -1575,6 +1575,25 @@ SPEC_JS = r"""
   modal.addEventListener('click', e => { if (e.target === modal) closeAll(); });
   modal.querySelector('.x').addEventListener('click', closeAll);
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closeAll(); });
+  // The audio is the whole recording, the spectrogram shows only a..b: play stops at b (on time:
+  // a timer aimed at it, and every frame while visible), and play from there starts again at a.
+  // Played on from past b (the audio bar), it is not stopped.
+  function viewStop(au2, a, b) {
+    let timer = 0, raf = 0, atEnd = false;  // stopped at b (and not moved since)
+    const tick = () => {
+      clearTimeout(timer); cancelAnimationFrame(raf);
+      if (au2.paused) return;
+      const left = b - au2.currentTime;
+      if (left < -0.05) return;
+      if (left <= 0.004) { au2.pause(); atEnd = true; return; }
+      timer = setTimeout(tick, Math.max(4, Math.min(250, 1000 * left / (au2.playbackRate || 1) - 8)));
+      raf = requestAnimationFrame(tick);
+    };
+    // (on play, the position reported can be some 60 ms past where it stopped: a flag, not the time)
+    au2.addEventListener('seeking', () => { atEnd = false; });
+    au2.addEventListener('play', () => { if (atEnd) { atEnd = false; au2.currentTime = a; } });
+    ['playing', 'seeked', 'timeupdate', 'ratechange'].forEach(n => au2.addEventListener(n, tick));
+  }
   async function open(cd) {
     hide();
     close();
@@ -1650,6 +1669,7 @@ SPEC_JS = r"""
     c.title = '0-12 kHz; click to play from here, drag to play a part (space: again)';
     wr.insertBefore(c, wr.firstChild);
     window.cwInitEx(ex);
+    viewStop(au2, a, b);
     if (!syl) { dock(); au2.play().catch(() => {}); return; }
     ex.querySelector('.exp').style.height = c.height + 'px';
     // the letters: click one to go to that syllable (its player, and its dot on the map)
