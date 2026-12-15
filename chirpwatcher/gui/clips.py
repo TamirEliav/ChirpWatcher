@@ -2,7 +2,8 @@
 from a folder (starter clips, the bird's reference, the species library) or from the sound map.
 
 Click a clip to hear it; click its spectrogram to play from that point, drag over it to play just
-that part (Enter: again). Untick what is not song, then save the ticked clips as the bird's
+that part (Enter: again). A marked part is what is saved of that clip (to leave out calls or noise
+next to the song). Untick what is not song, then save the ticked clips as the bird's
 song reference (<output>/song_reference) and/or add them to the species library. The sound
 map places the bird's analysed windows by similarity: point at a dot to see it, click to hear
 it, draw around dots (lasso) or pick a cluster to add some of them to the list.
@@ -10,6 +11,7 @@ it, draw around dots (lasso) or pick a cluster to add some of them to the list.
 from __future__ import annotations
 
 import datetime as dt
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -29,6 +31,19 @@ PPS, H = 60, 90          # list thumbnails: pixels per second, height
 REMOVED = "_removed_clips"
 
 
+# A saved clip's name: <recording>__<start>-<end>s.wav (seconds in the recording); older clips:
+# <recording>__<start>s.wav, starter clips: <similarity>__<recording>__<start>s.wav.
+CLIP_NAME = re.compile(r"^(?:\d\.\d{3}__)?(?P<stem>.+?)__(?P<a>\d+(?:\.\d+)?)(?:-(?P<b>\d+(?:\.\d+)?))?s$")
+
+
+def parse_name(name: str) -> tuple[str, float, float | None] | None:
+    """(recording stem, start, end or None) from a clip file's name, if it follows CLIP_NAME."""
+    m = CLIP_NAME.match(Path(name).stem)
+    if not m:
+        return None
+    return m["stem"], float(m["a"]), float(m["b"]) if m["b"] else None
+
+
 @dataclass
 class Clip:
     path: str             # recording or clip file (may be inside an archive)
@@ -37,14 +52,21 @@ class Clip:
     label: str
     score: float = float("nan")
     whole_file: bool = False  # a clip file (copied as is), not a window of a recording
+    src: tuple[str, float] | None = None  # a clip file cut from a recording: (its stem or path, where the clip starts in it)
 
     @property
     def key(self):
         return (self.path, round(self.start, 2))
 
     def out_name(self, prefix: str = "") -> str:
-        stem = Path(self.path).stem
-        return f"{prefix}{stem}.wav" if self.whole_file else f"{prefix}{stem}__{self.start:.0f}s.wav"
+        """<recording>__<start>-<end>s.wav, in seconds of the recording it was cut from (a whole clip
+        file keeps its name)."""
+        if self.whole_file:
+            return f"{prefix}{Path(self.path).stem}.wav"
+        stem, t0 = (Path(self.src[0]).stem, self.src[1] + self.start) if self.src else (Path(self.path).stem, self.start)
+        if prefix and stem.startswith(prefix):
+            prefix = ""
+        return f"{prefix}{stem}__{t0:.2f}-{t0 + self.dur:.2f}s.wav"
 
 
 def spectrogram_pixmap(path: str, a: float, b: float, pps: int = PPS, height: int = H) -> QPixmap:
@@ -169,6 +191,7 @@ class ClipRow(QWidget):
         self.txt = QLabel(clip.label)
         self.txt.setWordWrap(True)
         self.txt.setStyleSheet("color:#777; font-size:11px")
+        self.img.marked.connect(self.show_mark)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(4, 2, 4, 2)
         lay.addWidget(self.cb)
@@ -177,6 +200,23 @@ class ClipRow(QWidget):
         v.addWidget(self.img)
         v.addWidget(self.txt)
         lay.addLayout(v, 1)
+
+    def show_mark(self):
+        sel = self.img.sel
+        if sel is None:
+            self.txt.setText(self.clip.label)
+            return
+        from html import escape
+        self.txt.setText(f"{escape(self.clip.label)} &middot; <b style='color:#1e88e5'>marked {sel[0]:.2f}&ndash;"
+                         f"{sel[1]:.2f} s ({sel[1] - sel[0]:.2f} s): only this part is saved</b>")
+
+    def to_save(self) -> Clip:
+        """The clip as it is saved: just its marked part, if a part is marked."""
+        c, sel = self.clip, self.img.sel
+        if sel is None:
+            return c
+        a, b = max(0.0, sel[0]), min(c.dur, sel[1])
+        return Clip(c.path, c.start + a, b - a, c.label, c.score, src=c.src)
 
 
 class ClipChooser(QDialog):
@@ -248,7 +288,9 @@ class ClipChooser(QDialog):
         help_ = QLabel("Click a clip to hear it (arrow keys: next/previous, space: tick/untick). Click its "
                        "spectrogram to play from there, drag over it to play just that part (Enter: again; "
                        "right-click: clear the mark). "
-                       "Untick everything that is not this bird's song: calls, noise, other birds.")
+                       "Untick everything that is not this bird's song: calls, noise, other birds. A clip with a "
+                       "marked part is saved as just that part: mark the song to leave out calls or noise next "
+                       "to it.")
         help_.setWordWrap(True)
         right = QWidget()
         rl = QVBoxLayout(right)
@@ -290,6 +332,7 @@ class ClipChooser(QDialog):
             row.cb.stateChanged.connect(self._update_count)
             row.img.clicked.connect(lambda t, r=row: self._spec_play(r, t, None))
             row.img.dragged.connect(lambda a, b, r=row: self._spec_play(r, a, b))
+            row.img.marked.connect(self._update_count)
             it = QListWidgetItem()
             it.setSizeHint(QSize(row.sizeHint().width(), H + 40))
             self.list.addItem(it)
@@ -327,7 +370,9 @@ class ClipChooser(QDialog):
 
     def _update_count(self):
         n = sum(r.cb.isChecked() for r in self.rows)
-        self.count.setText(f"{n} of {len(self.rows)} ticked")
+        k = sum(r.cb.isChecked() and r.img.sel is not None for r in self.rows)
+        self.count.setText(f"{n} of {len(self.rows)} ticked" + (f" ({k} with a marked part: only that is saved)"
+                                                                 if k else ""))
         self.btn_remove.setEnabled(self.source_folder is not None and n < len(self.rows))
 
     def _row_selected(self, i: int, click: bool = False):
@@ -405,7 +450,9 @@ class ClipChooser(QDialog):
                 d = float(audio.info(f)["duration"])
             except Exception:
                 continue
-            out.append(Clip(str(f), 0.0, min(d, 30.0), f"{Path(f).name} · {d:.1f} s", whole_file=True))
+            nm = parse_name(Path(f).name)
+            out.append(Clip(str(f), 0.0, min(d, 30.0), f"{Path(f).name} · {d:.1f} s", whole_file=True,
+                            src=(nm[0], nm[1]) if nm else None))
         return out
 
     def load_folder(self, folder: Path):
@@ -508,7 +555,8 @@ class ClipChooser(QDialog):
 
     # ----------------------------------------------------------------- save --
     def _ticked(self) -> list[Clip]:
-        return [r.clip for r in self.rows if r.cb.isChecked()]
+        """The ticked clips as they are saved (a marked part instead of its whole clip)."""
+        return [r.to_save() for r in self.rows if r.cb.isChecked()]
 
     def _write(self, clips: list[Clip], folder: Path, prefix: str = "") -> int:
         import soundfile as sf
@@ -548,8 +596,23 @@ class ClipChooser(QDialog):
         folder = self.cfg.output_dir / "song_reference"
         here = [p for p in folder.glob("*") if p.suffix.lower() in (".wav", ".flac")] if folder.exists() else []
         if self.source_folder is not None and folder.exists() and self.source_folder.resolve() == folder.resolve():
-            QMessageBox.information(self, "Already the reference", "These clips are the reference already. Use "
-                                    "'Move unticked out of the folder' to drop the unticked ones.")
+            marked = [r for r in self.rows if r.cb.isChecked() and r.img.sel is not None and r.clip.whole_file]
+            if not marked:
+                QMessageBox.information(self, "Already the reference", "These clips are the reference already. Use "
+                                        "'Move unticked out of the folder' to drop the unticked ones, or mark a "
+                                        "part of a clip to keep just that part.")
+                return
+            if QMessageBox.question(
+                    self, "Trim reference clips?",
+                    f"Keep just the marked part of {len(marked)} clip{'s' if len(marked) > 1 else ''} in\n{folder}?\n\n"
+                    f"The whole clips go to {folder.parent / REMOVED / folder.name} (not deleted).") != QMessageBox.Yes:
+                return
+            self.player.stop()
+            n = self._write([r.to_save() for r in marked], folder)
+            _move_out([Path(r.clip.path) for r in marked if r.to_save().out_name() != Path(r.clip.path).name
+                       and (folder / r.to_save().out_name()).exists()], folder)
+            self.load_folder(folder)
+            self.page.use_reference_folder(folder, f"{n} clips trimmed to their marked parts in\n{folder}")
             return
         replace = False
         if here:

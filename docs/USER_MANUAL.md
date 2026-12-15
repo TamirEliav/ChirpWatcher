@@ -453,6 +453,11 @@ chirpwatcher rescore --bird ZF_26251
 * **Playing part of a clip**, as in the report pages' player: click a spectrogram to play
   from that point; drag over it to play just that part, which stays marked (Enter plays it
   again; right-click > *Clear the mark*).
+* **Saving just the song**: a clip with a marked part is saved as **only that part**, so a
+  call or noise next to the song stays out of the reference (the row says so, in blue).
+  Mark the song, leave out the rest. To trim clips that are already the reference, load
+  *This bird's reference*, mark the part to keep and save: the whole clips go to
+  `_removed_clips` (not deleted).
 * **Left side**: the bird's **sound map** (every analysed window placed by how it sounds,
   [section 7.5](#75-the-sound-map)). Point at a dot to see its spectrogram (click or drag
   over that one too), click to hear it, draw around dots to add them to the list (up to N,
@@ -460,9 +465,11 @@ chirpwatcher rescore --bird ZF_26251
 
 Untick everything that is not song, then:
 
-* **Save ticked as this bird's song reference**: writes 5 s WAV clips to
-  `<bird output>/song_reference/` (added to or replacing what is there), makes it the
-  bird's reference and offers to re-score;
+* **Save ticked as this bird's song reference**: writes WAV clips (5 s windows, or their
+  marked parts) to `<bird output>/song_reference/` (added to or replacing what is there),
+  makes it the bird's reference and offers to re-score. Each clip is named after where it
+  comes from: `<recording>__<start>-<end>s.wav`, in seconds of that recording. Perch
+  scores 5 s at a time: a part shorter than that is padded with silence;
 * **Add ticked to the species library** (below);
 * **Move unticked out of the folder**: when the list was loaded from a folder, moves the
   unticked clips into a `_removed_clips` folder next to it (never to the bin, and never

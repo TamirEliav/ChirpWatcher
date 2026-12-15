@@ -120,3 +120,43 @@ def test_play_reads_just_the_part(app, tmp_path, monkeypatch):
         assert read[-1] == (6 * 16000, 7 * 16000)
     finally:
         dlg.close()
+
+
+def test_clip_names_say_where_in_the_recording():
+    assert clips.parse_name("rec_01__12.35-14.80s.wav") == ("rec_01", 12.35, 14.8)
+    assert clips.parse_name("rec_01__15s.wav") == ("rec_01", 15.0, None)
+    assert clips.parse_name("0.812__rec_01__15s.wav") == ("rec_01", 15.0, None)  # a starter clip
+    assert clips.parse_name("my song.wav") is None
+    assert clips.Clip("D:/x/rec.wav", 10.0, 5.0, "").out_name() == "rec__10.00-15.00s.wav"
+    assert clips.Clip("D:/ref/rec__10.00-15.00s.wav", 1.5, 2.0, "", src=("rec", 10.0)).out_name() == "rec__11.50-13.50s.wav"
+    assert clips.Clip("D:/x/rec.wav", 10.0, 5.0, "").out_name("ZF1__") == "ZF1__rec__10.00-15.00s.wav"
+
+
+def test_marked_part_is_what_is_saved_and_trims_the_reference(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.Ok)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    page = Page()
+    cfg = _cfg(tmp_path)
+    dlg = clips.ClipChooser(page, cfg, "ZF1")
+    try:
+        rec = _wav(tmp_path / "rec.wav")
+        dlg.add([clips.Clip(str(rec), 2.0, 5.0, "a window"), clips.Clip(str(rec), 7.0, 3.0, "another")])
+        dlg.rows[0].img.set_sel((1.0, 2.5))
+        assert "only this part is saved" in dlg.rows[0].txt.text() and "1 with a marked part" in dlg.count.text()
+        dlg.save_reference()
+        ref = Path(cfg.output_dir) / "song_reference"
+        assert sorted(f.name for f in ref.glob("*.wav")) == ["rec__3.00-4.50s.wav", "rec__7.00-10.00s.wav"]
+        assert sf.info(ref / "rec__3.00-4.50s.wav").duration == pytest.approx(1.5)
+        assert page.used and page.used[-1][0] == ref
+
+        # the reference itself: keep just a marked part of a clip; the whole clip is moved out, not deleted
+        dlg.load_folder(ref)
+        row = next(r for r in dlg.rows if Path(r.clip.path).name == "rec__7.00-10.00s.wav")
+        assert row.clip.whole_file and row.clip.src == ("rec", 7.0)
+        row.img.set_sel((0.5, 1.25))
+        dlg.save_reference()
+        assert sorted(f.name for f in ref.glob("*.wav")) == ["rec__3.00-4.50s.wav", "rec__7.50-8.25s.wav"]
+        assert sf.info(ref / "rec__7.50-8.25s.wav").duration == pytest.approx(0.75)
+        assert [f.name for f in (ref.parent / clips.REMOVED / ref.name).rglob("*.wav")] == ["rec__7.00-10.00s.wav"]
+    finally:
+        dlg.close()
