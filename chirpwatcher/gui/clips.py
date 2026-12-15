@@ -8,6 +8,11 @@ song reference (<output>/song_reference) and/or add them to the species library.
 map places the bird's analysed windows by similarity: point at a dot to see it, click to hear
 it, draw around dots (lasso) or pick a cluster to add some of them to the list.
 
+Song bouts (from the bird's database) show as green bars under each clip taken from a recording:
+right-click a clip to mark a bout, or to replace a window by its whole bout; "Windows -> song
+bouts" does that for the whole list, and the map can add the bouts of the windows drawn around
+rather than the windows (so a reference can be just song, cut where the song starts and ends).
+
 Below the list, the bird's current reference (the clips it is scored against now), to look at and
 listen to; on the map, stars show where those clips land (from their Perch embeddings, kept next to
 them by refclips; clips without them can be embedded from here). They cannot be picked.
@@ -32,6 +37,7 @@ from chirpwatcher import archives, audio, refclips
 from chirpwatcher.refclips import parse_name
 
 PPS, H = 60, 90          # list thumbnails: pixels per second, height
+MAX_THUMB = 30.0         # seconds of a clip shown in the list (a longer one is still saved whole)
 REMOVED = "_removed_clips"
 
 
@@ -85,6 +91,8 @@ class Spectro(QLabel):
         self.pps = PPS
         self.sel: tuple[float, float] | None = None
         self._down: tuple[int, tuple | None] | None = None  # press x, and the mark before it
+        self.bouts: list[tuple[float, float]] = []  # song bouts, s from the left edge: green bars at the bottom
+        self.extra_menu = None  # () -> more (text, function) for the right-click menu
 
     def set_pos(self, s: float | None):
         self.pos_s = s
@@ -145,16 +153,22 @@ class Spectro(QLabel):
 
     def menu_actions(self) -> list:
         """(text, function) for the right-click menu; None as text: a separator."""
-        if self.sel is None:
-            return []
-        return [(f"Play the marked part ({self.sel[0]:.2f}-{self.sel[1]:.2f} s)", lambda: self.dragged.emit(*self.sel)),
-                ("Clear the mark", lambda: self.set_sel(None))]
+        out = [] if self.sel is None else [
+            (f"Play the marked part ({self.sel[0]:.2f}-{self.sel[1]:.2f} s)", lambda: self.dragged.emit(*self.sel)),
+            ("Clear the mark", lambda: self.set_sel(None))]
+        more = self.extra_menu() if self.extra_menu else []
+        return out + ([(None, None)] if out and more else []) + more
 
     def paintEvent(self, e):
         super().paintEvent(e)
-        if not self._has_image() or (self.pos_s is None and self.sel is None):
+        if not self._has_image() or (self.pos_s is None and self.sel is None and not self.bouts):
             return
         p = QPainter(self)
+        w = self.pixmap().width()
+        for a, b in self.bouts:  # song bouts: bars along the bottom
+            x0, x1 = max(0, int(a * self.pps)), min(w, int(b * self.pps))
+            if x1 > x0:
+                p.fillRect(x0, self.height() - 5, max(2, x1 - x0), 5, QColor(46, 160, 67, 220))
         if self.sel is not None:
             x0, x1 = int(self.sel[0] * self.pps), int(self.sel[1] * self.pps)
             p.fillRect(x0, 0, max(1, x1 - x0), self.height(), QColor(30, 136, 229, 55))
@@ -177,7 +191,7 @@ class ClipRow(QWidget):
         self.cb.setToolTip("ticked = song: keep it")
         self.img = Spectro()
         self.img.setFixedHeight(H)
-        self.img.setMinimumWidth(int(clip.dur * PPS))
+        self.img.setMinimumWidth(int(min(clip.dur, MAX_THUMB) * PPS))
         self.img.setText("…")
         self.txt = QLabel(clip.label)
         self.txt.setWordWrap(True)
@@ -230,6 +244,7 @@ class ClipChooser(QDialog):
         self.player.positionChanged.connect(self._play_pos)
         self.playing: Spectro | None = None
         self.play_off = 0.0  # where in the clip what plays now starts (s)
+        self._bout_cache: dict[str, list] = {}
 
         # ---------- right: the list
         self.list = QListWidget()
@@ -264,6 +279,11 @@ class ClipChooser(QDialog):
         self.btn_remove.setToolTip(f"Unticked clips go to a '{REMOVED}' folder next to it (not deleted).")
         self.btn_remove.clicked.connect(self.remove_unticked)
         tick.addWidget(self.btn_remove)
+        b = QPushButton("Windows → song bouts")
+        b.setToolTip("Replace each clip taken from a recording by the song bout(s) in it, cut where the song starts "
+                     "and ends (bouts from the bird's database). Clips without a bout stay as they are.")
+        b.clicked.connect(self.rows_to_bouts)
+        tick.addWidget(b)
         save = QHBoxLayout()
         b = QPushButton("Save ticked as this bird's song reference…")
         b.setDefault(True)
@@ -372,6 +392,9 @@ class ClipChooser(QDialog):
             row.img.clicked.connect(lambda t, r=row: self._spec_play(r, t, None))
             row.img.dragged.connect(lambda a, b, r=row: self._spec_play(r, a, b))
             row.img.marked.connect(self._update_count)
+            row.span = self._span(c)
+            row.img.bouts = [(a, b) for a, b, *_ in self._clip_bouts(c, row.span)]
+            row.img.extra_menu = lambda r=row: self._bout_menu(r)
             it = QListWidgetItem()
             it.setSizeHint(QSize(row.sizeHint().width(), H + 40))
             self.list.addItem(it)
@@ -382,7 +405,7 @@ class ClipChooser(QDialog):
             self.thumb_timer.start(0)
         self._update_count()
         if self.map is not None:
-            self.map.mark(self.keys)
+            self.map.mark()
         return n
 
     def clear(self):
@@ -391,14 +414,14 @@ class ClipChooser(QDialog):
         self.rows, self.keys, self.source_folder = [], set(), None
         self._update_count()
         if self.map is not None:
-            self.map.mark(self.keys)
+            self.map.mark()
 
     def _next_thumb(self):
         for r in self.rows + self.ref_rows:
             if r.img.pixmap() is None or r.img.pixmap().isNull():
                 c = r.clip
                 try:
-                    r.img.setPixmap(spectrogram_pixmap(c.path, c.start, c.start + c.dur))
+                    r.img.setPixmap(spectrogram_pixmap(c.path, c.start, c.start + min(c.dur, MAX_THUMB)))
                 except Exception as err:
                     r.img.setText(f"cannot read: {err}")
                     r.img.setPixmap(QPixmap())
@@ -577,7 +600,7 @@ class ClipChooser(QDialog):
             return
         self.map = MapPanel(self, m)
         self.map_lay.addWidget(self.map)
-        self.map.mark(self.keys)
+        self.map.mark()
         self._ref_map()
 
     def build_map(self):
@@ -592,6 +615,100 @@ class ClipChooser(QDialog):
             except TypeError:
                 pass
             self.load_map()
+
+    # ------------------------------------------------------------- song bouts --
+    def _span(self, c: Clip) -> tuple[str, float, float] | None:
+        """(recording, start, end) of the sound a clip holds, when known."""
+        try:
+            src = self._source(c)
+        except Exception:  # noqa: BLE001
+            src = None
+        return None if src is None else (src[0], src[1], src[1] + c.dur)
+
+    def _bouts_of(self, rec: str) -> list[tuple[float, float, float]]:
+        """The song bouts of a recording: (onset, offset, score), from the bird's database."""
+        cache = self._bout_cache
+        if rec not in cache:
+            cache[rec] = []
+            try:
+                con = sqlite3.connect(f"file:{self.cfg.db_path.as_posix()}?mode=ro", uri=True, timeout=30)
+                try:
+                    cache[rec] = [(float(a), float(b), float("nan") if s is None else float(s)) for a, b, s in con.execute(
+                        "SELECT onset, offset, score FROM bouts WHERE path=? ORDER BY onset", (rec,))]
+                finally:
+                    con.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return cache[rec]
+
+    def _clip_bouts(self, c: Clip, span=None) -> list[tuple[float, float, float, float, float]]:
+        """The bouts in a clip: (start, end in the clip, onset, offset in the recording, score)."""
+        span = self._span(c) if span is None else span
+        if span is None:
+            return []
+        rec, t0, t1 = span
+        return [(on - t0, off - t0, on, off, sc) for on, off, sc in self._bouts_of(rec) if off > t0 + 1e-3 and on < t1 - 1e-3]
+
+    def bout_clip(self, rec: str, on: float, off: float, sc: float, like: Clip | None = None) -> Clip:
+        when = ""
+        if like is not None and " · " in like.label and like.label[:4].isdigit():  # a map window: its date and time
+            try:
+                t = dt.datetime.strptime(like.label[:19], "%Y-%m-%d %H:%M:%S") + dt.timedelta(seconds=on - like.start)
+                when = f"{t:%Y-%m-%d %H:%M:%S} · "
+            except ValueError:
+                pass
+        return Clip(rec, on, off - on, f"{when}song bout {on:.2f}-{off:.2f} s ({off - on:.1f} s)"
+                    + ("" if sc != sc else f" · score {sc:.2f}") + f" · {Path(rec).name}", sc)
+
+    def bout_clips(self, clips: list[Clip]) -> tuple[list[Clip], int]:
+        """The song bouts in these clips (each once), and how many clips had none."""
+        out, seen, none = [], set(), 0
+        for c in clips:
+            span = self._span(c)
+            bs = self._clip_bouts(c, span)
+            if not bs:
+                none += 1
+            for _, _, on, off, sc in bs:
+                if (span[0], round(on, 2)) not in seen:
+                    seen.add((span[0], round(on, 2)))
+                    out.append(self.bout_clip(span[0], on, off, sc, c))
+        return out, none
+
+    def _bout_menu(self, r: ClipRow) -> list:
+        acts = []
+        for a, b, on, off, sc in self._clip_bouts(r.clip, r.span):
+            what = f"song bout {on:.2f}-{off:.2f} s ({off - on:.1f} s)"
+            if a >= -0.01 and b <= r.clip.dur + 0.01:
+                acts.append((f"Mark the {what}", lambda a=a, b=b: r.img.set_sel((max(0.0, a), min(r.clip.dur, b)))))
+            if not (abs(a) < 0.01 and abs(b - r.clip.dur) < 0.01):
+                acts.append((f"Replace this clip by the whole {what}",
+                             lambda on=on, off=off, sc=sc: self._replace(r, [self.bout_clip(r.span[0], on, off, sc, r.clip)])))
+        return acts
+
+    def _replace(self, r: ClipRow, new: list[Clip]) -> int:
+        """Put these clips in the list in place of row r (ticked as it was)."""
+        i = self.rows.index(r)
+        self.list.takeItem(i)
+        self.rows.pop(i)
+        self.keys.discard(r.clip.key)
+        return self.add(new, r.cb.isChecked())
+
+    def rows_to_bouts(self):
+        rows = [r for r in self.rows if r.span is not None]
+        n_rows = n_new = n_none = 0
+        for r in rows:
+            new, none = self.bout_clips([r.clip])
+            if none or not new:
+                n_none += 1
+                continue
+            n_rows += 1
+            n_new += self._replace(r, new)
+        QMessageBox.information(
+            self, "Song bouts",
+            f"{n_rows} clips replaced by {n_new} song bouts." + (f" {n_none} clips have no song bout and stay as they are."
+                                                                  if n_none else "")
+            + ("" if len(rows) == len(self.rows) else f" {len(self.rows) - len(rows)} clips are not from a known "
+               "recording (clips copied in by hand)."))
 
     # ----------------------------------------------------- current reference --
     def load_current(self):
@@ -919,6 +1036,10 @@ class MapPanel(QWidget):
         for c in cl:
             g = self.m[self.m["cluster"] == c]
             self.cluster.addItem(f"cluster {c + 1}: {len(g)} windows, {100 * (g['score'] >= thr).mean():.0f}% song", c)
+        self.add_as = QComboBox()
+        self.add_as.addItems(["as 5 s windows", "as their song bouts"])
+        self.add_as.setToolTip("What a lasso or a cluster adds to the list: the map's 5 s windows, or the song "
+                               "bouts in them (cut where the song starts and ends; windows without a bout are left out).")
         b = QPushButton("Add from cluster")
         b.clicked.connect(lambda: self.add_rows(np.flatnonzero(self.m["cluster"].to_numpy() == self.cluster.currentData())))
         top = QHBoxLayout()
@@ -929,6 +1050,7 @@ class MapPanel(QWidget):
         top.addWidget(self.n_add)
         top.addWidget(self.cluster, 1)
         top.addWidget(b)
+        top.addWidget(self.add_as)
         self.info = QLabel(HELP)
         self.info.setWordWrap(True)
         self.prev_txt = QLabel(" ")
@@ -994,14 +1116,20 @@ class MapPanel(QWidget):
         self.info.setText({"day": "Colour: dark = first days, yellow = last days.",
                            "cluster": "Colour: clusters (islands found automatically), numbered by size."}
                           .get(mode, "Colour: grey = 0, red = 1.") + " " + (REF_HELP if self.refs else "") + HELP)
-        self.mark(self.dlg.keys)
+        self.mark()
 
-    def mark(self, keys: set):
-        """Circle the dots that are in the list."""
+    def mark(self, keys=None):
+        """Circle the dots whose window overlaps a clip in the list (a window, a part, a bout)."""
         if self.marked is not None:
             self.marked.remove()
             self.marked = None
-        k = [(p, round(s, 2)) in keys for p, s in zip(self.m["path"], self.m["start"])]
+        spans: dict[str, list] = {}
+        for r in self.dlg.rows:
+            sp = getattr(r, "span", None)
+            if sp is not None:
+                spans.setdefault(sp[0], []).append(sp[1:])
+        k = [any(s < b - 1e-3 and s + self.win > a + 1e-3 for a, b in spans.get(p, ()))
+             for p, s in zip(self.m["path"], self.m["start"])]
         sel = self.m[np.array(k, bool)] if len(k) else self.m.iloc[:0]
         if len(sel):
             self.marked = self.ax.scatter(sel["x"], sel["y"], s=30, facecolors="none", edgecolors=self.mc["edge"],
@@ -1128,5 +1256,12 @@ class MapPanel(QWidget):
         if len(idx) > n:  # spread over time
             idx = idx[np.argsort(self.m["time"].to_numpy()[idx], kind="stable")]
             idx = idx[np.unique(np.linspace(0, len(idx) - 1, n).round().astype(int))]
-        added = self.dlg.add([self._clip(int(i)) for i in idx])
+        clips = [self._clip(int(i)) for i in idx]
+        if self.add_as.currentIndex() == 1:
+            bouts, none = self.dlg.bout_clips(clips)
+            added = self.dlg.add(bouts)
+            self.info.setText(f"{added} song bouts added to the list from {len(idx)} windows ({len(bouts) - added} "
+                              f"were in it already; windows without a song bout: {none}).")
+            return
+        added = self.dlg.add(clips)
         self.info.setText(f"{added} windows added to the list ({len(idx) - added} were in it already).")

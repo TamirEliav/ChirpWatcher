@@ -241,3 +241,48 @@ def test_reference_clips_that_are_analysed_windows_need_no_perch(app, tmp_path):
         assert set(dlg.map.refs) == {ref / "0.912__song_05__5s.wav"} and (ref / refclips.EMB).exists()
     finally:
         dlg.close()
+
+
+def test_song_bouts_in_the_list_and_from_the_map(app, tmp_path, monkeypatch):
+    from test_embedmap import _store_with_windows
+
+    from chirpwatcher import embedmap
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.Ok)
+    cfg, store = _store_with_windows(tmp_path, 60)
+    embedmap.build(cfg, store, progress=lambda *_: None)
+    s1, s3 = str(tmp_path / "song_01.wav"), str(tmp_path / "song_03.wav")
+    store.con.executemany("INSERT INTO bouts (path, idx, onset, offset, score) VALUES (?,?,?,?,?)",
+                          [(s1, 0, 6.0, 8.5, 0.9), (s1, 1, 9.0, 9.8, 0.8), (s3, 0, 1.0, 3.0, 0.7), (s3, 1, 4.5, 7.0, 0.7)])
+    store.commit()
+    store.close()
+    dlg = clips.ClipChooser(Page(), cfg, "ZF1")
+    try:
+        dlg.add([clips.Clip(s1, 5.0, 5.0, "2026-01-02 08:00:05 · w")])
+        row = dlg.rows[0]
+        assert row.img.bouts == [(pytest.approx(1.0), pytest.approx(3.5)), (pytest.approx(4.0), pytest.approx(4.8))]
+        acts = dict(row.img.menu_actions())
+        dict(acts)["Mark the song bout 6.00-8.50 s (2.5 s)"]()
+        assert row.img.sel == (pytest.approx(1.0), pytest.approx(3.5)) and row.to_save().out_name() == "song_01__6.00-8.50s.wav"
+        assert "Replace this clip by the whole song bout 9.00-9.80 s (0.8 s)" in acts
+
+        # the whole list: each window becomes the bouts in it (a bout running past the window: all of it)
+        dlg.add([clips.Clip(s3, 0.0, 5.0, "w")])
+        dlg.rows_to_bouts()
+        got = sorted((Path(r.clip.path).name, r.clip.start, round(r.clip.dur, 2)) for r in dlg.rows)
+        assert got == [("song_01.wav", 6.0, 2.5), ("song_01.wav", 9.0, 0.8), ("song_03.wav", 1.0, 2.0), ("song_03.wav", 4.5, 2.5)]
+        assert dlg.rows[0].clip.label.startswith("2026-01-02 08:00:06 · song bout")
+        # the map circles every window a clip overlaps: song_03's bout 4.5-7 s touches both its windows
+        m = dlg.map.m
+        k = sorted(zip(m["path"], m["start"]))
+        circled = sorted(zip(dlg.map.marked.get_offsets()[:, 0], dlg.map.marked.get_offsets()[:, 1]))
+        want = [(p, st) for p, st in k if (p, st) in {(s1, 5.0), (s3, 0.0), (s3, 5.0)}]
+        assert len(circled) == len(want) == 3
+
+        # the map adds the bouts of the windows drawn around
+        dlg.clear()
+        dlg.map.add_as.setCurrentIndex(1)
+        idx = np.flatnonzero(m["path"].isin([s1, s3]).to_numpy())
+        dlg.map.add_rows(idx)
+        assert len(dlg.rows) == 4 and "4 song bouts added" in dlg.map.info.text() and "windows without a song bout: 1" in dlg.map.info.text()
+    finally:
+        dlg.close()

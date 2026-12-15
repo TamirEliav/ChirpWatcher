@@ -464,6 +464,15 @@ chirpwatcher rescore --bird ZF_26251
   over that one too), click to hear it, draw around dots to add them to the list (up to N,
   spread over the days), or add N windows of a cluster.
 
+* **Song bouts**: under each clip taken from a recording, green bars show the song bouts
+  found in it ([section 5.8](#58-song-files-bouts-and-song-time): song cut where it starts and ends, calls and noise around it
+  left out). Right-click a clip to **mark a bout** (only that is then saved) or to
+  **replace a window by its whole bout**, also when the bout runs past the 5 s window.
+  **Windows → song bouts** does that for every clip in the list (clips without a bout
+  stay as they are), and on the map, *as their song bouts* (next to *Add from cluster*)
+  makes a lasso or a cluster add the bouts in those windows rather than the windows. A
+  reference made of bouts holds just song. A bout longer than 5 s is scored by Perch as
+  several 5 s windows, all of them song.
 * **Below the list: the current reference**, the clips the bird is scored against now (its
   own, else the species library), to look at and listen to (click, or drag over a
   spectrogram, as above). *Show: list / on the map* turns the list and the map's stars on
