@@ -229,6 +229,9 @@ class ClipChooser(QDialog):
         super().__init__(page)
         self.page, self.cfg, self.bird = page, cfg, bird
         self.setAttribute(Qt.WA_DeleteOnClose)
+        # a dialog gets no maximize / minimize buttons by default (Windows): this one is worth a whole screen
+        self.setWindowFlags(self.windowFlags() | Qt.WindowMaximizeButtonHint | Qt.WindowMinimizeButtonHint)
+        self.setSizeGripEnabled(True)
         self.setWindowTitle(f"Choose song clips{' - ' + bird if bird else ''}")
         self.resize(1400, 860)
         self.tmp = Path(tempfile.mkdtemp(prefix="chirpwatcher_clips_"))

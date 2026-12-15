@@ -286,3 +286,11 @@ def test_song_bouts_in_the_list_and_from_the_map(app, tmp_path, monkeypatch):
         assert len(dlg.rows) == 4 and "4 song bouts added" in dlg.map.info.text() and "windows without a song bout: 1" in dlg.map.info.text()
     finally:
         dlg.close()
+
+
+def test_the_window_can_be_maximized(app, tmp_path):
+    dlg = clips.ClipChooser(Page(), _cfg(tmp_path), "ZF1")
+    try:
+        assert dlg.windowFlags() & Qt.WindowMaximizeButtonHint and dlg.windowFlags() & Qt.WindowMinimizeButtonHint
+    finally:
+        dlg.close()
