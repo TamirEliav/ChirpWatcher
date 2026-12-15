@@ -37,7 +37,8 @@ def bird_summary(cfg, n_days: int = 7, curves: bool = False) -> dict:
     shift = int(cfg["report"]["day_start_hour"])
     out = {"files_today": 0, "song_sec_today": 0.0, "first_song": None, "last_song": None, "errors_today": 0,
            "pending": 0, "newest_mtime": None, "newest_rec": None, "days": [], "day_rows": [], "total_files": 0,
-           "usual": None, "usual_color": MUTED_C, "usual_text": "no usual yet", "so_far": None}
+           "usual": None, "usual_color": MUTED_C, "usual_text": "no usual yet", "so_far": None,
+           "model": {"ready": False, "p": None, "n_days": 0, "why": "no database yet"}, "model_band": None}
     start = _day_start(shift, n_days - 1)
     today = _day_start(shift).date()
     out["days"] = [(today - dt.timedelta(days=i), 0.0) for i in range(n_days - 1, -1, -1)]
@@ -64,6 +65,16 @@ def bird_summary(cfg, n_days: int = 7, curves: bool = False) -> dict:
         out["so_far"] = sf if curves else {k: v for k, v in sf.items() if not k.startswith(("curve", "grid"))}
         out["usual"] = sf["usual"]
         out["usual_color"], out["usual_text"] = usual_level(sf["so_far"], sf["usual"])
+        try:  # the statistical way (songmodel): learned once a day, today judged now
+            from chirpwatcher import songmodel
+            a = cfg.get("alerts") or {}
+            m = songmodel.model_for(db, shift, sf["today"], a.get("song_half_life_days") or 7,
+                                    a.get("song_adapt") or "up")
+            out["model"] = songmodel.judge(m, sf["so_far"], sf["now_s"])
+            if curves and m is not None:
+                out["model_band"] = getattr(m, "band_curves", None)
+        except Exception as err:  # never let the model take the summary down
+            out["model"] = {"ready": False, "p": None, "n_days": 0, "why": f"failed ({type(err).__name__})"}
     except sqlite3.Error:
         return out
     per = {dt.date.fromisoformat(d): (n, s, fs, ls, e) for d, n, s, fs, ls, e in rows if d}
@@ -97,6 +108,18 @@ def _song_times(con, shift: int, start: dt.datetime) -> dict:
         out.setdefault(t0.date(), []).append(((t0 - dt.datetime.combine(t0.date(), dt.time())).total_seconds(),
                                              float(off) - float(on)))
     return {d: (np.array([a for a, _ in v]), np.array([b for _, b in v])) for d, v in out.items()}
+
+
+def model_level(j: dict | None) -> tuple[str, str]:
+    """(colour, words) for today against the song model (songmodel.judge)."""
+    from chirpwatcher import songmodel
+    j = j or {}
+    if not j.get("ready"):
+        return MUTED_C, "model: not yet"
+    p = j.get("p")
+    if p is None:
+        return MUTED_C, "too early to judge"
+    return (BAD_C if p < 0.01 else WARN_C if p < 0.05 else OK_C), f"p {songmodel.fmt_p(p)}, {songmodel.p_words(p)}"
 
 
 def usual_level(today: float, usual: float | None) -> tuple[str, str]:
@@ -141,7 +164,7 @@ def song_so_far(con, shift: int, now: dt.datetime | None = None, n_days: int = U
     usual_day = float(np.median([cum(d, np.array([86400.0]))[0] for d in prev])) if len(prev) >= 3 else None
     g_now = grid[grid <= now_s]
     curve_usual = (np.median([cum(d, grid) for d in prev], axis=0) / 60).round(2).tolist() if len(prev) >= 3 else []
-    return {"today": today, "so_far": so_far, "usual": usual, "usual_day": usual_day, "n_usual": len(prev),
+    return {"today": today, "now_s": now_s, "so_far": so_far, "usual": usual, "usual_day": usual_day, "n_usual": len(prev),
             "grid_min": (grid / 60).tolist(), "curve_today": (cum(today, g_now) / 60).round(2).tolist(),
             "curve_usual": curve_usual}
 
@@ -187,6 +210,13 @@ td { vertical-align:middle; }
 """
 
 
+def _rgba(color: str, alpha: float) -> str:
+    c = color.lstrip("#")
+    if len(c) != 6:
+        return color
+    return f"rgba({int(c[0:2], 16)},{int(c[2:4], 16)},{int(c[4:6], 16)},{alpha})"
+
+
 def _bird_colors(n: int) -> list:
     from chirpwatcher.report import CLUSTER_COLORS
     return [CLUSTER_COLORS[i % len(CLUSTER_COLORS)] for i in range(n)]
@@ -201,12 +231,20 @@ def _card(name: str, link: str, species: str, s: dict, dot: str, age_txt: str, e
     col = s.get("usual_color", MUTED_C) if enabled else MUTED_C
     usual_txt = (f"{html.escape(s.get('usual_text', ''))} (usual by now {usual / 60:.1f} min)" if usual is not None
                  else "not enough days for a usual yet")
+    mcol, mtxt = model_level(s.get("model"))
+    j = s.get("model") or {}
+    if j.get("ready") and j.get("lo") is not None:
+        mtxt += f" (expected {j['expected'] / 60:.1f} min, 90%: {j['lo'] / 60:.1f}-{j['hi'] / 60:.1f})"
+    elif j.get("ready"):
+        mtxt += f" (expected {j['expected'] / 60:.1f} min)"
+    mcol = mcol if enabled else MUTED_C
     al = "".join(f'<div class="al">&#9888; {html.escape(a)}</div>' for a in alerts)
     return (f'<div class="bcard" style="border-left-color:{dot}">'
             f'<div><span class="dot" style="background:{dot}"></span><a href="{link}"><b>{html.escape(name)}</b></a>'
             f' <span class="note">{html.escape(species)}</span></div>'
             f'<div class="big">{so_far:.1f} <span class="note">min song today</span></div>'
             f'<div style="color:{col}; font-size:13px">{usual_txt}</div>'
+            f'<div style="color:{mcol}; font-size:13px">model: {html.escape(mtxt)}</div>'
             f'<div class="bar"><span style="width:{pct:.0f}%; background:{col}"></span></div>'
             f'<div class="note">newest file {age_txt} &middot; {s["files_today"]:,} files today &middot; '
             f'{s["errors_today"]} errors</div>{al}</div>')
@@ -234,6 +272,17 @@ def _station_figs(birds: list[tuple[str, dict, int]]) -> str:
         sf = s.get("so_far") or {}
         grid = sf.get("grid_min") or []
         x = [(TOD0 + pd.Timedelta(hours=shift) + pd.Timedelta(minutes=m)).strftime("%Y-%m-%d %H:%M") for m in grid]
+        band = s.get("model_band")
+        if band:
+            bx = [(TOD0 + pd.Timedelta(hours=shift) + pd.Timedelta(minutes=m)).strftime("%Y-%m-%d %H:%M")
+                  for m in band["grid_min"]]
+            f2.add_scatter(x=bx, y=band["hi"], mode="lines", line=dict(width=0, color=c), legendgroup=name,
+                           showlegend=False, hoverinfo="skip")
+            f2.add_scatter(x=bx, y=band["lo"], mode="lines", line=dict(width=0, color=c), fill="tonexty",
+                           fillcolor=_rgba(c, 0.13), legendgroup=name, name=f"{name}: model 90% range",
+                           customdata=list(zip(band["mean"], band["hi"])),
+                           hovertemplate=name + " model by %{x|%H:%M}: expected %{customdata[0]:.1f} min, "
+                                                "90% %{y:.1f}-%{customdata[1]:.1f}<extra></extra>")
         if sf.get("curve_usual"):
             f2.add_scatter(x=x, y=sf["curve_usual"], mode="lines", name=f"{name}: usual", legendgroup=name,
                            line=dict(color=c, width=1.2, dash="dot"),
@@ -244,7 +293,7 @@ def _station_figs(birds: list[tuple[str, dict, int]]) -> str:
                            line=dict(color=c, width=2.6),
                            hovertemplate=name + " today by %{x|%H:%M}: %{y:.1f} min<extra></extra>")
     f2.update_layout(title=dict(text="Song so far today (solid) against each bird's usual (dotted: median of the "
-                                     "7 days before)", y=0.97), height=380,
+                                     "7 days before; shaded: the model's 90% range)", y=0.97), height=380,
                      xaxis=dict(type="date", tickformat="%H:%M", title="time of day",
                                 range=[TOD0, TOD0 + pd.Timedelta(days=1)]),
                      yaxis=dict(rangemode="tozero", title="min song"), legend=dict(orientation="h", y=-0.2))

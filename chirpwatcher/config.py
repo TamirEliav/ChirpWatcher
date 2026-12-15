@@ -107,7 +107,12 @@ DEFAULTS: dict[str, Any] = {
                                      # without a new recording counts awake time only
         "no_files_minutes": None,    # no new recording for this long (None = watch.stale_minutes)
         "no_song_by": None,          # "10:00": alert when there is no song yet by this time (recordings needed)
-        "low_song_percent": None,    # e.g. 30: song so far below this % of the usual by now (usual >= 5 min)
+        "low_song_method": "model",  # what raises low_song: "model" (low_song_p) or "percent" (low_song_percent);
+                                     # both are always computed and shown
+        "low_song_p": 0.01,          # model: song so far this improbable for the time of day (None = off)
+        "low_song_percent": None,    # percent: song so far below this % of the usual by now (usual >= 5 min)
+        "song_half_life_days": 7,    # model: how fast old days are forgotten (weight halves every this many days)
+        "song_adapt": "up",          # model: after 2 surprising days in a row, learn fast: up | both | off
         "error_files": 20,           # this many unreadable files in a day (0 = off)
         # What each rule is worth: critical (the check goes down, healthchecks notifies), log (an entry in
         # the check's timeline, nobody is notified), local (alerts.log, GUI, station page only), ignore.

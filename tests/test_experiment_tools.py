@@ -87,6 +87,7 @@ def test_parse_events():
 def test_alerts_check_and_alerter(tmp_path):
     from chirpwatcher import alerts
     cfg = _cfg(tmp_path, alerts={"no_files_minutes": 30, "no_song_by": "10:00", "low_song_percent": 40,
+                                 "low_song_method": "percent",
                                  "error_files": 5})
     now = dt.datetime(2026, 7, 16, 12, 0)
     s = {"newest_mtime": now.timestamp() - 2 * 3600, "files_today": 10, "so_far": {"so_far": 0}, "usual": 600,

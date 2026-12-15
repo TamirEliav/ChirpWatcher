@@ -170,9 +170,23 @@ SECTIONS = [
         ("alerts.no_files_minutes", "No new recording for (min)", "optfloat", (1, 10000, 5, 60),
          "Unchecked: the station's stale time (60 min)."),
         ("alerts.no_song_by", "No song yet by (HH:MM)", "str", None, "e.g. 10:00. Empty = off."),
-        ("alerts.low_song_percent", "Song below % of usual by now", "optfloat", (1, 100, 5, 30),
+        ("alerts.low_song_method", "Little song is judged by", "choice", ["model", "percent"],
+         "model: how improbable the song so far is for the time of day, against the bird's learned usual "
+         "and its day-to-day spread (a p-value; early in the day, when little is expected, the range is "
+         "wide). percent: below a fixed share of the median of the 7 days before. Both are always shown; "
+         "this picks which one raises the alert."),
+        ("alerts.low_song_p", "Model: alert below p", "optfloat", (0.0001, 0.5, 0.001, 0.01),
+         "Alert when the song so far is this improbable for the time of day, or more so. Only while "
+         "recordings come in. Unchecked: the default, 0.01 (on the 7 birds of the test station, 0.01 "
+         "alerted on 12 of 182 days, all of them real drops). To switch it off, set Little song is to ignore."),
+        ("alerts.low_song_percent", "Percent: song below % of usual", "optfloat", (1, 100, 5, 30),
          "Song so far today below this share of the bird's usual by the same time (median of the 7 days "
          "before; only when that usual is at least 5 min)."),
+        ("alerts.song_half_life_days", "Model: memory (half-life, days)", "float", (1, 60, 1),
+         "How fast the model forgets: a day's weight halves every this many days."),
+        ("alerts.song_adapt", "Model: learn a change fast", "choice", ["up", "both", "off"],
+         "After 2 surprising days in a row the same way, mostly forget the old days. up (default): only for "
+         "more song, so a lasting drop keeps being reported instead of being learned as normal in 2 days."),
         ("alerts.error_files", "Unreadable files per day", "int", (0, 100000), "0 = off."),
         ("alerts.rules.no_files", "No new recording is", "choice", RULE_CHOICES, RULE_HELP),
         ("alerts.rules.processing_stopped", "Processing stopped is", "choice", RULE_CHOICES, RULE_HELP),
@@ -276,7 +290,8 @@ class OptFloatField(Field):
         super().__init__()
         lo, hi, step, self.default = opts
         self.cb = QCheckBox("custom")
-        self.w = QDoubleSpinBox(); self.w.setRange(lo, hi); self.w.setSingleStep(step); self.w.setDecimals(3)
+        self.w = QDoubleSpinBox(); self.w.setDecimals(4 if 0 < lo < 0.001 else 3)  # before the range: it rounds
+        self.w.setRange(lo, hi); self.w.setSingleStep(step)
         self.cb.stateChanged.connect(lambda: (self.w.setEnabled(self.cb.isChecked()), self.changed.emit()))
         self.w.valueChanged.connect(self.changed)
         lay = QHBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0)

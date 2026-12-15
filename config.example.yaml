@@ -123,7 +123,12 @@ alerts:                        # checked by the watcher about once a minute
                                # so with [7, 21] and 60 min the first alert of a silent morning is at 8:00
   no_files_minutes: null       # no new recording for this long (null = watch.stale_minutes)
   no_song_by: null             # "10:00": no song yet by this time
-  low_song_percent: null       # e.g. 30: song so far below 30% of the usual by now
+  low_song_method: model       # what raises low_song: model (low_song_p) or percent (low_song_percent);
+                               # both are always computed and shown (pings, station page, control panel)
+  low_song_p: 0.01             # model: song so far this improbable for the time of day, or more so
+  low_song_percent: null       # percent: e.g. 30: song so far below 30% of the usual by now
+  song_half_life_days: 7       # model: a past day's weight halves every this many days
+  song_adapt: up               # model: after 2 surprising days in a row, learn fast: up | both | off
   error_files: 20              # unreadable files in a day (0 = off)
   # What each rule is worth: critical (the check goes down at once and you are notified), log (an
   # entry in the check's timeline, nobody notified), local (alerts.log, GUI, station page), ignore.

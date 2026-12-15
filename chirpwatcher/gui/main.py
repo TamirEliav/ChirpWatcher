@@ -417,6 +417,25 @@ class LogView(QPlainTextEdit):
 
 # ========================================================= station overview ==
 
+_MODEL_TIP = ("The statistical way: how improbable today's song so far is for this time of day, against the "
+              "bird's learned usual and its day-to-day spread (p-value; lower = more unusually little). "
+              "Alerts > 'Little song is judged by' picks this or the percent of the usual.")
+
+
+def _model_cell(s: dict, wrap: bool = False) -> str:
+    from chirpwatcher.station_report import model_level
+    j = s.get("model") or {}
+    words = model_level(j)[1]
+    if j.get("ready") and j.get("expected") is not None:
+        words += ("\n" if wrap else " ") + f"(expected {j['expected'] / 60:.0f} min)"
+    return words
+
+
+def _model_color(s: dict) -> str:
+    from chirpwatcher.station_report import model_level
+    return model_level(s.get("model"))[0]
+
+
 def _healthcheck_text(h: dict, running: bool) -> tuple[str, str | None]:
     """The watcher's healthchecks.io checks in words (one line each, named by their birds), and a
     colour (None = normal)."""
@@ -479,7 +498,7 @@ class StationPage(QWidget):
 
         self.table = _table(["Bird", "Watcher", "Song today", "First song", "Last song", "Files today",
                              "Newest file", "Waiting", "Errors today", "Song, 7 days", "vs usual by now",
-                             "Alerts", "Folder"])
+                             "vs model", "Alerts", "Folder"])
         self.table.cellDoubleClicked.connect(
             lambda r, _c: self.win.select_bird(self.table.item(r, 0).data(Qt.UserRole)))
         tb = QGroupBox("Birds  (double-click to open)")
@@ -568,7 +587,7 @@ class StationPage(QWidget):
                     f"{s['files_today']:,}", r["health"][1].replace("newest file ", ""), f"{s['pending']:,}",
                     str(s["errors_today"]), _spark([v for _, v in s["days"]]),
                     s.get("usual_text", "-") + (f" ({s['usual'] / 60:.0f} min)" if s.get("usual") else ""),
-                    "; ".join(r.get("alerts") or []), r["folder"]]
+                    _model_cell(s), "; ".join(r.get("alerts") or []), r["folder"]]
             k = self.table.rowCount()
             self.table.insertRow(k)
             for c, v in enumerate(vals):
@@ -590,7 +609,10 @@ class StationPage(QWidget):
                 if c == 10:
                     it.setForeground(QColor(s.get("usual_color", MUTED_C)))
                     it.setToolTip("Song so far today against the median of the 7 days before at this time of day")
-                if c == 11 and v:
+                if c == 11:
+                    it.setForeground(QColor(_model_color(s)))
+                    it.setToolTip(_MODEL_TIP)
+                if c == 12 and v:
                     it.setForeground(QColor(BAD_C))
                     it.setText("⚠ " + v)
                 self.table.setItem(k, c, it)
@@ -828,7 +850,7 @@ class BirdPage(QWidget):
         w = QWidget()
         grid = QGridLayout()
         self.cards = {}
-        for i, (k, label) in enumerate([("song", "Song today"), ("usual", "vs usual by now"),
+        for i, (k, label) in enumerate([("song", "Song today"), ("usual", "vs usual by now"), ("model", "vs model"),
                                         ("first", "First song"), ("last", "Last song"),
                                         ("files", "Files today"), ("newest", "Newest file"),
                                         ("pending", "Waiting"), ("errors", "Errors today"),
@@ -1191,6 +1213,9 @@ class BirdPage(QWidget):
         c["song"].setText(f"{s['song_sec_today'] / 60:.1f} min")
         c["usual"].setText(s.get("usual_text", "-") + (f"\n(usual {s['usual'] / 60:.0f} min)" if s.get("usual") else ""))
         c["usual"].setStyleSheet(f"color:{s.get('usual_color', MUTED_C)}")
+        c["model"].setText(_model_cell(s, wrap=True))
+        c["model"].setStyleSheet(f"color:{_model_color(s)}")
+        c["model"].setToolTip(_MODEL_TIP)
         c["first"].setText((s["first_song"] or "-")[11:16] or "-")
         c["last"].setText((s["last_song"] or "-")[11:16] or "-")
         c["files"].setText(f"{s['files_today']:,}")

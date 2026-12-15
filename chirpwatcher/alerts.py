@@ -40,7 +40,7 @@ RULES = {
     "processing_stopped": "the watcher cannot process the bird (it failed, or could not start)",
     "error_files": "alerts.error_files unreadable files in a day",
     "no_song": "no song yet by alerts.no_song_by",
-    "low_song": "song so far below alerts.low_song_percent of the usual by now",
+    "low_song": "little song for the time of day (alerts.low_song_method: the model's p-value, or a percent of the usual)",
     "check_unreachable": "the bird's healthchecks.io check cannot be reached",
 }
 DISPOSITIONS = ("critical", "log", "local", "ignore")
@@ -117,6 +117,9 @@ def config_problems(station) -> list[str]:
             if a.get(k) not in (None, "", [], {}):
                 out.append(f"{where}: alerts.{k} is no longer used. {why}; then remove alerts.{k}.")
         out += rule_problems(a.get("rules"), f"{where}: alerts.rules")
+        for k, ok in (("low_song_method", ("model", "percent")), ("song_adapt", ("up", "both", "off"))):
+            if a.get(k) is not None and a[k] not in ok:
+                out.append(f"{where}: alerts.{k} is {a[k]!r}; it can be {', '.join(ok)}.")
     return out
 
 
@@ -219,11 +222,19 @@ def check_bird(cfg, s: dict, error: str | None = None, now: dt.datetime | None =
     by = _hhmm(a.get("no_song_by"))
     if in_hours and by and now.time() >= by and s.get("files_today", 0) > 0 and so_far <= 0:
         out["no_song"] = f"no song yet today (checked from {by:%H:%M})"
-    low = a.get("low_song_percent")
-    usual = s.get("usual")
-    if in_hours and low and usual and usual >= 300 and 100 * so_far / usual < float(low):
-        out["low_song"] = (f"little song: {so_far / 60:.1f} min so far, {100 * so_far / usual:.0f}% of the usual "
-                           f"{usual / 60:.1f} min by now")
+    if in_hours and (a.get("low_song_method") or "model") == "model":
+        p_max, j = a.get("low_song_p"), s.get("model") or {}
+        # (with no recordings today it is "no new recording", not little song)
+        if p_max and j.get("p") is not None and j["p"] < float(p_max) and s.get("files_today", 0) > 0:
+            from chirpwatcher.songmodel import fmt_p
+            out["low_song"] = (f"little song: {so_far / 60:.1f} min so far, expected {j['expected'] / 60:.1f} min by "
+                               f"now (90%: {j['lo'] / 60:.1f}-{j['hi'] / 60:.1f}), p {fmt_p(j['p'])}")
+    elif in_hours:
+        low = a.get("low_song_percent")
+        usual = s.get("usual")
+        if low and usual and usual >= 300 and 100 * so_far / usual < float(low):
+            out["low_song"] = (f"little song: {so_far / 60:.1f} min so far, {100 * so_far / usual:.0f}% of the usual "
+                               f"{usual / 60:.1f} min by now")
     n_err = int(a.get("error_files") or 0)
     if n_err and s.get("errors_today", 0) >= n_err:
         out["error_files"] = f"{s['errors_today']} files could not be read today"
@@ -406,7 +417,7 @@ def song_text(s: dict) -> str:
     usual = sf.get("usual")
     txt = f"song today {today / 60:.1f} min"
     if usual is None:
-        return txt + f" (no usual yet: {sf.get('n_usual', 0)} of the 3 recorded days it needs)"
+        return txt + f" (no usual yet: {sf.get('n_usual', 0)} of the 3 recorded days it needs)" + _model_part(s)
     if usual < 60:  # usually (almost) no song by this time of day
         txt += f", usually quiet by now ({usual / 60:.1f} min)"
     else:
@@ -416,7 +427,14 @@ def song_text(s: dict) -> str:
     day = sf.get("usual_day")
     if day:
         txt += f"; a whole day usually {day / 60:.0f} min"
-    return txt
+    return txt + _model_part(s)
+
+
+def _model_part(s: dict) -> str:
+    if not (s or {}).get("model"):
+        return ""
+    from chirpwatcher.songmodel import model_text
+    return "; " + model_text(s["model"])
 
 
 def health_summary(version: str, up_sec: float, rows: list[tuple[str, str, dict]], critical: dict,

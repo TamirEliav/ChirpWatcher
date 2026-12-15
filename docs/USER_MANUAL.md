@@ -665,7 +665,8 @@ browser. Pages written before 0.18 get it after **Rewrite all reports**.
 ### 7.2 The station page: today at a glance
 
 One card per bird: song so far today against the **usual by now** (the median of the 7
-days before at the same time of day; green at 70% or more, amber from 35%, red below),
+days before at the same time of day; green at 70% or more, amber from 35%, red below), and
+against the **song model** (its p-value; see *Little song* in 9.3),
 first song, newest file, alerts, and a plot of every bird's song so far against its usual
 curve, plus the last 30 days side by side.
 
@@ -926,7 +927,9 @@ defaults:
     active_hours: [7, 21]          # awake hours (lights on); the rest is sleep time
     no_files_minutes: 30           # no new recording for this long (default: watch.stale_minutes)
     no_song_by: "10:00"            # no song yet by then (while recordings come in)
-    low_song_percent: 30           # song so far under 30% of the usual by now
+    low_song_method: model         # little song judged by the model (p-value), or "percent"
+    low_song_p: 0.01               # model: alert when the song so far is this improbable
+    low_song_percent: 30           # percent: song so far under 30% of the usual by now
     error_files: 20                # unreadable files in a day
 ```
 
@@ -935,6 +938,31 @@ is expected: no alerts then (but errors), and *no new recording* counts awake ti
 `[7, 21]` and 30 minutes, after a last file at 20:50 a silent morning first alerts at about 7:20
 (10 awake minutes that evening and 20 that morning), not as soon as the lights come on; the alert
 says both times: "no new recording for 31 min of awake time (newest 10.5 h ago)".
+
+**Little song, two ways.** Both are computed all the time and shown side by side (the pings,
+the station page, the control panel); `low_song_method` picks which one raises the alert.
+
+* **percent** (the old way): song so far below `low_song_percent` of the median of the 7 days
+  before at the same time of day (only once that usual is at least 5 minutes).
+* **model** (the default): how improbable today's song so far is for the time of day, as a
+  p-value; the alert comes below `low_song_p` (0.01), and only while recordings come in. The
+  model learns, day by day, the bird's usual song by each time of day and how much it varies:
+  bouts come in clusters and whole days run high or low, so early in the day, when little song
+  is expected yet, the range is wide, and later it narrows to the bird's day-to-day spread. A
+  steady bird is held to a narrower range than an erratic one.
+  * Past days are weighted by age: a day's weight halves every `song_half_life_days` (7).
+    Only days whose recordings cover the bird's singing hours are learned, so a recording that
+    stopped at noon is not taken for a quiet day; it needs about 3 recent such days.
+  * An unusually low day does not widen the range (low days are what is tested for).
+  * `song_adapt: up` (default): after two days in a row of clearly more song, the old days are
+    mostly forgotten, so a lasting rise is learned in days. A lasting drop is not learned that
+    fast: it keeps being reported until it ages out (`both` learns drops fast too; `off` never).
+  * Today is judged only once the usual day has reached 10% of its song: around dawn a slow
+    start is common and says little.
+
+  Replayed on the past days of 7 birds, the model (p < 0.01) alerted on 11 days, none of which
+  ended at or above the bird's usual, and its first alert came at a median 8:55; the 30% rule
+  alerted on 14, 3 of which ended at or above usual, first at a median 9:20.
 
 ### 9.4 Alerts off the PC: healthchecks.io
 
