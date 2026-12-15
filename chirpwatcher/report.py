@@ -3323,10 +3323,12 @@ def _cluster_name(c: int) -> str:
 # Day slider under the sound map: one day's windows highlighted, earlier days faint, later ones
 # almost hidden; play steps through the days (the song island forming and moving).
 MAPDAY_JS = r"""
-(function () {
-  const bar = document.getElementById('cwmapday');
-  if (!bar) return;
+// A day slider under a map (the sound map, the bout map): every .cwmapday bar not set up yet.
+document.querySelectorAll('.cwmapday').forEach(bar => {
+  if (bar.dataset.on) return;
+  bar.dataset.on = '1';
   const gd = bar.previousElementSibling.querySelector('.js-plotly-plot');
+  const [BIG, SMALL] = (bar.dataset.sizes || '6,3').split(',').map(Number);  // the day's dots, the others
   const rng = bar.querySelector('input[type=range]'), lab = bar.querySelector('.lab'),
         play = bar.querySelector('button'), DAYS = JSON.parse(bar.dataset.days);
   let saved = null, timer = 0, busy = false;
@@ -3366,7 +3368,7 @@ MAPDAY_JS = r"""
       for (let i = 0; i < dc.length; i++) {
         const d = dc[i];
         c[i] = d === k ? '#d1495b' : d < k ? 'rgba(128,128,128,0.35)' : 'rgba(128,128,128,0.06)';
-        s[i] = d === k ? 6 : 3;
+        s[i] = d === k ? BIG : SMALL;
       }
       col.push(c); size.push(s);
     });
@@ -3388,7 +3390,7 @@ MAPDAY_JS = r"""
     gd.on('plotly_buttonclicked', () => { saved = null; rng.value = 0; lab.textContent = label(-1); }); } };
   hook(); window.addEventListener('load', hook);
   lab.textContent = label(-1);
-})();
+});
 """
 
 
@@ -3549,18 +3551,22 @@ def bout_map_section(m: pd.DataFrame, cfg, thr: float, fidx: dict) -> str:
             "cut too long or too short, stands apart. Hover a dot for the bout&#39;s spectrogram, click it to "
             "play it. Colour by bout length, day, score or cluster; click a legend entry to hide a cluster. "
             "Bouts re-cut since the map was built are not on it.</p>")
+    day_bar = _map_day_bar(days, "bouts", (8, 4), "cwboutday",
+                           "watch the song&#39;s bouts gather, and move as the song changes")
     return (f'<div class="sub">{sub}</div>' + note + _anchor("bout-map-plot", "Bout map") + _fig_html(fig, top=60)
-            + table)
+            + day_bar + table)
 
 
-def _map_day_bar(days: list) -> str:
-    """Day slider under the map (song development option)."""
-    return (f'<div class="refbar" id="cwmapday" data-days="{html.escape(json.dumps([str(d) for d in days]))}">'
-             f'<b>Day</b> <input type="range" min="0" max="{len(days)}" value="0" style="width:min(520px,60vw)"> '
-             '<span class="lab"></span> <button type="button">&#9654; play</button>'
-             '<span class="note">one day&#39;s windows in red, earlier days grey, later ones hidden: watch the '
-             "song island form and move. Left end = all days; a colour button resets it.</span></div>"
-             f"<script>{MAPDAY_JS}</script>")
+def _map_day_bar(days: list, what: str = "windows", sizes: tuple[int, int] = (6, 3), bar_id: str = "cwmapday",
+                 watch: str = "watch the song island form and move") -> str:
+    """Day slider under a map: the sound map (song development option), the bout map."""
+    return (f'<div class="refbar cwmapday" id="{bar_id}" data-sizes="{sizes[0]},{sizes[1]}" '
+            f'data-days="{html.escape(json.dumps([str(d) for d in days]))}">'
+            f'<b>Day</b> <input type="range" min="0" max="{len(days)}" value="0" style="width:min(520px,60vw)"> '
+            '<span class="lab"></span> <button type="button">&#9654; play</button>'
+            f'<span class="note">one day&#39;s {what} in red, earlier days grey, later ones hidden: {watch}. '
+            "Left end = all days; a colour button resets it.</span></div>"
+            f"<script>{MAPDAY_JS}</script>")
 
 
 # ------------------------------------------------------- song development --

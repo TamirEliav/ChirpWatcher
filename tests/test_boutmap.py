@@ -103,4 +103,5 @@ def test_the_report_shows_the_bout_map(tmp_path):
     page = (write_reports(cfg, store) / "index.html").read_text(encoding="utf-8")
     assert '<section class="cwsec" id="bout-map">' in page and "60 song bouts of 60" in page
     assert page.index('id="map"') < page.index('id="bout-map"')
+    assert page.count('class="refbar cwmapday" id="cwboutday" data-sizes="8,4"') == 1  # its day slider
     store.close()

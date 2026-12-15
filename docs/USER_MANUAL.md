@@ -780,7 +780,9 @@ grey; ▶ steps through the days, so you can watch the song island form.
 **The bout map** (the overview's *Bout map* section, once one is built, and the control
 panel's clip chooser, *Map: song bouts*). In the report, hover a dot for the bout's
 spectrogram and click it to open the bout in the player; colour by bout length, day, bout
-score or cluster, with a table of the clusters. The sound map's
+score or cluster, with a table of the clusters. A **Day** slider under it (with *play*)
+shows one day's bouts in red, earlier days grey and later ones hidden, to watch the song's
+bouts gather and move as the song develops. The sound map's
 windows are cut at 0, 5, 10 s... of each recording, whatever is in them: where a bout falls
 in its windows is chance, and most windows also hold silence, calls or noise next to the
 song. The bout map has one dot per **song bout**, and Perch hears each bout on its own:
