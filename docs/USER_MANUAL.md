@@ -777,7 +777,10 @@ or with `chirpwatcher map`. Re-scoring recolours it without a rebuild. With song
 development on, a **day slider** under the map shows one day in red over the earlier days in
 grey; ▶ steps through the days, so you can watch the song island form.
 
-**The bout map** (in the control panel's clip chooser, *Map: song bouts*). The sound map's
+**The bout map** (the overview's *Bout map* section, once one is built, and the control
+panel's clip chooser, *Map: song bouts*). In the report, hover a dot for the bout's
+spectrogram and click it to open the bout in the player; colour by bout length, day, bout
+score or cluster, with a table of the clusters. The sound map's
 windows are cut at 0, 5, 10 s... of each recording, whatever is in them: where a bout falls
 in its windows is chance, and most windows also hold silence, calls or noise next to the
 song. The bout map has one dot per **song bout**, and Perch hears each bout on its own:
@@ -1332,7 +1335,7 @@ comma-separate names); without it they run on every enabled bird.
 | Command | What it does |
 |---|---|
 | `map [--points N] [--no-report]` | Rebuild the sound map now |
-| `bout-map [--points N] [--embedding mean\|first]` | Build the bout map (song bouts, one dot each; runs Perch on new bouts) |
+| `bout-map [--points N] [--embedding mean\|first] [--no-report]` | Build the bout map (song bouts, one dot each; runs Perch on new bouts) and rewrite the reports |
 | `embed-reference` | Store Perch embeddings of reference clips that have none yet (to show them on the sound map) |
 | `development [--tutor] [--syllables] [--no-report]` | Song development; `--tutor` embeds the tutor song first, `--syllables` redoes syllable types |
 | `export-tables [--out DIR]` | Write `days.csv` and `bouts.csv` |

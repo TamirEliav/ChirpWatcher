@@ -3219,7 +3219,7 @@ def _join_js(bouts: pd.DataFrame, fidx: dict) -> str:
 
 def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, reports_dir: Path,
                   ref: dict | None = None, fidx: dict | None = None, m: pd.DataFrame | None = None,
-                  dev: str = "") -> str:
+                  dev: str = "", bm: pd.DataFrame | None = None) -> str:
     sources = sorted(df["source"].astype(str).unique())
     song = df[df["status"] == "song"]
     days = sorted(df["day"].unique())
@@ -3287,13 +3287,16 @@ def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, r
         fidx = write_recordings(reports_dir, sorted(_overview_paths(df, bouts)), cfg["watch"]["roots"])
     # The spectrogram bar stays outside the sections, so it stays at the top all the way down.
     parts.append(_join_js(bouts, fidx)
-                 + SPEC_BAR.format(where="the raster, score plot" + (" or sound map" if m is not None else "")))
+                 + SPEC_BAR.format(where="the raster, score plot" + (" or sound map" if m is not None else "")
+                                  + (" or bout map" if bm is not None else "")))
     parts.append(_section("bouts", "Every bout", "".join([
         _anchor("raster", "Song raster") + _raster(song, bouts, days, shift, fidx, events),
         _anchor("scores", "Song score over time") + _score_plot(df, bouts, days, _threshold(cfg, df), fidx,
                                                                events, shift)])))
     if m is not None:
         parts.append(_section("map", "Sound map", map_section(m, cfg, _threshold(cfg, df), fidx)))
+    if bm is not None:
+        parts.append(_section("bout-map", "Bout map", bout_map_section(bm, cfg, _threshold(cfg, df), fidx)))
     parts.append(_section("development", "Song development", dev))
 
     if len(ex):
@@ -3468,8 +3471,86 @@ def map_section(m: pd.DataFrame, cfg, thr: float, fidx: dict) -> str:
              "separate islands. Distances between islands mean little. Colour by song score, day (song "
              "development), or cluster; click a legend entry to hide a cluster, double-click to show only it. "
              "To use dots as song reference: GUI, the bird&#39;s Song reference tab, "
-             "<i>Choose clips&hellip;</i>.</p>", _anchor("map-plot", "Map") + _fig_html(fig, top=60), day_bar, table]
+             "<i>Choose clips&hellip;</i>. One dot per song bout instead (each bout heard from its start, the "
+             "sound around it masked): the <i>bout map</i>, built with <code>chirpwatcher bout-map</code> "
+             "(or in <i>Choose clips&hellip;</i>, Map: song bouts).</p>", _anchor("map-plot", "Map") + _fig_html(fig, top=60), day_bar, table]
     return "".join(parts)
+
+
+def bout_map_section(m: pd.DataFrame, cfg, thr: float, fidx: dict) -> str:
+    """The bout map (boutmap, built on request): one dot per song bout, placed by similarity; hover for
+    the bout's spectrogram, click to open it in the player."""
+    meta = m.attrs.get("meta", {})
+    m = m[m["path"].isin(fidx)]
+    if not len(m):
+        return ""
+    days = sorted(m["time"].dt.date.unique())
+    d0 = pd.Timestamp(days[0])
+    m = m.assign(dayn=((m["time"] - d0) / pd.Timedelta(days=1)).astype(np.float32), dur=(m["end"] - m["start"]))
+    groups = [(c, g) for c, g in m.groupby("cluster")]
+    groups = [x for x in groups if x[0] < 0] + [x for x in groups if x[0] >= 0]
+    day_pos = {d: i for i, d in enumerate(days)}
+    fig = go.Figure()
+    for c, g in groups:
+        idx = np.array([fidx[p] for p in g["path"]], np.float64)
+        dayi = np.array([day_pos[t.date()] for t in g["time"]], np.float64)
+        # kind 0: a bout (the player opens the recording at it)
+        cd = np.column_stack([idx, g["start"].to_numpy(np.float64), g["end"].to_numpy(np.float64),
+                              np.zeros(len(g)), dayi])
+        text = [f"{t:%Y-%m-%d %H:%M:%S} · song bout {d:.1f} s · score {s:.2f} · {_cluster_name(c)}"
+                for t, d, s in zip(g["time"], g["dur"], g["score"].fillna(np.nan))]
+        fig.add_scattergl(x=g["x"].to_numpy(np.float32), y=g["y"].to_numpy(np.float32), mode="markers",
+                          name=_cluster_name(c), customdata=cd, text=text, hovertemplate="%{text}<extra></extra>",
+                          legendrank=c + 1 if c >= 0 else 100000,
+                          marker=dict(size=6, opacity=0.7, color=g["dur"].to_numpy(np.float32), coloraxis="coloraxis",
+                                      line=dict(width=0)))
+    hi = max(1.0, float(np.quantile(m["dur"], 0.95)))
+
+    def colour(col, scale, lo, top, title):
+        return dict(method="update", label=title,
+                    args=[{"marker.color": [g[col].to_numpy(np.float32).tolist() for _, g in groups]},
+                          {"coloraxis": dict(colorscale=scale, cmin=lo, cmax=top, showscale=True,
+                                             colorbar=dict(title=title, thickness=12))}])
+    tick_days = days[::max(1, len(days) // 8)]
+    day_btn = colour("dayn", "Viridis", 0, max(1.0, float(m["dayn"].max())), "day")
+    day_btn["args"][1]["coloraxis"]["colorbar"].update(
+        tickvals=[(pd.Timestamp(d) - d0).days + 0.5 for d in tick_days], ticktext=[f"{d:%b %d}" for d in tick_days])
+    cl_btn = dict(method="update", label="cluster",
+                  args=[{"marker.color": [CLUSTER_COLORS[c % len(CLUSTER_COLORS)] if c >= 0 else "#b8bcc2"
+                                          for c, _ in groups]},
+                        {"coloraxis.showscale": False}])
+    score_scale = [[0, "#c9ccd1"], [0.5, "#f0b8bf"], [1, SONG_C]]
+    buttons = [colour("dur", "Viridis", 0, hi, "bout length (s)"), day_btn,
+               colour("score", score_scale, 0, 1, "bout score"), cl_btn]
+    menus = [dict(type="buttons", direction="right", x=0, y=1.01, xanchor="left", yanchor="bottom", showactive=True,
+                  active=0, pad=dict(r=2, t=2), font=dict(size=11), buttons=buttons)]
+    fig.update_layout(height=700, updatemenus=menus,
+                      legend=dict(itemsizing="constant", font=dict(size=11), orientation="h", y=-0.02, x=0),
+                      coloraxis=dict(colorscale="Viridis", cmin=0, cmax=hi,
+                                     colorbar=dict(title="bout length (s)", thickness=12)),
+                      xaxis=dict(showticklabels=False, title="", zeroline=False),
+                      yaxis=dict(showticklabels=False, title="", zeroline=False), dragmode="zoom")
+    rows = []
+    for c, g in groups[1:] + groups[:1] if groups and groups[0][0] < 0 else groups:
+        rows.append(f'<tr><td class="l">{_cluster_name(c)}</td><td>{len(g):,}</td><td>{g["dur"].median():.1f}</td>'
+                    f"<td>{g['score'].median():.2f}</td>"
+                    f"<td>{g['time'].min():%b %d} &ndash; {g['time'].max():%b %d}</td></tr>")
+    table = ('<div class="tbl"><table><thead><tr><th class="l">cluster</th><th>bouts</th><th>median length (s)</th>'
+             f"<th>median bout score</th><th>days</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>")
+    how = "the mean of its 5 s inputs" if meta.get("embedding", "mean") == "mean" else "its first 5 s"
+    sub = (f"{len(m):,} song bouts of {meta.get('n_bouts', len(m)):,}, sampled evenly over {len(days)} days "
+           f"&middot; a bout is {how} &middot; built {html.escape(str(meta.get('built', '?')))} "
+           "&middot; rebuilt on request (<code>chirpwatcher bout-map</code>, or GUI: Choose clips&hellip; &gt; "
+           "Map: song bouts)")
+    note = ('<p class="note">Each dot is one <b>song bout</b>, placed by how it sounds to Perch (UMAP). Unlike the '
+            "sound map&#39;s 5 s windows, cut wherever the recording&#39;s clock puts them, each bout is heard from "
+            "its own start, and everything around it (calls, noise, other bouts) is replaced by the recording&#39;s "
+            "quiet background: renditions of the same song land together, and a different song, or a bout "
+            "cut too long or too short, stands apart. Hover a dot for the bout&#39;s spectrogram, click it to "
+            "play it. Colour by bout length, day, score or cluster; click a legend entry to hide a cluster. "
+            "Bouts re-cut since the map was built are not on it.</p>")
+    return (f'<div class="sub">{sub}</div>' + note + _anchor("bout-map-plot", "Bout map") + _fig_html(fig, top=60)
+            + table)
 
 
 def _map_day_bar(days: list) -> str:
@@ -4947,7 +5028,9 @@ def write_reports(cfg, store, only_days: set | None = None, overview: bool = Tru
         from chirpwatcher import locate
         locate.check(cfg, store)  # recordings whose folder moved: found where they are now
         m = _sound_map(cfg, store)
-        paths = _overview_paths(df, bouts) | (set(m["path"]) if m is not None else set())
+        bm = _bout_map(cfg, store)
+        paths = (_overview_paths(df, bouts) | (set(m["path"]) if m is not None else set())
+                 | (set(bm["path"]) if bm is not None else set()))
         if cfg["development"].get("enabled"):
             _update_syllables(cfg, store, bouts)
             paths |= _syllable_paths(cfg)
@@ -4960,7 +5043,7 @@ def write_reports(cfg, store, only_days: set | None = None, overview: bool = Tru
             print(f"[export] tables not written: {type(err).__name__}: {err}")
         dev = (development_section(cfg, store, days, shift, parse_events(cfg), fidx)
                if cfg["development"].get("enabled") else "")
-        (out / "index.html").write_text(overview_page(df, bouts, cfg, tags, out, ref, fidx, m=m, dev=dev),
+        (out / "index.html").write_text(overview_page(df, bouts, cfg, tags, out, ref, fidx, m=m, dev=dev, bm=bm),
                                         encoding="utf-8")
     if only_days is None:  # every page: all results up to the start are in
         mark_reports(cfg, t0)
@@ -4982,6 +5065,17 @@ def _syllable_paths(cfg) -> set:
     from chirpwatcher import syllables as sy
     got = sy.load(cfg)
     return set(got[0]["path"]) if got is not None else set()
+
+
+def _bout_map(cfg, store) -> pd.DataFrame | None:
+    """The bout map, if one was built (it is built on request only: it needs Perch), or None."""
+    from chirpwatcher import boutmap
+    try:
+        m = boutmap.load(cfg, store)
+    except Exception as err:  # a map problem must not cost the reports
+        print(f"[bout-map] not shown: {type(err).__name__}: {err}")
+        return None
+    return m if m is not None and len(m) else None
 
 
 def _sound_map(cfg, store) -> pd.DataFrame | None:

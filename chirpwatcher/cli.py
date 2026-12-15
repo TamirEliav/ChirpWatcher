@@ -153,9 +153,10 @@ def cmd_embed_reference(args):
 
 
 def cmd_bout_map(args):
-    """Build the bout map (song bouts, one dot each; Perch on bouts not embedded yet)."""
+    """Build the bout map (song bouts, one dot each; Perch on bouts not embedded yet), then rewrite the reports."""
     st, birds = _setup(args)
     from chirpwatcher import boutmap
+    from chirpwatcher.report import write_reports
     for b, cfg in birds:
         store, _ = _open(cfg)
         if args.points:
@@ -163,7 +164,8 @@ def cmd_bout_map(args):
         if args.embedding:
             cfg["map"]["bout_embedding"] = args.embedding
         print(f"[bout-map] {_who(cfg)}building")
-        boutmap.build(cfg, store)
+        if boutmap.build(cfg, store) is not None and not args.no_report:
+            print(f"[report] {_who(cfg)}{write_reports(cfg, store) / 'index.html'}#bout-map")
         store.close()
 
 
@@ -780,6 +782,7 @@ def main(argv=None):
     p.add_argument("--points", type=int, default=None, help="bouts on the map (default: map.bout_max_points)")
     p.add_argument("--embedding", choices=["mean", "first"], default=None,
                    help="a bout's embedding: mean of its 5 s inputs, or the first (default: map.bout_embedding)")
+    p.add_argument("--no-report", action="store_true")
     add("species", cmd_species, "show (and create) the species song libraries used by the birds")
     add("embed-reference", cmd_embed_reference,
         "embed the reference clips that have no stored Perch embeddings yet (to show them on the sound map)")

@@ -92,3 +92,15 @@ def test_too_few_bouts(tmp_path):
     cfg, store = song_store(tmp_path, 10)
     assert boutmap.build(cfg, store, SpectrumModel(), progress=lambda *_: None) is None
     store.close()
+
+
+def test_the_report_shows_the_bout_map(tmp_path):
+    from chirpwatcher.report import write_reports
+    cfg, store = song_store(tmp_path)
+    out = write_reports(cfg, store)
+    assert 'id="bout-map"' not in (out / "index.html").read_text(encoding="utf-8")  # none built: no section
+    boutmap.build(cfg, store, SpectrumModel(), progress=lambda *_: None)
+    page = (write_reports(cfg, store) / "index.html").read_text(encoding="utf-8")
+    assert '<section class="cwsec" id="bout-map">' in page and "60 song bouts of 60" in page
+    assert page.index('id="map"') < page.index('id="bout-map"')
+    store.close()
