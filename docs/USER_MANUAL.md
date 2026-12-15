@@ -450,10 +450,13 @@ chirpwatcher rescore --bird ZF_26251
 * **Right side**: a list of clips, each with its spectrogram and a tick box. Click a clip to
   hear it (a line follows the sound); arrow keys move, space ticks/unticks. Load the
   starter clips, the bird's current reference or the species library into the list.
+* **Playing part of a clip**, as in the report pages' player: click a spectrogram to play
+  from that point; drag over it to play just that part, which stays marked (Enter plays it
+  again; right-click > *Clear the mark*).
 * **Left side**: the bird's **sound map** (every analysed window placed by how it sounds,
-  [section 7.5](#75-the-sound-map)). Point at a dot to see its spectrogram, click to hear
-  it, draw around dots to add them to the list (up to N, spread over the days), or add N
-  windows of a cluster.
+  [section 7.5](#75-the-sound-map)). Point at a dot to see its spectrogram (click or drag
+  over that one too), click to hear it, draw around dots to add them to the list (up to N,
+  spread over the days), or add N windows of a cluster.
 
 Untick everything that is not song, then:
 

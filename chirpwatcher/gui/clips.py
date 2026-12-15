@@ -1,7 +1,8 @@
 """Choose song clips for a bird: a list of clips with spectrograms and a tick box each, filled
 from a folder (starter clips, the bird's reference, the species library) or from the sound map.
 
-Click a clip to hear it. Untick what is not song, then save the ticked clips as the bird's
+Click a clip to hear it; click its spectrogram to play from that point, drag over it to play just
+that part (Enter: again). Untick what is not song, then save the ticked clips as the bird's
 song reference (<output>/song_reference) and/or add them to the species library. The sound
 map places the bird's analysed windows by similarity: point at a dot to see it, click to hear
 it, draw around dots (lasso) or pick a cluster to add some of them to the list.
@@ -16,10 +17,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from PyQt5.QtCore import QSize, Qt, QTimer, QUrl
+from PyQt5.QtCore import QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QListWidget,
-                             QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QSplitter, QVBoxLayout, QWidget)
+                             QListWidgetItem, QMenu, QMessageBox, QPushButton, QSpinBox, QSplitter, QVBoxLayout,
+                             QWidget)
 
 from chirpwatcher import archives, audio
 
@@ -57,25 +59,100 @@ def spectrogram_pixmap(path: str, a: float, b: float, pps: int = PPS, height: in
 
 
 class Spectro(QLabel):
-    """A spectrogram with a moving play line."""
+    """A spectrogram with a moving play line, as in the report pages' player: click it to play from
+    that point (clicked), drag over it to play just that part (dragged); the part stays marked
+    (sel, seconds from the left edge) until it is cleared from the right-click menu."""
+    clicked = pyqtSignal(float)
+    dragged = pyqtSignal(float, float)
+    marked = pyqtSignal()  # sel changed
 
     def __init__(self):
         super().__init__()
         self.pos_s: float | None = None
         self.pps = PPS
+        self.sel: tuple[float, float] | None = None
+        self._down: tuple[int, tuple | None] | None = None  # press x, and the mark before it
 
     def set_pos(self, s: float | None):
         self.pos_s = s
         self.update()
 
+    def set_sel(self, sel: tuple[float, float] | None):
+        self.sel = sel
+        self.update()
+        self.marked.emit()
+
+    def _has_image(self) -> bool:
+        return self.pixmap() is not None and not self.pixmap().isNull()
+
+    def _t(self, x: int) -> float:
+        return max(0, min(x, self.pixmap().width())) / self.pps
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.LeftButton or not self._has_image():
+            return super().mousePressEvent(e)
+        self._down = (e.x(), self.sel)
+        e.accept()
+
+    def mouseMoveEvent(self, e):
+        if self._down is None:
+            return super().mouseMoveEvent(e)
+        x0 = self._down[0]
+        if abs(e.x() - x0) >= 4:
+            a, b = sorted((self._t(x0), self._t(e.x())))
+            self.sel = (a, b)
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if self._down is None:
+            return super().mouseReleaseEvent(e)
+        x0, before = self._down
+        self._down = None
+        if abs(e.x() - x0) < 4:  # a click: play on from there (the mark stays)
+            self.clicked.emit(self._t(e.x()))
+            return
+        a, b = sorted((self._t(x0), self._t(e.x())))
+        if b - a < 0.02:
+            self.set_sel(before)
+            return
+        self.set_sel((a, b))
+        self.dragged.emit(a, b)
+
+    def contextMenuEvent(self, e):
+        if not self._has_image():
+            return
+        m = QMenu(self)
+        for text, fn in self.menu_actions():
+            if text is None:
+                m.addSeparator()
+            else:
+                m.addAction(text, fn)
+        if not m.isEmpty():
+            m.exec_(e.globalPos())
+
+    def menu_actions(self) -> list:
+        """(text, function) for the right-click menu; None as text: a separator."""
+        if self.sel is None:
+            return []
+        return [(f"Play the marked part ({self.sel[0]:.2f}-{self.sel[1]:.2f} s)", lambda: self.dragged.emit(*self.sel)),
+                ("Clear the mark", lambda: self.set_sel(None))]
+
     def paintEvent(self, e):
         super().paintEvent(e)
-        if self.pos_s is not None and self.pixmap() is not None:
-            p = QPainter(self)
+        if not self._has_image() or (self.pos_s is None and self.sel is None):
+            return
+        p = QPainter(self)
+        if self.sel is not None:
+            x0, x1 = int(self.sel[0] * self.pps), int(self.sel[1] * self.pps)
+            p.fillRect(x0, 0, max(1, x1 - x0), self.height(), QColor(30, 136, 229, 55))
+            p.setPen(QPen(QColor(30, 136, 229, 200), 1))
+            p.drawLine(x0, 0, x0, self.height())
+            p.drawLine(x1, 0, x1, self.height())
+        if self.pos_s is not None:
             p.setPen(QPen(QColor("#1f77b4"), 2))
             x = int(self.pos_s * self.pps)
             p.drawLine(x, 0, x, self.height())
-            p.end()
+        p.end()
 
 
 class ClipRow(QWidget):
@@ -121,6 +198,7 @@ class ClipChooser(QDialog):
         self.player.setNotifyInterval(40)
         self.player.positionChanged.connect(self._play_pos)
         self.playing: Spectro | None = None
+        self.play_off = 0.0  # where in the clip what plays now starts (s)
 
         # ---------- right: the list
         self.list = QListWidget()
@@ -167,7 +245,9 @@ class ClipChooser(QDialog):
         b = QPushButton("Close")
         b.clicked.connect(self.close)
         save.addWidget(b)
-        help_ = QLabel("Click a clip to hear it (arrow keys: next/previous, space: tick/untick). "
+        help_ = QLabel("Click a clip to hear it (arrow keys: next/previous, space: tick/untick). Click its "
+                       "spectrogram to play from there, drag over it to play just that part (Enter: again; "
+                       "right-click: clear the mark). "
                        "Untick everything that is not this bird's song: calls, noise, other birds.")
         help_.setWordWrap(True)
         right = QWidget()
@@ -208,6 +288,8 @@ class ClipChooser(QDialog):
             self.keys.add(c.key)
             row = ClipRow(c, checked)
             row.cb.stateChanged.connect(self._update_count)
+            row.img.clicked.connect(lambda t, r=row: self._spec_play(r, t, None))
+            row.img.dragged.connect(lambda a, b, r=row: self._spec_play(r, a, b))
             it = QListWidgetItem()
             it.setSizeHint(QSize(row.sizeHint().width(), H + 40))
             self.list.addItem(it)
@@ -258,23 +340,42 @@ class ClipChooser(QDialog):
             r = self.rows[i]
             self.play(r.clip, r.img)
 
+    def _spec_play(self, row: ClipRow, a: float, b: float | None):
+        """A click (b None: play on from a) or a drag (a to b) on a row's spectrogram: that row
+        becomes the current one (without playing it from the start)."""
+        if row not in self.rows:
+            return
+        self.list.blockSignals(True)
+        self.list.setCurrentRow(self.rows.index(row))
+        self.list.blockSignals(False)
+        self.list.setFocus()
+        self.play(row.clip, row.img, a, b)
+
     def eventFilter(self, obj, e):
         from PyQt5.QtCore import QEvent
-        if obj is self.list and e.type() == QEvent.KeyPress and e.key() == Qt.Key_Space:
+        if obj is self.list and e.type() == QEvent.KeyPress and e.key() in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter):
             i = self.list.currentRow()
             if 0 <= i < len(self.rows):
-                cb = self.rows[i].cb
-                cb.setChecked(not cb.isChecked())
+                r = self.rows[i]
+                if e.key() == Qt.Key_Space:
+                    r.cb.setChecked(not r.cb.isChecked())
+                else:  # Enter: the marked part again (else the whole clip)
+                    self.play(r.clip, r.img, *(r.img.sel or (0.0, None)))
             return True
         return super().eventFilter(obj, e)
 
     # ----------------------------------------------------------------- play --
-    def play(self, clip: Clip, img: Spectro | None = None):
+    def play(self, clip: Clip, img: Spectro | None = None, a: float = 0.0, b: float | None = None):
+        """Play the clip, or the part of it from a to b (seconds from its start; b None: to its end)."""
         import soundfile as sf
+        a = max(0.0, min(float(a), clip.dur))
+        b = clip.dur if b is None else max(a, min(float(b), clip.dur))
+        if b - a < 0.01:
+            a, b = 0.0, clip.dur
         try:
             sr = audio.info(clip.path)["samplerate"]
-            a = int(clip.start * sr)
-            x, sr = audio.read(clip.path, start=a, stop=a + int(clip.dur * sr), always_2d=True)
+            i = int((clip.start + a) * sr)
+            x, sr = audio.read(clip.path, start=i, stop=i + int((b - a) * sr), always_2d=True)
         except Exception as err:
             QMessageBox.warning(self, "Cannot play", f"{clip.path}\n{err}")
             return
@@ -285,12 +386,13 @@ class ClipChooser(QDialog):
         if self.playing is not None:
             self.playing.set_pos(None)
         self.playing = img
+        self.play_off = a
         self.player.setMedia(self._content(QUrl.fromLocalFile(str(f))))
         self.player.play()
 
     def _play_pos(self, ms: int):
         if self.playing is not None:
-            self.playing.set_pos(ms / 1000 if self.player.state() else None)
+            self.playing.set_pos(self.play_off + ms / 1000 if self.player.state() else None)
 
     # -------------------------------------------------------------- sources --
     def _folder_clips(self, folder: Path) -> list[Clip]:
@@ -517,7 +619,8 @@ def _move_out(files: list[Path], folder: Path):
             shutil.move(str(f), dest / Path(f).name)
 
 
-HELP = ("Point at a dot: its spectrogram below. Click: play it. Draw around dots: add them to the list "
+HELP = ("Point at a dot: its spectrogram below (click or drag over it there to play from a point or a part). "
+        "Click: play it. Draw around dots: add them to the list "
         "(the toolbar's magnifier and cross zoom and pan; click them again to draw).")
 
 
@@ -575,6 +678,8 @@ class MapPanel(QWidget):
         self.prev = Spectro()
         self.prev.pps = 80
         self.prev.setFixedHeight(110)
+        self.prev.clicked.connect(lambda t: self.prev_clip and self.dlg.play(self.prev_clip, self.prev, t, None))
+        self.prev.dragged.connect(lambda a, b: self.prev_clip and self.dlg.play(self.prev_clip, self.prev, a, b))
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addLayout(top)
@@ -671,6 +776,7 @@ class MapPanel(QWidget):
         try:
             self.prev.setPixmap(spectrogram_pixmap(c.path, c.start, c.start + c.dur, pps=80, height=110))
             self.prev.set_pos(None)
+            self.prev.set_sel(None)
             self.prev_txt.setText(c.label)
         except Exception as err:
             self.prev_txt.setText(f"cannot read {c.path}: {err}")
