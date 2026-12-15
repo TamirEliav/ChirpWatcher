@@ -131,3 +131,15 @@ def test_map_waits_for_enough_windows(tmp_path):
     page = (out / "index.html").read_text(encoding="utf-8")
     assert 'id="map"' not in page and not (out / "map.html").exists()
     store.close()
+
+
+def test_sample_takes_preferred_rows_first():
+    import numpy as np
+    import pandas as pd
+    from chirpwatcher.embedmap import sample
+    days = np.repeat(pd.date_range("2026-01-01 08:00", periods=4, freq="D"), 50)
+    w = pd.DataFrame({"rec_time": days.astype(str), "i": np.arange(200)})
+    prefer = (w["i"] % 50) < 10  # ten a day
+    s = sample(w, 60, prefer=prefer.to_numpy())
+    assert len(s) == 60 and set(range(0, 200, 50)) <= set(s["i"])
+    assert ((s["i"] % 50) < 10).sum() == 40  # all preferred rows, then 5 others a day

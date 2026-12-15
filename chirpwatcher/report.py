@@ -1394,6 +1394,9 @@ SPEC_JS = r"""
     }
     return sylOf.get(boutKey(cd[0], cd[4])) || [];
   };
+  // The syllables of the bout starting at `on` in file f (a bout's dot: the bout map, the raster)
+  const boutSylsAt = (f, on) => { boutSyllables([f, 0, 0, 0, on]);
+    return sylOf.get(boutKey(f, on)) || sylOf.get(boutKey(f, on + 1e-3)) || sylOf.get(boutKey(f, on - 1e-3)) || []; };
   const sylName = ty => { const n = ((window.CW_SYL || {})[ty] || {}).name; return !n || n === 'unsorted' ? '?' : n; };
   const sylColor = ty => ((window.CW_SYL || {})[ty] || {}).color || '#8a9097';
   // A ring around a syllable's dot on the syllable map (a layout shape: traces stay as they are)
@@ -1434,7 +1437,8 @@ SPEC_JS = r"""
   // Above the bars, each syllable's type as a letter (this one white on its colour); the canvas keeps
   // where each letter is (o.cwLabels: [x0, x1, syllable entry]) and how far down the spectrogram starts.
   const LH = 14;
-  function marked(c, a, pps, cd) {
+  // cd: a syllable's dot; or for a whole bout [file, -1, -1, 2, bout on, bout off, NaN] with its syllables in `list`
+  function marked(c, a, pps, cd, list) {
     const S = 7, L = LH, o = document.createElement('canvas');
     o.width = c.width; o.height = c.height + 2 * S + L; o.style.background = 'transparent';
     const g = o.getContext('2d'), x = t => (t - a) * pps, B = o.height;
@@ -1442,9 +1446,10 @@ SPEC_JS = r"""
     g.fillRect(0, L + S, c.width, c.height); g.drawImage(c, 0, L + S);
     g.fillStyle = 'rgba(128,128,128,.6)';
     g.fillRect(x(cd[4]), L, (cd[5] - cd[4]) * pps, 1); g.fillRect(x(cd[4]), B - 1, (cd[5] - cd[4]) * pps, 1);
-    const all = boutSyllables(cd), labels = [];
-    if (!all.some(r => Math.abs(r[0] - cd[1]) < 1e-4)) all.push([cd[1], cd[2], cd[6], cd]);
+    const all = (list || boutSyllables(cd)).slice(), labels = [];
+    if (cd[1] >= 0 && !all.some(r => Math.abs(r[0] - cd[1]) < 1e-4)) all.push([cd[1], cd[2], cd[6], cd]);
     g.textAlign = 'center'; g.textBaseline = 'middle';
+    let right = -Infinity;  // where the last letter ends: a letter that would run into it is left out
     for (const r of all) {
       const [on, off, ty] = r, me = Math.abs(on - cd[1]) < 1e-4, col = me ? sylInfo(cd).color : sylColor(ty);
       const w = Math.max(me ? 3 : 1, (off - on) * pps), xm = x(on) + w / 2, txt = me ? (sylInfo(cd).name === 'unsorted' ? '?' : sylInfo(cd).name) : sylName(ty);
@@ -1453,10 +1458,11 @@ SPEC_JS = r"""
       else { g.fillRect(x(on), L + S - 3, w, 2); g.fillRect(x(on), B - S + 1, w, 2); }
       g.font = (me ? 'bold 11px' : 'bold 10px') + ' system-ui, sans-serif';
       const tw = g.measureText(txt).width + 6;
+      if (!me && xm - tw / 2 < right - 2) continue;
       if (me) {
         g.fillRect(xm - tw / 2, 0, tw, L - 1); g.fillStyle = '#fff';
       }
-      g.fillText(txt, xm, L / 2);
+      g.fillText(txt, xm, L / 2); right = xm + tw / 2;
       labels.push([Math.min(x(on), xm - tw / 2), Math.max(x(on) + w, xm + tw / 2), r, me]);
     }
     o.cwLabels = labels; o.cwTop = L + S;
@@ -1530,8 +1536,13 @@ SPEC_JS = r"""
         const a = Math.max(0, on - 0.5), b = Math.min(au.dur, off + 0.5);
         pop.appendChild(marked(spectrogram(au, a, b, 300, 110), a, 300, cd));
       } else {
-        const a = Math.max(0, on - 1), b = Math.min(au.dur, Math.max(off + 1, a + 4), a + 12);
-        pop.appendChild(spectrogram(au, a, b, 60, 110));
+        // a bout whose syllables were cut (the syllable map): their letters above it, zoomed in to fit them
+        const syls = cd[3] === 0 && cd[1] >= 0 ? boutSylsAt(cd[0], cd[1]) : [];
+        const a = Math.max(0, on - (syls.length ? 0.3 : 1)),
+              b = Math.min(au.dur, Math.max(off + (syls.length ? 0.3 : 1), a + 4), a + 12);
+        const pps = syls.length ? Math.max(60, Math.min(200, 900 / (b - a))) : 60;
+        const sp = spectrogram(au, a, b, pps, 110);
+        pop.appendChild(syls.length ? marked(sp, a, pps, [cd[0], -1, -1, SYL, on, off, NaN], syls) : sp);
       }
       pop.style.display = 'block'; place();
     }).catch(e => { if (t === tok) say(esc(e.message)); }), 100);
@@ -3548,8 +3559,8 @@ def bout_map_section(m: pd.DataFrame, cfg, thr: float, fidx: dict) -> str:
             "sound map&#39;s 5 s windows, cut wherever the recording&#39;s clock puts them, each bout is heard from "
             "its own start, and everything around it (calls, noise, other bouts) is replaced by the recording&#39;s "
             "quiet background: renditions of the same song land together, and a different song, or a bout "
-            "cut too long or too short, stands apart. Hover a dot for the bout&#39;s spectrogram, click it to "
-            "play it. Colour by bout length, day, score or cluster; click a legend entry to hide a cluster. "
+            "cut too long or too short, stands apart. Hover a dot for the bout&#39;s spectrogram (with its "
+            "syllables&#39; letters when the syllable analysis cut that bout), click it to play it. Colour by bout length, day, score or cluster; click a legend entry to hide a cluster. "
             "Bouts re-cut since the map was built are not on it.</p>")
     day_bar = _map_day_bar(days, "bouts", (8, 4), "cwboutday",
                            "watch the song&#39;s bouts gather, and move as the song changes")

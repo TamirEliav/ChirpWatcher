@@ -63,8 +63,10 @@ def needs_build(cfg, store) -> bool:
     return n > m["n_candidates"] * (1 + float(cfg["map"]["rebuild_growth"]))
 
 
-def sample(w: pd.DataFrame, max_points: int, day_start_hour: int = 0, seed: int = 0) -> pd.DataFrame:
-    """At most max_points rows, as evenly over the days as possible (all of a quiet day)."""
+def sample(w: pd.DataFrame, max_points: int, day_start_hour: int = 0, seed: int = 0,
+           prefer: np.ndarray | None = None) -> pd.DataFrame:
+    """At most max_points rows, as evenly over the days as possible (all of a quiet day). Rows marked
+    in `prefer` are taken first within their day."""
     if len(w) <= max_points:
         return w.reset_index(drop=True)
     rng = np.random.default_rng(seed)
@@ -77,7 +79,7 @@ def sample(w: pd.DataFrame, max_points: int, day_start_hour: int = 0, seed: int 
             lo = q
         else:
             hi = q - 1
-    r = pd.Series(rng.random(len(w)), index=w.index)
+    r = pd.Series(rng.random(len(w)) - (np.asarray(prefer, bool) if prefer is not None else 0), index=w.index)
     rank = r.groupby(day.to_numpy()).rank(method="first")
     return w[rank <= max(1, lo)].reset_index(drop=True)
 

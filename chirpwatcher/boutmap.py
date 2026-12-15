@@ -182,6 +182,19 @@ def embed_bouts(cfg, model, bouts: pd.DataFrame, progress=print) -> dict[tuple, 
 
 
 # ---- the map --------------------------------------------------------------------------------
+def _cut_into_syllables(cfg, b: pd.DataFrame) -> np.ndarray:
+    """Which bouts the syllable analysis has cut (taken first: their dots show syllable letters)."""
+    try:
+        from chirpwatcher import syllables
+        got = syllables.load(cfg)
+    except Exception:
+        got = None
+    if got is None or not len(got[0]):
+        return np.zeros(len(b), bool)
+    cut = set(zip(got[0]["path"].astype(str), np.round(got[0]["bout_on"].astype(float), 3)))
+    return np.array([(p, round(float(o), 3)) in cut for p, o in zip(b["path"], b["onset"])], bool)
+
+
 def build(cfg, store, model=None, progress=print) -> dict | None:
     """Embed a sample of the bouts (cached ones are not redone), fit the map, save it."""
     from chirpwatcher import embedmap, refclips
@@ -191,7 +204,8 @@ def build(cfg, store, model=None, progress=print) -> dict | None:
         progress(f"[bout-map] only {len(b)} song bouts; the bout map needs at least {MIN_POINTS}")
         return None
     t0 = time.time()
-    s = embedmap.sample(b, int(mcfg.get("bout_max_points", 3000)), int(cfg["report"]["day_start_hour"]))
+    s = embedmap.sample(b, int(mcfg.get("bout_max_points", 3000)), int(cfg["report"]["day_start_hour"]),
+                        prefer=_cut_into_syllables(cfg, b))
     name = refclips.model_name(cfg)
     cache = load_cache(cfg, name)
     keys = [_key(*r) for r in zip(s["path"], s["onset"], s["offset"])]

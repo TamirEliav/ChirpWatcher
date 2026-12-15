@@ -779,7 +779,9 @@ grey; ▶ steps through the days, so you can watch the song island form.
 
 **The bout map** (the overview's *Bout map* section, once one is built, and the control
 panel's clip chooser, *Map: song bouts*). In the report, hover a dot for the bout's
-spectrogram and click it to open the bout in the player; colour by bout length, day, bout
+spectrogram (with its syllables' letters, when the syllable analysis of §8.2 cut that bout;
+the bout map takes those bouts first when it picks its sample) and click it to open the bout
+in the player; colour by bout length, day, bout
 score or cluster, with a table of the clusters. A **Day** slider under it (with *play*)
 shows one day's bouts in red, earlier days grey and later ones hidden, to watch the song's
 bouts gather and move as the song develops. The sound map's
