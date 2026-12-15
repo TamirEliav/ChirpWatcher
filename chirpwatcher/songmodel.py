@@ -66,6 +66,7 @@ FAST = 0.25                                 # adapting: the old days keep this w
 PHI0, PRIOR_DAYS = 0.5, 3.0                 # wide prior on the day-to-day spread
 FIT_FROM = 0.05                             # the spread is fitted from where the usual day has 5% of its song
 JUDGE_FROM = 0.10                           # today is judged once the usual day has reached 10% of its song
+                                            # (alerts.song_judge_from_percent)
 READY_WEIGHT = 2.5                          # judged once about 3 recent days are learned
 
 
@@ -154,9 +155,17 @@ class SongModel:
         M, L, Q = self.at(t_sec)
         return compound_cdf(s, M, L, Q, self.a, self.phi)
 
-    def judged_at(self, t_sec: float) -> bool:
+    def judged_at(self, t_sec: float, judge_from: float = JUDGE_FROM) -> bool:
+        """From when today is judged: once the usual day has reached `judge_from` of its song."""
         m = self.mean()
-        return bool(m is not None and m["S"][-1] > 0 and np.interp(t_sec, GRID, m["S"]) >= JUDGE_FROM * m["S"][-1])
+        return bool(m is not None and m["S"][-1] > 0 and np.interp(t_sec, GRID, m["S"]) >= judge_from * m["S"][-1])
+
+    def judge_start(self, judge_from: float = JUDGE_FROM) -> float | None:
+        """The time of day (s) from which today is judged."""
+        m = self.mean()
+        if m is None or m["S"][-1] <= 0:
+            return None
+        return float(GRID[int(np.argmax(m["S"] >= judge_from * m["S"][-1]))])
 
     def z_day(self, total: float) -> float:
         """How unusual a whole day was, as a z from the model's own tail probability (song is
@@ -244,18 +253,24 @@ class SongModel:
         m = self.mean()
         return self.W >= READY_WEIGHT and m is not None and m["S"][-1] > 0
 
-    def band(self, step: int = BAND_STEP) -> dict:
-        """The usual curve and its 5-95% band (minutes), every `step` grid points."""
+    def band(self, step: int = BAND_STEP, alert_p: float | None = None) -> dict:
+        """The usual curve and its 5-95% band (minutes), every `step` grid points; with `alert_p`, also
+        "alert": the song so far at which p = alert_p (less raises the alert, once judged)."""
         idx = list(range(0, len(GRID), step))
         m = self.mean()
-        lo, hi = [], []
+        lo, hi, al = [], [], []
         for i in idx:
             M, L, Q = m["S"][i], m["N"][i], m["Q"][i]
             lo.append(compound_ppf(0.05, M, L, Q, self.a, self.phi) / 60)
             hi.append(compound_ppf(0.95, M, L, Q, self.a, self.phi) / 60)
-        return {"grid_min": [float(GRID[i] / 60) for i in idx],
-                "mean": [round(float(m["S"][i] / 60), 2) for i in idx],
-                "lo": [round(v, 2) for v in lo], "hi": [round(v, 2) for v in hi]}
+            if alert_p:
+                al.append(compound_ppf(alert_p, M, L, Q, self.a, self.phi) / 60)
+        out = {"grid_min": [float(GRID[i] / 60) for i in idx],
+               "mean": [round(float(m["S"][i] / 60), 2) for i in idx],
+               "lo": [round(v, 2) for v in lo], "hi": [round(v, 2) for v in hi]}
+        if alert_p:
+            out["alert"] = [round(v, 2) for v in al]
+        return out
 
 
 # ---------------------------------------------------------- from a database --
@@ -320,10 +335,12 @@ def fit(days: list[dict], half_life_days: float = 7.0, adapt: str = "up") -> Son
     return m
 
 
-def replay(days: list[dict], half_life_days: float = 7.0, adapt: str = "up", last_k: int = 7) -> list[dict]:
+def replay(days: list[dict], half_life_days: float = 7.0, adapt: str = "up", last_k: int = 7,
+           judge_from: float = JUDGE_FROM, alert_p: float | None = None) -> list[dict]:
     """The model as it stood on each of the last `last_k` days, learned from the days before it only
     (as the watcher judged them live): per day its 5-95% band, the day's song so far up to its last
-    recording, the p-value through the day (None where not judged), and the old usual (median of the
+    recording, the p-value through the day ("p_all"; "p" only where judged, else None; "start": from
+    when it was judged), and the old usual (median of the
     7 days before at each time, with at least 3 of them) for comparison. Curves in minutes on GRID."""
     m = SongModel(half_life_days, adapt)
     targets = {x["day"] for x in days[-last_k:]}
@@ -336,10 +353,13 @@ def replay(days: list[dict], half_life_days: float = 7.0, adapt: str = "up", las
                  "today": np.where(seen, x["S"] / 60, np.nan),
                  "old": np.median([y["S"] for y in prev], axis=0) / 60 if len(prev) >= 3 else None}
             if m.ready():
-                r["band"] = m.band()
+                r["band"] = m.band(BAND_STEP // 2, alert_p)
                 r["a"], r["phi"] = m.a, m.phi
-                r["p"] = [m.cdf_at(t, s) if (ok and m.judged_at(t)) else None
-                          for t, s, ok in zip(GRID, x["S"], seen)]
+                r["p_all"] = [m.cdf_at(t, s) if (ok and m.at(t)[0] > 0) else None
+                              for t, s, ok in zip(GRID, x["S"], seen)]
+                r["p"] = [p if (p is not None and m.judged_at(t, judge_from)) else None
+                          for t, p in zip(GRID, r["p_all"])]
+                r["start"] = m.judge_start(judge_from)
             out.append(r)
         if x["complete"]:
             m.update(x["day"].toordinal(), x["S"], x["N"], x["Q"], label=x["day"])
@@ -376,7 +396,7 @@ def model_for(db_path, shift: int, today: dt.date, half_life_days: float = 7.0, 
     return m
 
 
-def judge(m: SongModel | None, so_far: float, t_sec: float) -> dict:
+def judge(m: SongModel | None, so_far: float, t_sec: float, judge_from: float = JUDGE_FROM) -> dict:
     """Today against the model: expected song by now, its 5-95% range, the p-value of the song so
     far (None while not judged), all in seconds."""
     if m is None or not m.ready():
@@ -386,13 +406,16 @@ def judge(m: SongModel | None, so_far: float, t_sec: float) -> dict:
     M, L, Q = m.at(t_sec)
     out = {"ready": True, "n_days": m.n, "weight": round(m.W, 2), "expected": M, "a": m.a, "phi": m.phi,
            "expected_day": float(m.mean()["S"][-1]), "so_far": so_far}
-    if m.judged_at(t_sec):
+    out["judged_from"] = m.judge_start(judge_from)
+    if m.judged_at(t_sec, judge_from):
         out["p"] = compound_cdf(so_far, M, L, Q, m.a, m.phi)
         out["lo"] = compound_ppf(0.05, M, L, Q, m.a, m.phi)
         out["hi"] = compound_ppf(0.95, M, L, Q, m.a, m.phi)
     else:
         out["p"] = None
-        out["why"] = "too early in the day: usually little song by now"
+        st = out["judged_from"]
+        out["why"] = ("too early in the day: judged from "
+                      f"{int(st // 3600) % 24:02d}:{int(st % 3600 // 60):02d}" if st is not None else "too early in the day")
     return out
 
 

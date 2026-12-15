@@ -115,6 +115,11 @@ def test_bad_method_refused():
         legacy, defaults, birds = None, {"alerts": {"low_song_method": "median", "song_adapt": "down"}}, []
     probs = alerts.config_problems(St())
     assert any("low_song_method" in p for p in probs) and any("song_adapt" in p for p in probs)
+    for bad in (0, 100, "10", True):
+        St.defaults = {"alerts": {"song_judge_from_percent": bad}}
+        assert any("song_judge_from_percent" in p for p in alerts.config_problems(St())), bad
+    St.defaults = {"alerts": {"song_judge_from_percent": 5}}
+    assert not alerts.config_problems(St())
 
 
 def test_after_a_long_gap_it_learns_afresh():
@@ -142,6 +147,9 @@ def test_replay_judges_each_day_from_the_days_before_only():
     assert all(r["old"] is not None for r in rep)
     low = [p for p in rep[-1]["p"] if p is not None]
     assert low and min(low) < 0.01                    # the low day is caught
+    first = next(i for i, p in enumerate(rep[-1]["p"]) if p is not None)
+    assert rep[-1]["p_all"][first - 1] is not None    # the p-value before judging is there too, not judged
+    assert sm.GRID[first] >= rep[-1]["start"]
     assert min(p for p in rep[-2]["p"] if p is not None) > 0.01
     assert np.isnan(rep[-1]["today"][-1])             # nothing after the last recording (21:00)
 
@@ -170,3 +178,25 @@ def test_report_panel(tmp_path):
     html = report._model_so_far(cfg, [start + dt.timedelta(days=k) for k in range(8)], 0)
     assert "Song so far against the model" in html and "model: p-value" in html and "Jul 08" in html
     assert report._model_so_far(cfg, [], 0) == ""
+
+
+def test_judging_starts_at_the_chosen_share_of_the_usual_day():
+    m = _model(np.random.default_rng(8))
+    starts = [m.judge_start(f) for f in (0.02, 0.10, 0.30)]
+    assert starts[0] < starts[1] < starts[2]
+    t = (starts[0] + starts[1]) / 2                  # judged with 2%, not yet with 10%
+    assert m.judged_at(t, 0.02) and not m.judged_at(t, 0.10)
+    j = sm.judge(m, 0.0, t)
+    assert j["p"] is None and "judged from" in j["why"]
+    assert sm.judge(m, 0.0, t, 0.02)["p"] < 0.05
+    from chirpwatcher.station_report import judge_from
+    assert judge_from({}) == sm.JUDGE_FROM and judge_from({"song_judge_from_percent": 5}) == 0.05
+
+
+def test_alert_curve_is_below_the_band():
+    m = _model(np.random.default_rng(9))
+    b = m.band(alert_p=0.01)
+    i = len(b["mean"]) // 2                          # midday
+    assert b["alert"][i] < b["lo"][i] < b["mean"][i] < b["hi"][i]
+    M, L, Q = m.at(b["grid_min"][i] * 60)
+    assert abs(sm.compound_cdf(b["alert"][i] * 60, M, L, Q, m.a, m.phi) - 0.01) < 0.003

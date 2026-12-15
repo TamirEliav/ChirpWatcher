@@ -70,7 +70,7 @@ def bird_summary(cfg, n_days: int = 7, curves: bool = False) -> dict:
             a = cfg.get("alerts") or {}
             m = songmodel.model_for(db, shift, sf["today"], a.get("song_half_life_days") or 7,
                                     a.get("song_adapt") or "up")
-            out["model"] = songmodel.judge(m, sf["so_far"], sf["now_s"])
+            out["model"] = songmodel.judge(m, sf["so_far"], sf["now_s"], judge_from(a))
             if curves and m is not None:
                 out["model_band"] = getattr(m, "band_curves", None)
         except Exception as err:  # never let the model take the summary down
@@ -108,6 +108,13 @@ def _song_times(con, shift: int, start: dt.datetime) -> dict:
         out.setdefault(t0.date(), []).append(((t0 - dt.datetime.combine(t0.date(), dt.time())).total_seconds(),
                                              float(off) - float(on)))
     return {d: (np.array([a for a, _ in v]), np.array([b for _, b in v])) for d, v in out.items()}
+
+
+def judge_from(a: dict) -> float:
+    """alerts.song_judge_from_percent as a fraction (the model's default if unset)."""
+    from chirpwatcher import songmodel
+    v = a.get("song_judge_from_percent")
+    return songmodel.JUDGE_FROM if v is None else float(v) / 100
 
 
 def model_level(j: dict | None) -> tuple[str, str]:

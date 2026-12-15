@@ -120,6 +120,9 @@ def config_problems(station) -> list[str]:
         for k, ok in (("low_song_method", ("model", "percent")), ("song_adapt", ("up", "both", "off"))):
             if a.get(k) is not None and a[k] not in ok:
                 out.append(f"{where}: alerts.{k} is {a[k]!r}; it can be {', '.join(ok)}.")
+        v = a.get("song_judge_from_percent")
+        if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v < 100):
+            out.append(f"{where}: alerts.song_judge_from_percent is {v!r}; it must be a number above 0 and below 100.")
     return out
 
 

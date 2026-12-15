@@ -216,6 +216,13 @@ def test_cumulative_song_by_time_of_day():
     last = [v for v in data[-1]["y"] if v is not None]
     assert last[0] == 0 and abs(last[-1] - 19 * 0.5) < 1e-6   # 19 bouts of 30 s by the end of the day
     assert [t.get("visible", True) for t in data[3:]].count("legendonly") == 20 - 8
-    spans = [b["label"] for b in layout["updatemenus"][1]["buttons"]]
-    assert spans == ["last 8 days", "last 15 days", "all days"]
+    menus = {m["name"]: m for m in layout["updatemenus"]}
+    assert [b["label"] for b in menus["span"]["buttons"]] == ["last 8 days", "last 15 days", "all days"]
     assert "Jul 20" in layout["annotations"][0]["text"] and "higher than 7 of 7" in layout["annotations"][0]["text"]
+    # any day can be the focus: the page script redraws from the curves of every metric in the layout
+    focus = [b["label"] for b in menus["focus"]["buttons"]]
+    assert focus[0] == "focus: Jul 20" and focus[-1] == "focus: Jul 01" and len(focus) == 20
+    sf = layout["meta"]["sofar"]
+    assert [m[0] for m in sf["metrics"]] == ["song time", "song bouts", "recorded"]
+    assert len(sf["curves"]) == 3 and len(sf["curves"][1]) == 20 and sf["curves"][0][-1] == data[-1]["y"]
+    assert 'class="cwsofar"' in h and "plotly_buttonclicked" in h

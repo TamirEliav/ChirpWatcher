@@ -684,13 +684,21 @@ What it shows:
 * **Daily totals**: recorded hours, song time, bouts, song files.
 * **Heatmap** of day x time of day: song time, bouts, song files, files or recorded time,
   in 5 to 60 minute bins.
-* **Song so far** by time of day, one line per day: the latest day in red, earlier days in
-  blue, a grey band for the middle 50% of the 7 days before, and a line saying how the latest
-  day compares by now. Hover lists every day at that time.
+* **Song so far** by time of day, one line per day: the focus day in red (the latest, or any
+  day picked in *focus*), the days before it in blue, a grey band for the middle 50% of the 7
+  days before it, and a line saying how the focus day compares by then. Hover lists every day
+  at that time.
 * **Song so far against the model**: each of the last 7 days as the song model judged it live
-  (learned from the days before only): the day's song so far, the model's expected song and
-  its 90% range, the old usual (dotted) for comparison, and below, the model's p-value through
-  the day with the alert line (`alerts.low_song_p`). A button per day.
+  (learned from the days before only), a button per day:
+  * the day's song so far, the model's expected song and its **90% range**: the middle 90% of
+    what the model expects by each time of day (song on its lower edge has p = 0.05, on its
+    upper edge p = 0.95);
+  * the **alert line** (red dotted): the song so far at which p = `alerts.low_song_p`. Song
+    below it raises the alert, from the time the day is judged;
+  * the old usual (grey dotted, the median of the 7 days before) for comparison;
+  * below, the model's p-value through the day: solid from when the day is judged, dotted
+    (shown, not judged) before. *surprise* shows it as -log10 p instead: 2 is p = 0.01, 3 is
+    p = 0.001, higher is more unusual.
 * **Raster**: one dot per bout (size = bout length) or per song file, time of day going up,
   spread sideways by density so busy hours stay readable.
 * **Song score plot**: score of every bout or file against date and time, song and not
@@ -961,8 +969,14 @@ the station page, the control panel); `low_song_method` picks which one raises t
   * `song_adapt: up` (default): after two days in a row of clearly more song, the old days are
     mostly forgotten, so a lasting rise is learned in days. A lasting drop is not learned that
     fast: it keeps being reported until it ages out (`both` learns drops fast too; `off` never).
-  * Today is judged only once the usual day has reached 10% of its song: around dawn a slow
-    start is common and says little.
+  * Today is judged once the bird's usual day has reached `song_judge_from_percent` (10) of
+    its song: a clock time, the same whatever today brings (for a bird singing 63 min a day,
+    from the time it has usually sung 6.3 min: about 8:30). Before then a late start is common
+    and the model, which does not know how much the waking time varies, is too sure. Replayed
+    on the 7 birds: with 5% the alerts on the days that ended under half the usual came at a
+    median 8:10 instead of 8:55, with one needless alert in 161 days (a day that ended at
+    124% of usual); 2% did the same as 5%, and 1% added alerts on two days that ended near
+    usual (88%, 98%); 15-30% alerted later and caught no more.
 
   Replayed on the past days of 7 birds, the model (p < 0.01) alerted on 11 days, none of which
   ended at or above the bird's usual, and its first alert came at a median 8:55; the 30% rule

@@ -187,6 +187,10 @@ SECTIONS = [
         ("alerts.song_adapt", "Model: learn a change fast", "choice", ["up", "both", "off"],
          "After 2 surprising days in a row the same way, mostly forget the old days. up (default): only for "
          "more song, so a lasting drop keeps being reported instead of being learned as normal in 2 days."),
+        ("alerts.song_judge_from_percent", "Model: judge from (% of usual day)", "float", (0.5, 90, 1),
+         "Today is judged once the bird's usual day has reached this share of its song (10 = from the time "
+         "it has usually sung a tenth of a day's song). Lower: earlier alerts, more false alarms at dawn, "
+         "when a late start is common."),
         ("alerts.error_files", "Unreadable files per day", "int", (0, 100000), "0 = off."),
         ("alerts.rules.no_files", "No new recording is", "choice", RULE_CHOICES, RULE_HELP),
         ("alerts.rules.processing_stopped", "Processing stopped is", "choice", RULE_CHOICES, RULE_HELP),

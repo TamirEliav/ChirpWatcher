@@ -129,6 +129,7 @@ alerts:                        # checked by the watcher about once a minute
   low_song_percent: null       # percent: e.g. 30: song so far below 30% of the usual by now
   song_half_life_days: 7       # model: a past day's weight halves every this many days
   song_adapt: up               # model: after 2 surprising days in a row, learn fast: up | both | off
+  song_judge_from_percent: 10  # model: judge today from when the usual day has this % of its song
   error_files: 20              # unreadable files in a day (0 = off)
   # What each rule is worth: critical (the check goes down at once and you are notified), log (an
   # entry in the check's timeline, nobody notified), local (alerts.log, GUI, station page), ignore.

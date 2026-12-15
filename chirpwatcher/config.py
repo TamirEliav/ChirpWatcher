@@ -113,6 +113,7 @@ DEFAULTS: dict[str, Any] = {
         "low_song_percent": None,    # percent: song so far below this % of the usual by now (usual >= 5 min)
         "song_half_life_days": 7,    # model: how fast old days are forgotten (weight halves every this many days)
         "song_adapt": "up",          # model: after 2 surprising days in a row, learn fast: up | both | off
+        "song_judge_from_percent": 10,  # model: judge today once the usual day has this % of its song
         "error_files": 20,           # this many unreadable files in a day (0 = off)
         # What each rule is worth: critical (the check goes down, healthchecks notifies), log (an entry in
         # the check's timeline, nobody is notified), local (alerts.log, GUI, station page only), ignore.
