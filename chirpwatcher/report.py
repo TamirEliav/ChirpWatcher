@@ -2653,16 +2653,17 @@ SOFAR_JS = r"""
 """
 
 
-MODEL_DAYS = 7          # the song-model panel: the last this many days, each as the model judged it
+MODEL_CACHE = "song_model_days.json"   # in the reports folder: each replayed day is computed once
 
 
-def _model_so_far(cfg, days: list, shift: int) -> str:
-    """Song so far against the song model (songmodel), for each of the last days as it was judged live:
-    the model learned from the days before only. The day's song so far, the model's expected song, its
-    90% range and the alert line (the song so far at which p = alerts.low_song_p), the old usual (median
-    of the 7 days before) for comparison, and below, the model's p-value through the day: solid from
-    when the day is judged (alerts.song_judge_from_percent), dotted before (shown, not judged). The
-    p-value can be shown as a surprise, -log10(p) (2 = p 0.01, 3 = p 0.001)."""
+def _model_so_far(cfg, days: list, shift: int, reports_dir: Path | None = None) -> str:
+    """Song so far against the song model (songmodel), for any recorded day as it was judged live (the
+    model learned from the days before only; a dropdown picks the day). The day's song so far, the
+    model's expected song, its 90% range and the alert line (the song so far at which p =
+    alerts.low_song_p), the old usual (median of the 7 days before) for comparison, and below, the
+    model's p-value through the day: solid from when the day is judged (alerts.song_judge_from_percent),
+    dotted before (shown, not judged); or as a surprise, -log10(p) (2 = p 0.01, 3 = p 0.001). The page
+    script (MODEL_JS) redraws the fixed traces from the days kept in the layout."""
     import sqlite3
 
     from chirpwatcher import songmodel as sm
@@ -2670,129 +2671,170 @@ def _model_so_far(cfg, days: list, shift: int) -> str:
     if not days:
         return ""
     a = cfg.get("alerts") or {}
+    first, last = pd.Timestamp(days[0]).date(), pd.Timestamp(days[-1]).date()
     try:
         con = sqlite3.connect(f"file:{cfg.db_path}?mode=ro", uri=True, timeout=5)
         try:
-            known = sm.days_from_db(con, shift, pd.Timestamp(days[-1]).date() + dt.timedelta(days=1))
+            known = sm.days_from_db(con, shift, last + dt.timedelta(days=1), (last - first).days + 2)
         finally:
             con.close()
     except sqlite3.Error:
         return ""
-    p_max = float(a.get("low_song_p") or 0.01)
-    rep = sm.replay(known, a.get("song_half_life_days") or 7, a.get("song_adapt") or "up", MODEL_DAYS,
-                    judge_from(a), p_max)
-    if not rep:
+    if not known:
         return ""
+    p_max = float(a.get("low_song_p") or 0.01)
+    cache_file = reports_dir / MODEL_CACHE if reports_dir is not None else None
+    cache = {}
+    if cache_file is not None and cache_file.exists():
+        try:
+            cache = json.loads(cache_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cache = {}
+    rep = sm.replay(known, a.get("song_half_life_days") or 7, a.get("song_adapt") or "up", len(known),
+                    judge_from(a), p_max, cache)
+    if cache_file is not None and {r["key"] for r in rep} != set(cache):
+        try:  # only the days of this report: results of old settings or data go
+            cache_file.write_text(json.dumps({r["key"]: r for r in rep}), encoding="utf-8")
+        except OSError:
+            pass
     t0 = TOD0 + pd.Timedelta(hours=shift)
-    x = [(t0 + pd.Timedelta(seconds=int(g))).strftime("%Y-%m-%d %H:%M") for g in sm.GRID]
-    P_FLOOR = 1e-12
-
-    def thin(v, every=1, digits=2):
-        """(x, y) without the points a line would not show: gaps, and flat runs (their two ends kept);
-        `every`: keep every that many points otherwise (the p-value moves every 5 min, slightly)."""
-        y = [None if v_ is None or not np.isfinite(v_) else (round(float(v_), digits) if digits is not None
-                                                              else float(v_)) for v_ in v]
-        last = len(y) - 1
-
-        def edge(i):
-            return i in (0, last) or y[i - 1] is None or y[i + 1] is None
-
-        keep = [i for i, v_ in enumerate(y) if v_ is not None
-                and (edge(i) or (i % every == 0 and not y[i - 1] == v_ == y[i + 1]))]
-        return [x[i] for i in keep], [y[i] for i in keep], keep
-
-    def p_trace(ps):
-        """x, p, surprise (-log10 p) of the points kept."""
-        v = [np.nan if p is None else float(f"{max(p, P_FLOOR):.2g}") for p in ps]
-        px, py, keep = thin(v, 2, None)
-        return px, py, [round(-np.log10(p), 2) for p in py]
+    xs = [(t0 + pd.Timedelta(seconds=int(g))).strftime("%Y-%m-%d %H:%M") for g in sm.GRID]
+    bx = xs[::sm.BAND_STEP]
+    px = xs[::sm.P_STEP]
+    for r in rep:
+        r["note"] = _model_note(r, p_max, sm)
+        r["label"] = f"{pd.Timestamp(r['day']):%b %d}"
+    d = rep[-1]
 
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.68, 0.32], vertical_spacing=0.06)
-    per_day, notes, p_idx, p_ys, s_ys = [], [], [], [], []
-    for k, d in enumerate(rep):
-        show = k == len(rep) - 1
-        n0 = len(fig.data)
-        if d.get("band"):
-            b = d["band"]
-            bx = [(t0 + pd.Timedelta(minutes=m_)).strftime("%Y-%m-%d %H:%M") for m_ in b["grid_min"]]
-            fig.add_scatter(x=bx, y=b["hi"], mode="lines", line=dict(width=0), hoverinfo="skip", showlegend=False,
-                            visible=show, row=1, col=1)
-            fig.add_scatter(x=bx, y=b["lo"], mode="lines", line=dict(width=0), fill="tonexty",
-                            fillcolor="rgba(78,121,167,0.22)", name="model: 90% range (p 0.05-0.95)", visible=show,
-                            customdata=b["hi"], row=1, col=1,
-                            hovertemplate="model 90%: %{y:.1f}-%{customdata:.1f} min<extra></extra>")
-            fig.add_scatter(x=bx, y=b["mean"], mode="lines", line=dict(color="#4e79a7", width=2, dash="dash"),
-                            name="model: expected", visible=show, row=1, col=1,
-                            hovertemplate="model expected: %{y:.1f} min<extra></extra>")
-            st = d.get("start")
-            if b.get("alert") and st is not None:
-                ok = [i for i, m_ in enumerate(b["grid_min"]) if m_ * 60 >= st]
-                fig.add_scatter(x=[bx[i] for i in ok], y=[b["alert"][i] for i in ok], mode="lines",
-                                line=dict(color=SONG_C, width=1.4, dash="dot"),
-                                name=f"alert below this (p < {p_max:g})", visible=show, row=1, col=1,
-                                hovertemplate=f"alert below: %{{y:.1f}} min (p {p_max:g})<extra></extra>")
-        if d.get("old") is not None:
-            ox, oy, _ = thin(d["old"])
-            fig.add_scatter(x=ox, y=oy, mode="lines", line=dict(color="#8a9097", width=1.6, dash="dot"),
-                            name="old usual (median of 7 days before)", visible=show, row=1, col=1,
-                            hovertemplate="old usual: %{y:.1f} min<extra></extra>")
-        tx, ty, _ = thin(d["today"])
-        fig.add_scatter(x=tx, y=ty, mode="lines", line=dict(color=SONG_C, width=3),
-                        name=f"{pd.Timestamp(d['day']):%b %d}: song so far", visible=show, row=1, col=1,
-                        hovertemplate="song so far: %{y:.1f} min<extra></extra>")
-        if d.get("p_all"):
-            judged = d["p"]
-            first = next((i for i, p in enumerate(judged) if p is not None), None)
-            early = [p if (q is None and (first is None or i <= first)) else None
-                     for i, (p, q) in enumerate(zip(d["p_all"], judged))]
-            if first is not None:
-                early[first] = d["p_all"][first]       # the dotted part meets the solid one
-            for ps, name, line in ((early, "model: p-value, not judged yet", dict(color="#8a9097", width=1.6, dash="dot")),
-                                   (judged, "model: p-value (judged)", dict(color="#4e79a7", width=2))):
-                px, py, sy = p_trace(ps)
-                p_idx.append(len(fig.data))
-                p_ys.append(py)
-                s_ys.append(sy)
-                fig.add_scatter(x=px, y=py, customdata=py, mode="lines", line=line, name=name, visible=show,
-                                row=2, col=1, hovertemplate="p = %{customdata:.2g}<extra></extra>")
-        per_day.append(len(fig.data) - n0)
-        notes.append(_model_note(d, p_max, sm))
-    vis = [[j == k for j, n2 in enumerate(per_day) for _ in range(n2)] for k in range(len(rep))]
-    day_btns = [dict(label=f"{pd.Timestamp(d['day']):%b %d}", method="update",
-                     args=[{"visible": vis[k]}, {"annotations": _model_ann(notes[k])}]) for k, d in enumerate(rep)]
-
-    def hline(y):
-        return [dict(type="line", xref="x2 domain", x0=0, x1=1, yref="y2", y0=y, y1=y,
-                     line=dict(color=SONG_C, width=1, dash="dot"))]
-    s_max = max([v for ys in s_ys for v in ys] + [6.0])
-    scale_btns = [
-        dict(label="p-value", method="update",
-             args=[{"y": p_ys}, {"yaxis2.type": "log", "yaxis2.range": [-6, 0.05], "yaxis2.title.text":
-                                 f"p (alert < {p_max:g})", "shapes": hline(p_max)}, p_idx]),
-        dict(label="surprise: -log10 p", method="update",
-             args=[{"y": s_ys}, {"yaxis2.type": "linear", "yaxis2.range": [0, min(12.5, s_max * 1.05)],
-                                 "yaxis2.title.text": f"surprise (alert > {-np.log10(p_max):.3g})",
-                                 "shapes": hline(-np.log10(p_max))}, p_idx])]
+    y0 = _model_day_ys(d, p_max, "p")
+    fig.add_scatter(x=bx, y=y0["hi"], mode="lines", line=dict(width=0), hoverinfo="skip", showlegend=False,
+                    row=1, col=1)
+    fig.add_scatter(x=bx, y=y0["lo"], mode="lines", line=dict(width=0), fill="tonexty",
+                    fillcolor="rgba(78,121,167,0.22)", name="model: 90% range (p 0.05-0.95)", customdata=y0["hi"],
+                    row=1, col=1, hovertemplate="model 90%: %{y:.1f}-%{customdata:.1f} min<extra></extra>")
+    fig.add_scatter(x=bx, y=y0["mean"], mode="lines", line=dict(color="#4e79a7", width=2, dash="dash"),
+                    name="model: expected", row=1, col=1, hovertemplate="model expected: %{y:.1f} min<extra></extra>")
+    fig.add_scatter(x=bx, y=y0["alert"], mode="lines", line=dict(color=SONG_C, width=1.4, dash="dot"),
+                    name=f"alert below this (p < {p_max:g})", row=1, col=1,
+                    hovertemplate=f"alert below: %{{y:.1f}} min (p {p_max:g})<extra></extra>")
+    fig.add_scatter(x=xs, y=y0["old"], mode="lines", line=dict(color="#8a9097", width=1.6, dash="dot"),
+                    name="old usual (median of 7 days before)", row=1, col=1,
+                    hovertemplate="old usual: %{y:.1f} min<extra></extra>")
+    fig.add_scatter(x=xs, y=y0["today"], mode="lines", line=dict(color=SONG_C, width=3), name="song so far",
+                    row=1, col=1, hovertemplate="song so far: %{y:.1f} min<extra></extra>")
+    fig.add_scatter(x=px, y=y0["early"], customdata=y0["early_p"], mode="lines",
+                    line=dict(color="#8a9097", width=1.6, dash="dot"), name="model: p-value, not judged yet",
+                    row=2, col=1, hovertemplate="p = %{customdata:.2g} (not judged)<extra></extra>")
+    fig.add_scatter(x=px, y=y0["judged"], customdata=y0["judged_p"], mode="lines",
+                    line=dict(color="#4e79a7", width=2), name="model: p-value (judged)",
+                    row=2, col=1, hovertemplate="p = %{customdata:.2g}<extra></extra>")
+    keep = ("label", "note", "ready", "today", "old", "band", "p_all", "p", "start")
+    meta = dict(model=dict(days=[{k: r.get(k) for k in keep} for r in rep], pmax=p_max, floor=MODEL_P_FLOOR))
     fig.update_layout(
         title=dict(text="Song so far against the model (each day as it was judged live: learned from the days "
                         "before only)", y=0.985),
-        height=640, hovermode="x unified", annotations=_model_ann(notes[-1]), shapes=hline(p_max),
-        updatemenus=[dict(type="buttons", direction="right", x=0, y=1.10, xanchor="left", yanchor="bottom",
-                          showactive=True, active=len(rep) - 1, pad=dict(r=2, t=2), font=dict(size=11),
-                          buttons=day_btns),
+        height=640, hovermode="x unified", annotations=_model_ann(d["note"]), shapes=_model_hline(p_max, "p"),
+        meta=meta,
+        updatemenus=[dict(type="dropdown", direction="down", x=0, y=1.10, xanchor="left", yanchor="bottom",
+                          showactive=True, active=0, pad=dict(r=2, t=2), font=dict(size=11), name="mday",
+                          buttons=[dict(label=f"day: {r['label']}", method="skip") for r in reversed(rep)]),
                      dict(type="buttons", direction="right", x=1, y=1.10, xanchor="right", yanchor="bottom",
-                          showactive=True, active=0, pad=dict(r=2, t=2), font=dict(size=11), buttons=scale_btns)],
+                          showactive=True, active=0, pad=dict(r=2, t=2), font=dict(size=11), name="mscale",
+                          buttons=[dict(label="p-value", method="skip"),
+                                   dict(label="surprise: -log10 p", method="skip")])],
         legend=dict(font=dict(size=11)),
         xaxis2=dict(type="date", title="time of day", hoverformat="%H:%M", **_tod_axis(t0)),
         xaxis=dict(type="date", hoverformat="%H:%M", **_tod_axis(t0)),
         yaxis=dict(title="min of song", rangemode="tozero"),
-        yaxis2=dict(title=f"p (alert < {p_max:g})", type="log", range=[-6, 0.05], exponentformat="power"))
-    return _fig_html(fig, top=120)
+        yaxis2=_model_yaxis2(p_max, "p"))
+    return f'<div class="cwsofar">{_fig_html(fig, top=120)}<script>{MODEL_JS}</script></div>'
+
+
+MODEL_P_FLOOR = 1e-12
+
+
+def _model_yaxis2(p_max: float, scale: str) -> dict:
+    if scale == "p":
+        return dict(title=dict(text=f"p (alert < {p_max:g})"), type="log", range=[-6, 0.05], exponentformat="power")
+    return dict(title=dict(text=f"surprise (alert > {-np.log10(p_max):.3g})"), type="linear", range=[0, 8])
+
+
+def _model_hline(p_max: float, scale: str) -> list:
+    y = p_max if scale == "p" else -np.log10(p_max)
+    return [dict(type="line", xref="x2 domain", x0=0, x1=1, yref="y2", y0=y, y1=y,
+                 line=dict(color=SONG_C, width=1, dash="dot"))]
+
+
+def _model_day_ys(d: dict, p_max: float, scale: str) -> dict:
+    """The y values of the panel's traces for one replayed day (the same as MODEL_JS draws)."""
+    b = d.get("band") or {}
+    n = len(b.get("mean") or [])
+    first = next((i for i, p in enumerate(d.get("p") or []) if p is not None), None)
+    pa = d.get("p_all") or []
+    early = [p if (first is None or i <= first) else None for i, p in enumerate(pa)]
+    judged = list(d.get("p") or [])
+
+    def sc(ps):
+        ps = [None if p is None else max(p, MODEL_P_FLOOR) for p in ps]
+        return ps if scale == "p" else [None if p is None else round(-np.log10(p), 2) for p in ps]
+    st = d.get("start")
+    alert = [v if st is not None and m * 60 >= st else None
+             for v, m in zip(b.get("alert") or [], b.get("grid_min") or [])]
+    return dict(hi=b.get("hi") or [], lo=b.get("lo") or [], mean=b.get("mean") or [], alert=alert or [None] * n,
+                old=d.get("old") or [], today=d.get("today") or [], early=sc(early), early_p=early,
+                judged=sc(judged), judged_p=judged)
+
+
+# The model panel's day dropdown and p-value / surprise switch: the traces are redrawn from the replayed
+# days kept in the layout (layout.meta.model), the same way _model_day_ys gives the first one.
+MODEL_JS = r"""
+(function () {
+  const host = document.currentScript.parentElement;
+  function go() {
+    const gd = host && host.querySelector('.js-plotly-plot');
+    if (!gd || !gd.layout || !gd.on || !window.Plotly) { setTimeout(go, 200); return; }
+    const M = gd.layout.meta.model, n = M.days.length, S = {k: n - 1, scale: 'p'};
+    const lg = Math.log10(M.pmax);
+    function ys(d) {
+      const b = d.band || {}, pa = d.p_all || [], pj = d.p || [];
+      let first = pj.findIndex(p => p !== null && p !== undefined);
+      const early = pa.map((p, i) => (first < 0 || i <= first) ? p : null);
+      const sc = ps => ps.map(p => p === null || p === undefined ? null :
+        (S.scale === 'p' ? Math.max(p, M.floor) : Math.round(-Math.log10(Math.max(p, M.floor)) * 100) / 100));
+      const st = d.start;
+      const alert = (b.alert || []).map((v, i) => (st !== null && st !== undefined && b.grid_min[i] * 60 >= st) ? v : null);
+      return {hi: b.hi || [], lo: b.lo || [], mean: b.mean || [], alert: alert, old: d.old || [],
+              today: d.today || [], early: sc(early), earlyP: early, judged: sc(pj), judgedP: pj};
+    }
+    function refresh() {
+      const d = M.days[S.k], y = ys(d);
+      Plotly.restyle(gd, {y: [y.hi, y.lo, y.mean, y.alert, y.old, y.today, y.early, y.judged],
+                          customdata: [null, y.hi, null, null, null, null, y.earlyP, y.judgedP]}, [0, 1, 2, 3, 4, 5, 6, 7]);
+      const p = S.scale === 'p', yv = p ? M.pmax : -lg;
+      const a0 = (gd.layout.annotations || [])[0] || {xref: 'paper', yref: 'paper', x: 0, y: 1, xanchor: 'left',
+        yanchor: 'bottom', showarrow: false, align: 'left', font: {size: 12}};
+      const sh = Object.assign({}, (gd.layout.shapes || [])[0], {y0: yv, y1: yv});
+      Plotly.relayout(gd, {annotations: [Object.assign({}, a0, {text: d.note})], shapes: [sh],
+        'yaxis2.type': p ? 'log' : 'linear', 'yaxis2.range': p ? [-6, 0.05] : [0, 8],
+        'yaxis2.title.text': p ? 'p (alert < ' + M.pmax + ')' : 'surprise (alert > ' + (+(-lg).toPrecision(3)) + ')'});
+    }
+    gd.on('plotly_buttonclicked', ev => {
+      const name = ev.menu && ev.menu.name;
+      if (name === 'mday') S.k = n - 1 - ev.active;
+      else if (name === 'mscale') S.scale = ev.active ? 's' : 'p';
+      else return;
+      refresh();
+    });
+  }
+  go();
+})();
+"""
 
 
 def _model_note(d: dict, p_max: float, sm) -> str:
     day = f"{pd.Timestamp(d['day']):%b %d}"
-    y = d["today"]
+    y = np.array([np.nan if v is None else v for v in d.get("today") or []], float)
     k = np.flatnonzero(np.isfinite(y))
     if not d.get("ready"):
         return f"<b>{day}</b>: the model was not ready yet (it needs about 3 recent complete days)"
@@ -2809,7 +2851,8 @@ def _model_note(d: dict, p_max: float, sm) -> str:
     ps = [(p, i) for i, p in enumerate(d.get("p") or []) if p is not None]
     if ps:
         p, i = min(ps)
-        txt += f" · lowest p {sm.fmt_p(p)} at {hm(sm.GRID[i])}" + (f" (<b>below {p_max:g}: alert</b>)" if p < p_max else "")
+        txt += (f" · lowest p {sm.fmt_p(p)} at {hm(sm.GRID[i * sm.P_STEP])}"
+                + (f" (<b>below {p_max:g}: alert</b>)" if p < p_max else ""))
     else:
         txt += " · not judged (too early, or no recordings)"
     return txt
@@ -3228,7 +3271,7 @@ def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, r
                    + _heatmap(d, bs, days, shift, f"{src}: activity by day and time of day", events))
     tod.append(_anchor("so-far", "Song so far, by time of day") + _cumulative(df, bouts, days, shift))
     try:
-        so_far_model = _model_so_far(cfg, days, shift)
+        so_far_model = _model_so_far(cfg, days, shift, reports_dir)
     except Exception as err:  # the report must not fail on the model
         print(f"[report] song model panel skipped: {type(err).__name__}: {err}")
         so_far_model = ""

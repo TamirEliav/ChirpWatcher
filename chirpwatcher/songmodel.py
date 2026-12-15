@@ -92,34 +92,51 @@ def _parts(M, L, Q, a, phi):
     return lam, me, kappa
 
 
-def compound_cdf(s: float, M: float, L: float, Q: float, a: float, phi: float) -> float:
-    """P(S <= s) when S has mean M, bout count L, squared-duration sum Q, clustering a, day spread phi."""
-    from scipy import stats
-    if M <= 0 or L <= 0:
-        return 1.0
-    if s < 0:
-        return 0.0
+def _terms(M, L, Q, a, phi):
+    """The number of song events, negative binomial (mean L/a, size 1/phi): its values that matter and
+    their probabilities; and the gamma (mean, shape) of one event's song."""
+    from scipy import special as sp
     lam, me, kappa = _parts(M, L, Q, a, phi)
     r = 1.0 / phi
     p = r / (r + lam)
-    nmax = int(stats.nbinom.ppf(1 - 1e-9, r, p)) + 2
-    n = np.arange(0, nmax + 1)
-    pn = stats.nbinom.pmf(n, r, p)
-    cdf_n = np.ones(len(n))
-    cdf_n[1:] = stats.gamma.cdf(s, n[1:] * kappa, scale=me / kappa)
-    return float(min(1.0, max(0.0, np.sum(pn * cdf_n))))
+    sd = np.sqrt(lam + lam * lam / r)
+    n = np.arange(0, int(lam + 14 * sd + 30) + 1, dtype=float)
+    pn = np.exp(sp.gammaln(n + r) - sp.gammaln(r) - sp.gammaln(n + 1) + r * np.log(p) + n * np.log1p(-p))
+    keep = pn > 1e-15
+    keep[0] = True
+    return n[keep], pn[keep], me, kappa
 
 
-def compound_ppf(q: float, M, L, Q, a, phi, iters: int = 30) -> float:
-    if M <= 0 or L <= 0 or compound_cdf(0.0, M, L, Q, a, phi) >= q:
+def _cdf_of(terms, s: float) -> float:
+    from scipy import special as sp
+    n, pn, me, kappa = terms
+    if s < 0:
         return 0.0
-    lo, hi = 0.0, 2 * M + 10
-    while compound_cdf(hi, M, L, Q, a, phi) < q:
+    c = np.ones(len(n))
+    nz = n > 0
+    c[nz] = sp.gammainc(n[nz] * kappa, s * kappa / me)   # the song of n events: gamma(n*kappa)
+    return float(min(1.0, max(0.0, np.sum(pn * c))))
+
+
+def compound_cdf(s: float, M: float, L: float, Q: float, a: float, phi: float) -> float:
+    """P(S <= s) when S has mean M, bout count L, squared-duration sum Q, clustering a, day spread phi."""
+    if M <= 0 or L <= 0:
+        return 1.0
+    return _cdf_of(_terms(M, L, Q, a, phi), s)
+
+
+def compound_ppf(q: float, M, L, Q, a, phi) -> float:
+    """The song amount s with P(S <= s) = q (to 0.1% of M)."""
+    from scipy import optimize
+    if M <= 0 or L <= 0:
+        return 0.0
+    t = _terms(M, L, Q, a, phi)
+    if _cdf_of(t, 0.0) >= q:
+        return 0.0
+    hi = 2 * M + 10
+    while _cdf_of(t, hi) < q:
         hi *= 2
-    for _ in range(iters):
-        mid = (lo + hi) / 2
-        lo, hi = (mid, hi) if compound_cdf(mid, M, L, Q, a, phi) < q else (lo, mid)
-    return (lo + hi) / 2
+    return float(optimize.brentq(lambda v: _cdf_of(t, v) - q, 0.0, hi, xtol=1e-3 * max(M, 1.0), rtol=1e-6))
 
 
 # ----------------------------------------------------------------- the model --
@@ -335,35 +352,64 @@ def fit(days: list[dict], half_life_days: float = 7.0, adapt: str = "up") -> Son
     return m
 
 
+P_STEP = 2                                  # the replay's p-value: every 10 min
+REPLAY_VERSION = 2                          # bump when a replayed day's result changes meaning
+
+
+def _rl(a, nd: int = 2) -> list:
+    return [None if v is None or not np.isfinite(v) else round(float(v), nd) for v in a]
+
+
 def replay(days: list[dict], half_life_days: float = 7.0, adapt: str = "up", last_k: int = 7,
-           judge_from: float = JUDGE_FROM, alert_p: float | None = None) -> list[dict]:
+           judge_from: float = JUDGE_FROM, alert_p: float | None = None, cache: dict | None = None) -> list[dict]:
     """The model as it stood on each of the last `last_k` days, learned from the days before it only
-    (as the watcher judged them live): per day its 5-95% band, the day's song so far up to its last
-    recording, the p-value through the day ("p_all"; "p" only where judged, else None; "start": from
-    when it was judged), and the old usual (median of the
-    7 days before at each time, with at least 3 of them) for comparison. Curves in minutes on GRID."""
+    (as the watcher judged them live). Per day (JSON-ready): "day" (ISO), "today" (song so far in
+    minutes on GRID, None after the last recording), "old" (the old usual: median of the 7 days before,
+    with at least 3 of them), and once the model was ready: "band" (5-95% range and the alert curve,
+    every 30 min), "p_all" (the p-value every P_STEP grid points, before the day was judged too), "p"
+    (only where judged), "start" (from when it was judged). "key" names the result in `cache`: a day's
+    result depends only on its own curves, the days before it and the settings, so a caller that keeps
+    {key: result} (e.g. in a file) computes each day once."""
+    import hashlib
+    import json
     m = SongModel(half_life_days, adapt)
     targets = {x["day"] for x in days[-last_k:]}
+    chain = hashlib.sha1(json.dumps([REPLAY_VERSION, half_life_days, adapt, judge_from, alert_p]).encode())
     out = []
     for k, x in enumerate(days):
+        for v in (x["day"].isoformat().encode(), np.round(np.asarray(x["S"], float), 1).tobytes(),
+                  np.asarray(x["N"], float).tobytes(), np.round(np.asarray(x["Q"], float)).tobytes(),
+                  f"{bool(x['complete'])} {round(float(x.get('last', 86400)))}".encode()):
+            chain.update(v)
         if x["day"] in targets:
-            prev = [y for y in days[:k] if 0 < (x["day"] - y["day"]).days <= 7]
-            seen = GRID <= x.get("last", 86400) + STEP
-            r = {"day": x["day"], "complete": x["complete"], "ready": bool(m.ready()), "n_days": m.n,
-                 "today": np.where(seen, x["S"] / 60, np.nan),
-                 "old": np.median([y["S"] for y in prev], axis=0) / 60 if len(prev) >= 3 else None}
-            if m.ready():
-                r["band"] = m.band(BAND_STEP // 2, alert_p)
-                r["a"], r["phi"] = m.a, m.phi
-                r["p_all"] = [m.cdf_at(t, s) if (ok and m.at(t)[0] > 0) else None
-                              for t, s, ok in zip(GRID, x["S"], seen)]
-                r["p"] = [p if (p is not None and m.judged_at(t, judge_from)) else None
-                          for t, p in zip(GRID, r["p_all"])]
-                r["start"] = m.judge_start(judge_from)
+            key = chain.hexdigest()
+            r = (cache or {}).get(key)
+            if r is None:
+                r = _replay_day(m, x, days[:k], judge_from, alert_p)
+                r["key"] = key
             out.append(r)
         if x["complete"]:
             m.update(x["day"].toordinal(), x["S"], x["N"], x["Q"], label=x["day"])
     return out
+
+
+def _replay_day(m: SongModel, x: dict, before: list[dict], judge_from: float, alert_p: float | None) -> dict:
+    prev = [y for y in before if 0 < (x["day"] - y["day"]).days <= 7]
+    seen = GRID <= x.get("last", 86400) + STEP
+    r = {"day": x["day"].isoformat(), "complete": bool(x["complete"]), "ready": bool(m.ready()), "n_days": int(m.n),
+         "today": _rl(np.where(seen, np.asarray(x["S"], float) / 60, np.nan)),
+         "old": _rl(np.median([y["S"] for y in prev], axis=0) / 60) if len(prev) >= 3 else None}
+    if m.ready():
+        r["band"] = m.band(BAND_STEP, alert_p)
+        r["a"], r["phi"] = round(float(m.a), 3), round(float(m.phi), 4)
+        mean = m.mean()["S"]
+        r["p_all"] = [float(f"{m.cdf_at(t, s):.3g}") if (ok and mean[i] >= 0.01 * mean[-1] > 0) else None
+                      for i, (t, s, ok) in enumerate(zip(GRID, x["S"], seen)) if i % P_STEP == 0]
+        r["p"] = [p if (p is not None and m.judged_at(t, judge_from)) else None
+                  for t, p in zip(GRID[::P_STEP], r["p_all"])]
+        st = m.judge_start(judge_from)
+        r["start"] = None if st is None else float(st)
+    return r
 
 
 _CACHE: dict = {}

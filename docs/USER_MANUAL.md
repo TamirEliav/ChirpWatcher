@@ -688,8 +688,10 @@ What it shows:
   day picked in *focus*), the days before it in blue, a grey band for the middle 50% of the 7
   days before it, and a line saying how the focus day compares by then. Hover lists every day
   at that time.
-* **Song so far against the model**: each of the last 7 days as the song model judged it live
-  (learned from the days before only), a button per day:
+* **Song so far against the model**: any recorded day (pick it in *day*) as the song model
+  judged it live, learned from the days before only. Each day is worked out once and kept in
+  `reports/song_model_days.json`, so only new days take time (a bird singing an hour a day:
+  about half a second a day, the first time):
   * the day's song so far, the model's expected song and its **90% range**: the middle 90% of
     what the model expects by each time of day (song on its lower edge has p = 0.05, on its
     upper edge p = 0.95);
@@ -697,8 +699,8 @@ What it shows:
     below it raises the alert, from the time the day is judged;
   * the old usual (grey dotted, the median of the 7 days before) for comparison;
   * below, the model's p-value through the day: solid from when the day is judged, dotted
-    (shown, not judged) before. *surprise* shows it as -log10 p instead: 2 is p = 0.01, 3 is
-    p = 0.001, higher is more unusual.
+    (shown, not judged) before, from about the bird's usual first song. *surprise* shows it as
+    -log10 p instead: 2 is p = 0.01, 3 is p = 0.001, higher is more unusual.
 * **Raster**: one dot per bout (size = bout length) or per song file, time of day going up,
   spread sideways by density so busy hours stay readable.
 * **Song score plot**: score of every bout or file against date and time, song and not

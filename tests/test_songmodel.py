@@ -142,16 +142,27 @@ def test_replay_judges_each_day_from_the_days_before_only():
         days.append({"day": start + dt.timedelta(days=k), "S": S, "N": N, "Q": Q, "last": 21 * 3600,
                      "complete": True})
     rep = sm.replay(days, last_k=4)
-    assert [r["day"] for r in rep] == [x["day"] for x in days[-4:]]
+    assert [r["day"] for r in rep] == [x["day"].isoformat() for x in days[-4:]]
     assert all(r["ready"] and r["band"]["hi"][-1] > r["band"]["mean"][-1] > r["band"]["lo"][-1] for r in rep)
     assert all(r["old"] is not None for r in rep)
     low = [p for p in rep[-1]["p"] if p is not None]
     assert low and min(low) < 0.01                    # the low day is caught
     first = next(i for i, p in enumerate(rep[-1]["p"]) if p is not None)
     assert rep[-1]["p_all"][first - 1] is not None    # the p-value before judging is there too, not judged
-    assert sm.GRID[first] >= rep[-1]["start"]
+    assert sm.GRID[first * sm.P_STEP] >= rep[-1]["start"]
     assert min(p for p in rep[-2]["p"] if p is not None) > 0.01
-    assert np.isnan(rep[-1]["today"][-1])             # nothing after the last recording (21:00)
+    assert rep[-1]["today"][-1] is None               # nothing after the last recording (21:00)
+    import json
+    assert json.loads(json.dumps(rep)) == rep         # ready to keep in a file
+
+    # computed once: a cached day is reused, a changed day (or any day after it) is computed again
+    cache = {r["key"]: dict(r, cached=True) for r in rep}
+    again = sm.replay(days, last_k=4, cache=cache)
+    assert all(r.get("cached") for r in again)
+    days[-2] = dict(days[-2], S=days[-2]["S"] * 1.1)
+    again = sm.replay(days, last_k=4, cache=cache)
+    assert [bool(r.get("cached")) for r in again] == [True, True, False, False]
+    assert not any(r.get("cached") for r in sm.replay(days, half_life_days=5, last_k=4, cache=cache))
 
 
 def test_report_panel(tmp_path):
@@ -175,8 +186,19 @@ def test_report_panel(tmp_path):
     class Cfg(dict):
         db_path = tmp_path / "x.db"
     cfg = Cfg(alerts={"low_song_p": 0.01})
-    html = report._model_so_far(cfg, [start + dt.timedelta(days=k) for k in range(8)], 0)
+    out = tmp_path / "reports"
+    out.mkdir()
+    days = [start + dt.timedelta(days=k) for k in range(8)]
+    html = report._model_so_far(cfg, days, 0, out)
     assert "Song so far against the model" in html and "model: p-value" in html and "Jul 08" in html
+    assert "day: Jul 01" in html and "day: Jul 08" in html          # every day can be picked
+    assert 'class="cwsofar"' in html and "plotly_buttonclicked" in html
+    import json
+    kept = json.loads((out / report.MODEL_CACHE).read_text(encoding="utf-8"))
+    import re
+    def same(h):  # the plot's id is new each time
+        return re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "id", h)
+    assert len(kept) == 8 and same(report._model_so_far(cfg, days, 0, out)) == same(html)  # now from the file
     assert report._model_so_far(cfg, [], 0) == ""
 
 
