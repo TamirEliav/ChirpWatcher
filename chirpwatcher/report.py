@@ -1645,12 +1645,14 @@ SPEC_JS = r"""
     const go = r => open(norm(r[3]));
     const sib = (c.cwLabels || []).map(l => l[2]).sort((p, q) => p[0] - q[0]);
     const me = sib.findIndex(r => Math.abs(r[0] - cd[1]) < 1e-4);
+    // (this syllable's own letter plays just it again, as S does, not the bout on from there)
     for (const [x0, x1, r, self] of c.cwLabels || []) {
-      if (self || r.length < 4 || !r[3]) continue;
+      if (!self && (r.length < 4 || !r[3])) continue;
       const el = document.createElement('div'); el.className = 'exl';
       el.style.cssText = `left:${x0.toFixed(0)}px;width:${Math.max(8, x1 - x0).toFixed(0)}px;height:${LH}px`;
-      el.title = `syllable ${sylName(r[2])} at ${r[0].toFixed(2)} s: click to go to it`;
-      el.addEventListener('click', e => { e.stopPropagation(); go(r); });
+      el.title = self ? `this syllable (${sylName(cd[6])} at ${cd[1].toFixed(2)} s): click to play it again`
+        : `syllable ${sylName(r[2])} at ${r[0].toFixed(2)} s: click to go to it`;
+      el.addEventListener('click', e => { e.stopPropagation(); if (self) sylPlay(); else go(r); });
       wr.appendChild(el);
     }
     const gd = ring(cd);
@@ -1695,7 +1697,9 @@ SPEC_JS = r"""
     const follow = () => {
       const tt = au2.currentTime;
       let k = -1;
-      for (let i = 0; i < sib.length; i++) if (sib[i][0] <= tt + 0.005) k = i;
+      // (S and this syllable's letter start 20 ms early and after S the playhead waits there: that is
+      // this syllable's time, not the one before's)
+      for (let i = 0; i < sib.length; i++) if (sib[i][0] <= tt + 0.03) k = i;
       if (k >= 0 && tt > sib[k][1] + 0.15 && k === sib.length - 1 && tt > cd[5] + 0.1) k = sib.length;  // after the bout
       if (k !== cur) {
         cur = k; drawMap(k);

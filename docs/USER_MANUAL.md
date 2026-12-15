@@ -823,7 +823,8 @@ On the syllable map:
   syllables, each with its type letter (`?` = unsorted).
 * **Click** a dot to open the player, docked at the bottom of the window. It plays the
   syllable; ▶ (or space) plays on. **S** / **B** play the syllable or the whole bout,
-  **←** / **→** move to the previous/next syllable, *speed* slows playback to ½ or ¼. The
+  **←** / **→** move to the previous/next syllable (or click its letter above the
+  spectrogram; this syllable's own letter plays it again), *speed* slows playback to ½ or ¼. The
   bout's way through the map is drawn as a grey line, a blue ring follows the syllable
   playing, and a small copy of the map beside the spectrogram shows the same path.
 * **Select a region** with *box select* or *lasso* (top right of the map): a panel shows how
