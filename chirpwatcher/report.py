@@ -2589,6 +2589,130 @@ def _cumulative(d: pd.DataFrame, b: pd.DataFrame, days: list, shift: int) -> str
     return _fig_html(fig, top=120)
 
 
+MODEL_DAYS = 7          # the song-model panel: the last this many days, each as the model judged it
+
+
+def _model_so_far(cfg, days: list, shift: int) -> str:
+    """Song so far against the song model (songmodel), for each of the last days as it was judged live:
+    the model learned from the days before only. The day's song so far, the model's expected song and
+    its 90% range, the old usual (median of the 7 days before) for comparison, and the model's p-value
+    through the day (the low_song alert comes below alerts.low_song_p)."""
+    import sqlite3
+
+    from chirpwatcher import songmodel as sm
+    if not days:
+        return ""
+    a = cfg.get("alerts") or {}
+    try:
+        con = sqlite3.connect(f"file:{cfg.db_path}?mode=ro", uri=True, timeout=5)
+        try:
+            known = sm.days_from_db(con, shift, pd.Timestamp(days[-1]).date() + dt.timedelta(days=1))
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return ""
+    rep = sm.replay(known, a.get("song_half_life_days") or 7, a.get("song_adapt") or "up", MODEL_DAYS)
+    if not rep:
+        return ""
+    p_max = float(a.get("low_song_p") or 0.01)
+    t0 = TOD0 + pd.Timedelta(hours=shift)
+    x = [(t0 + pd.Timedelta(seconds=int(g))).strftime("%Y-%m-%d %H:%M") for g in sm.GRID]
+
+    def thin(v, every=1):
+        """(x, y) without the points a line would not show: gaps, and flat runs (their two ends kept);
+        `every`: keep every that many points otherwise (the p-value moves every 5 min, slightly)."""
+        y = [None if v_ is None or not np.isfinite(v_) else round(float(v_), 2) for v_ in v]
+        last = len(y) - 1
+
+        def edge(i):
+            return i in (0, last) or y[i - 1] is None or y[i + 1] is None
+
+        keep = [i for i, v_ in enumerate(y) if v_ is not None
+                and (edge(i) or (i % every == 0 and not y[i - 1] == v_ == y[i + 1]))]
+        return dict(x=[x[i] for i in keep], y=[y[i] for i in keep])
+
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3], vertical_spacing=0.06)
+    per_day, notes = [], []
+    for k, d in enumerate(rep):
+        show = k == len(rep) - 1
+        tr = []
+        if d.get("band"):
+            b = d["band"]
+            bx = [(t0 + pd.Timedelta(minutes=m_)).strftime("%Y-%m-%d %H:%M") for m_ in b["grid_min"]]
+            fig.add_scatter(x=bx, y=b["hi"], mode="lines", line=dict(width=0), hoverinfo="skip", showlegend=False,
+                            visible=show, row=1, col=1)
+            fig.add_scatter(x=bx, y=b["lo"], mode="lines", line=dict(width=0), fill="tonexty",
+                            fillcolor="rgba(78,121,167,0.22)", name="model: 90% range", visible=show,
+                            customdata=b["hi"], row=1, col=1,
+                            hovertemplate="model 90%: %{y:.1f}-%{customdata:.1f} min<extra></extra>")
+            fig.add_scatter(x=bx, y=b["mean"], mode="lines", line=dict(color="#4e79a7", width=2, dash="dash"),
+                            name="model: expected", visible=show, row=1, col=1,
+                            hovertemplate="model expected: %{y:.1f} min<extra></extra>")
+            tr += [3]
+        if d.get("old") is not None:
+            fig.add_scatter(**thin(d["old"]), mode="lines", line=dict(color="#8a9097", width=1.6, dash="dot"),
+                            name="old usual (median of 7 days before)", visible=show, row=1, col=1,
+                            hovertemplate="old usual: %{y:.1f} min<extra></extra>")
+            tr += [1]
+        fig.add_scatter(**thin(d["today"]), mode="lines", line=dict(color=SONG_C, width=3),
+                        name=f"{pd.Timestamp(d['day']):%b %d}: song so far", visible=show, row=1, col=1,
+                        hovertemplate="song so far: %{y:.1f} min<extra></extra>")
+        tr += [1]
+        if d.get("p"):
+            fig.add_scatter(**thin([np.nan if p is None else float(f"{max(p, 1e-12):.2g}") for p in d["p"]], 2),
+                            mode="lines",
+                            line=dict(color="#4e79a7", width=2), name="model: p-value", visible=show, row=2, col=1,
+                            hovertemplate="p = %{y:.2g}<extra></extra>")
+            tr += [1]
+        per_day.append(sum(tr))
+        notes.append(_model_note(d, p_max, sm))
+    vis = []
+    for k, n in enumerate(per_day):
+        vis.append([j == k for j, n2 in enumerate(per_day) for _ in range(n2)])
+    btns = [dict(label=f"{pd.Timestamp(d['day']):%b %d}", method="update",
+                 args=[{"visible": vis[k]}, {"annotations": _model_ann(notes[k])}]) for k, d in enumerate(rep)]
+    fig.add_hline(y=p_max, line=dict(color=SONG_C, width=1, dash="dot"), row=2, col=1)
+    fig.update_layout(
+        title=dict(text="Song so far against the model (each day as it was judged live: learned from the days "
+                        "before only)", y=0.985),
+        height=600, hovermode="x unified", annotations=_model_ann(notes[-1]),
+        updatemenus=[dict(type="buttons", direction="right", x=0, y=1.10, xanchor="left", yanchor="bottom",
+                          showactive=True, active=len(rep) - 1, pad=dict(r=2, t=2), font=dict(size=11), buttons=btns)],
+        legend=dict(font=dict(size=11)),
+        xaxis2=dict(type="date", title="time of day", hoverformat="%H:%M", **_tod_axis(t0)),
+        xaxis=dict(type="date", hoverformat="%H:%M", **_tod_axis(t0)),
+        yaxis=dict(title="min of song", rangemode="tozero"),
+        yaxis2=dict(title=f"p (alert < {p_max:g})", type="log", range=[-6, 0.05], exponentformat="power"))
+    return _fig_html(fig, top=120)
+
+
+def _model_note(d: dict, p_max: float, sm) -> str:
+    day = f"{pd.Timestamp(d['day']):%b %d}"
+    y = d["today"]
+    k = np.flatnonzero(np.isfinite(y))
+    if not d.get("ready"):
+        return f"<b>{day}</b>: the model was not ready yet (it needs about 3 recent complete days)"
+    txt = f"<b>{day}</b>"
+    if len(k):
+        k = int(k[-1])
+        when = f"{int(sm.GRID[k] // 3600) % 24:02d}:{int(sm.GRID[k] % 3600 // 60):02d}"
+        mean = float(np.interp(sm.GRID[k] / 60, d["band"]["grid_min"], d["band"]["mean"]))
+        txt += f" by {when}: <b>{y[k]:.1f}</b> min, model expected {mean:.1f}"
+    ps = [(p, i) for i, p in enumerate(d.get("p") or []) if p is not None]
+    if ps:
+        p, i = min(ps)
+        when = f"{int(sm.GRID[i] // 3600) % 24:02d}:{int(sm.GRID[i] % 3600 // 60):02d}"
+        txt += f" · lowest p {sm.fmt_p(p)} at {when}" + (f" (<b>below {p_max:g}: alert</b>)" if p < p_max else "")
+    else:
+        txt += " · not judged (too early, or no recordings)"
+    return txt
+
+
+def _model_ann(text: str) -> list:
+    return [dict(text=text, xref="paper", yref="paper", x=0, y=1.0, xanchor="left", yanchor="bottom",
+                 showarrow=False, align="left", font=dict(size=12))]
+
+
 # ------------------------------------------------------- experiment events --
 EVENT_C = "#7b5cd6"
 
@@ -2996,6 +3120,13 @@ def overview_page(df: pd.DataFrame, bouts: pd.DataFrame, cfg, model_tags: str, r
         tod.append(_anchor(f"heatmap-{i}", "Activity heatmap" + (f": {src}" if len(sources) > 1 else ""))
                    + _heatmap(d, bs, days, shift, f"{src}: activity by day and time of day", events))
     tod.append(_anchor("so-far", "Song so far, by time of day") + _cumulative(df, bouts, days, shift))
+    try:
+        so_far_model = _model_so_far(cfg, days, shift)
+    except Exception as err:  # the report must not fail on the model
+        print(f"[report] song model panel skipped: {type(err).__name__}: {err}")
+        so_far_model = ""
+    if so_far_model:
+        tod.append(_anchor("so-far-model", "Song so far against the model") + so_far_model)
     parts.append(_section("time-of-day", "Time of day", "".join(tod)))
     ex = best_per_day(bouts, 60)
     if fidx is None:

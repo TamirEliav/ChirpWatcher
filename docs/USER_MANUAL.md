@@ -687,6 +687,10 @@ What it shows:
 * **Song so far** by time of day, one line per day: the latest day in red, earlier days in
   blue, a grey band for the middle 50% of the 7 days before, and a line saying how the latest
   day compares by now. Hover lists every day at that time.
+* **Song so far against the model**: each of the last 7 days as the song model judged it live
+  (learned from the days before only): the day's song so far, the model's expected song and
+  its 90% range, the old usual (dotted) for comparison, and below, the model's p-value through
+  the day with the alert line (`alerts.low_song_p`). A button per day.
 * **Raster**: one dot per bout (size = bout length) or per song file, time of day going up,
   spread sideways by density so busy hours stay readable.
 * **Song score plot**: score of every bout or file against date and time, song and not

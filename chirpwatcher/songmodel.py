@@ -307,7 +307,7 @@ def days_from_db(con, shift: int, today: dt.date, n_days: int = HISTORY_DAYS) ->
     for d in sorted(days):
         x = days[d]
         S, N, Q = day_curves(x["be"], x["bd"])
-        out.append({"day": d, "S": S, "N": N, "Q": Q,
+        out.append({"day": d, "S": S, "N": N, "Q": Q, "last": x["last"],
                     "complete": bool(x["first"] <= q05 + 1800 and x["last"] >= q95 - 1800)})
     return out
 
@@ -318,6 +318,32 @@ def fit(days: list[dict], half_life_days: float = 7.0, adapt: str = "up") -> Son
         if x["complete"]:
             m.update(x["day"].toordinal(), x["S"], x["N"], x["Q"], label=x["day"])
     return m
+
+
+def replay(days: list[dict], half_life_days: float = 7.0, adapt: str = "up", last_k: int = 7) -> list[dict]:
+    """The model as it stood on each of the last `last_k` days, learned from the days before it only
+    (as the watcher judged them live): per day its 5-95% band, the day's song so far up to its last
+    recording, the p-value through the day (None where not judged), and the old usual (median of the
+    7 days before at each time, with at least 3 of them) for comparison. Curves in minutes on GRID."""
+    m = SongModel(half_life_days, adapt)
+    targets = {x["day"] for x in days[-last_k:]}
+    out = []
+    for k, x in enumerate(days):
+        if x["day"] in targets:
+            prev = [y for y in days[:k] if 0 < (x["day"] - y["day"]).days <= 7]
+            seen = GRID <= x.get("last", 86400) + STEP
+            r = {"day": x["day"], "complete": x["complete"], "ready": bool(m.ready()), "n_days": m.n,
+                 "today": np.where(seen, x["S"] / 60, np.nan),
+                 "old": np.median([y["S"] for y in prev], axis=0) / 60 if len(prev) >= 3 else None}
+            if m.ready():
+                r["band"] = m.band()
+                r["a"], r["phi"] = m.a, m.phi
+                r["p"] = [m.cdf_at(t, s) if (ok and m.judged_at(t)) else None
+                          for t, s, ok in zip(GRID, x["S"], seen)]
+            out.append(r)
+        if x["complete"]:
+            m.update(x["day"].toordinal(), x["S"], x["N"], x["Q"], label=x["day"])
+    return out
 
 
 _CACHE: dict = {}

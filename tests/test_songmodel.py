@@ -125,3 +125,48 @@ def test_after_a_long_gap_it_learns_afresh():
     m.update(1100, *sm.day_curves(e, d))   # 81 days later: the old days have faded
     assert not m.ready() and m.phi < 3 * phi + 0.5
     assert "needs 3 recent complete days, has 1" in sm.judge(m, 0, 12 * 3600)["why"]
+
+
+def test_replay_judges_each_day_from_the_days_before_only():
+    rng = np.random.default_rng(5)
+    start = dt.date(2026, 7, 1)
+    days = []
+    for k in range(12):
+        gain = 0.25 if k == 11 else rng.gamma(10, 0.1)  # the last day sings a quarter of the usual
+        S, N, Q = sm.day_curves(*_day(rng, gain=gain))
+        days.append({"day": start + dt.timedelta(days=k), "S": S, "N": N, "Q": Q, "last": 21 * 3600,
+                     "complete": True})
+    rep = sm.replay(days, last_k=4)
+    assert [r["day"] for r in rep] == [x["day"] for x in days[-4:]]
+    assert all(r["ready"] and r["band"]["hi"][-1] > r["band"]["mean"][-1] > r["band"]["lo"][-1] for r in rep)
+    assert all(r["old"] is not None for r in rep)
+    low = [p for p in rep[-1]["p"] if p is not None]
+    assert low and min(low) < 0.01                    # the low day is caught
+    assert min(p for p in rep[-2]["p"] if p is not None) > 0.01
+    assert np.isnan(rep[-1]["today"][-1])             # nothing after the last recording (21:00)
+
+
+def test_report_panel(tmp_path):
+    from chirpwatcher import report
+    con = sqlite3.connect(tmp_path / "x.db")
+    con.execute("CREATE TABLE files (path TEXT, rec_time TEXT, is_song INT, error TEXT)")
+    con.execute("CREATE TABLE bouts (path TEXT, onset REAL, offset REAL)")
+    rng = np.random.default_rng(2)
+    start = dt.date(2026, 7, 1)
+    for k in range(8):
+        day = start + dt.timedelta(days=k)
+        for h in range(7, 21):
+            p = f"{day} {h:02d}.wav"
+            con.execute("INSERT INTO files VALUES (?,?,1,NULL)", (p, f"{day} {h:02d}:00:00"))
+            for j in range(rng.poisson(8)):
+                on = rng.uniform(0, 3500)
+                con.execute("INSERT INTO bouts VALUES (?,?,?)", (p, on, on + rng.gamma(2, 3)))
+    con.commit()
+    con.close()
+
+    class Cfg(dict):
+        db_path = tmp_path / "x.db"
+    cfg = Cfg(alerts={"low_song_p": 0.01})
+    html = report._model_so_far(cfg, [start + dt.timedelta(days=k) for k in range(8)], 0)
+    assert "Song so far against the model" in html and "model: p-value" in html and "Jul 08" in html
+    assert report._model_so_far(cfg, [], 0) == ""
