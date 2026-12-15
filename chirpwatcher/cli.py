@@ -130,6 +130,28 @@ def cmd_map(args):
         store.close()
 
 
+def cmd_embed_reference(args):
+    """Embed the reference clips that have no stored Perch embeddings yet (kept next to them)."""
+    st, birds = _setup(args)
+    from chirpwatcher import refclips
+    from chirpwatcher.perch import shared_model
+    for b, cfg in birds:
+        files = refclips.reference_files(cfg)
+        have = refclips.stored(cfg, files)
+        store, _ = _open(cfg)
+        try:  # clips that are exactly an analysed window: its stored embedding
+            have.update(refclips.fill_from_windows(cfg, files, refclips.recordings_by_stem(store.con), have))
+        finally:
+            store.close()
+        todo = [f for f in files if f not in have]
+        print(f"[embed-reference] {_who(cfg)}{len(files)} reference clips, {len(todo)} without embeddings")
+        if todo:
+            model = shared_model(cfg["perch"]["model"], cfg["resources"]["device"], cfg["resources"].get("wsl"))
+            refclips.file_embeddings(cfg, model, todo)
+            left = len(todo) - len(refclips.stored(cfg, todo))
+            print(f"[embed-reference] {_who(cfg)}done" + (f"; {left} could not be stored" if left else ""))
+
+
 def cmd_species(args):
     """Create (empty) species song libraries for the birds and list them."""
     st, birds = _setup(args)
@@ -739,6 +761,8 @@ def main(argv=None):
     p.add_argument("--points", type=int, default=None, help="windows on the map (default: map.max_points)")
     p.add_argument("--no-report", action="store_true")
     add("species", cmd_species, "show (and create) the species song libraries used by the birds")
+    add("embed-reference", cmd_embed_reference,
+        "embed the reference clips that have no stored Perch embeddings yet (to show them on the sound map)")
     p = add("bouts", cmd_bouts, "recompute song time and song bouts from stored scores (no Perch run)")
     p.add_argument("--missing", action="store_true", help="only files that have no bouts yet")
     p = add("export-tables", cmd_export_tables, "write days.csv and bouts.csv (also written with the reports)")

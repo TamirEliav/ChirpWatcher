@@ -7,11 +7,14 @@ next to the song). Untick what is not song, then save the ticked clips as the bi
 song reference (<output>/song_reference) and/or add them to the species library. The sound
 map places the bird's analysed windows by similarity: point at a dot to see it, click to hear
 it, draw around dots (lasso) or pick a cluster to add some of them to the list.
+
+Below the list, the bird's current reference (the clips it is scored against now), to look at and
+listen to; on the map, stars show where those clips land (from their Perch embeddings, kept next to
+them by refclips; clips without them can be embedded from here). They cannot be picked.
 """
 from __future__ import annotations
 
 import datetime as dt
-import re
 import shutil
 import sqlite3
 import tempfile
@@ -25,23 +28,11 @@ from PyQt5.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, Q
                              QListWidgetItem, QMenu, QMessageBox, QPushButton, QSpinBox, QSplitter, QVBoxLayout,
                              QWidget)
 
-from chirpwatcher import archives, audio
+from chirpwatcher import archives, audio, refclips
+from chirpwatcher.refclips import parse_name
 
 PPS, H = 60, 90          # list thumbnails: pixels per second, height
 REMOVED = "_removed_clips"
-
-
-# A saved clip's name: <recording>__<start>-<end>s.wav (seconds in the recording); older clips:
-# <recording>__<start>s.wav, starter clips: <similarity>__<recording>__<start>s.wav.
-CLIP_NAME = re.compile(r"^(?:\d\.\d{3}__)?(?P<stem>.+?)__(?P<a>\d+(?:\.\d+)?)(?:-(?P<b>\d+(?:\.\d+)?))?s$")
-
-
-def parse_name(name: str) -> tuple[str, float, float | None] | None:
-    """(recording stem, start, end or None) from a clip file's name, if it follows CLIP_NAME."""
-    m = CLIP_NAME.match(Path(name).stem)
-    if not m:
-        return None
-    return m["stem"], float(m["a"]), float(m["b"]) if m["b"] else None
 
 
 @dataclass
@@ -301,6 +292,53 @@ class ClipChooser(QDialog):
         rl.addLayout(tick)
         rl.addLayout(save)
 
+        # ---------- right, below: the current reference (to look at only)
+        self.ref_rows: list[ClipRow] = []
+        self.ref_files: list[Path] = []
+        self.ref_emb: dict[Path, np.ndarray] = {}
+        self.ref_sources: dict[Path, dict] = {}
+        self._stems: dict | None = None
+        self.ref_list = QListWidget()
+        self.ref_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.ref_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.ref_list.currentRowChanged.connect(self._ref_selected)
+        self.ref_list.itemClicked.connect(lambda it: self._ref_selected(self.ref_list.row(it)))
+        self.ref_head = QLabel()
+        self.ref_head.setWordWrap(True)
+        self.ref_head.setStyleSheet("color:#777; font-size:11px")
+        self.ref_show_list = QCheckBox("list")
+        self.ref_show_list.setChecked(True)
+        self.ref_show_list.toggled.connect(self.ref_list.setVisible)
+        self.ref_show_map = QCheckBox("on the map")
+        self.ref_show_map.setChecked(True)
+        self.ref_show_map.setToolTip("Stars where the reference clips land on the sound map (they cannot be picked).")
+        self.ref_show_map.toggled.connect(lambda _=False: self._ref_map())
+        self.ref_embed = QPushButton("Embed…")
+        self.ref_embed.setToolTip("Run Perch on the reference clips that have no stored embeddings yet "
+                                  "(clips copied into the folder by hand, or parts of windows), to place them on the map.")
+        self.ref_embed.clicked.connect(self.embed_refs)
+        self.ref_embed.hide()
+        b = QPushButton("Reload")
+        b.clicked.connect(self.load_current)
+        rh = QHBoxLayout()
+        rh.addWidget(QLabel("<b>Current reference</b>"))
+        rh.addStretch()
+        rh.addWidget(QLabel("Show:"))
+        rh.addWidget(self.ref_show_list)
+        rh.addWidget(self.ref_show_map)
+        rh.addWidget(self.ref_embed)
+        rh.addWidget(b)
+        ref_box = QWidget()
+        rb = QVBoxLayout(ref_box)
+        rb.setContentsMargins(0, 4, 0, 0)
+        rb.addLayout(rh)
+        rb.addWidget(self.ref_head)
+        rb.addWidget(self.ref_list, 1)
+        rsplit = QSplitter(Qt.Vertical)
+        rsplit.addWidget(right)
+        rsplit.addWidget(ref_box)
+        rsplit.setSizes([560, 260])
+
         # ---------- left: the sound map
         self.map_box = QWidget()
         self.map_lay = QVBoxLayout(self.map_box)
@@ -308,7 +346,7 @@ class ClipChooser(QDialog):
         self.map = None
         split = QSplitter(Qt.Horizontal)
         split.addWidget(self.map_box)
-        split.addWidget(right)
+        split.addWidget(rsplit)
         split.setSizes([760, 640])
         lay = QVBoxLayout(self)
         lay.addWidget(split)
@@ -320,6 +358,7 @@ class ClipChooser(QDialog):
         if folder is not None:
             self.load_folder(folder)
         self._update_count()
+        self.load_current()
 
     # ----------------------------------------------------------------- list --
     def add(self, clips: list[Clip], checked: bool = True) -> int:
@@ -355,7 +394,7 @@ class ClipChooser(QDialog):
             self.map.mark(self.keys)
 
     def _next_thumb(self):
-        for r in self.rows:
+        for r in self.rows + self.ref_rows:
             if r.img.pixmap() is None or r.img.pixmap().isNull():
                 c = r.clip
                 try:
@@ -539,6 +578,7 @@ class ClipChooser(QDialog):
         self.map = MapPanel(self, m)
         self.map_lay.addWidget(self.map)
         self.map.mark(self.keys)
+        self._ref_map()
 
     def build_map(self):
         cmds = self.page.win.commands
@@ -552,6 +592,115 @@ class ClipChooser(QDialog):
             except TypeError:
                 pass
             self.load_map()
+
+    # ----------------------------------------------------- current reference --
+    def load_current(self):
+        """The clips the bird is scored against now (its own reference, else the species library)."""
+        from chirpwatcher.song import _audio_files
+        self.ref_list.clear()
+        self.ref_rows = []
+        own = [r for r in self.page.f_ref.get() if r]
+        folders, which = refclips.reference_folders(self.cfg, own or None)  # none in the field: as in the settings
+        files = [f for f in _audio_files([str(f) for f in folders]) if REMOVED not in Path(f).parts]
+        self.ref_files = files
+        try:
+            self.ref_emb = refclips.stored(self.cfg, files)
+            if len(self.ref_emb) < len(files):  # exact analysed windows: their stored embeddings, no Perch
+                self.ref_emb.update(refclips.fill_from_windows(self.cfg, files, self._by_stem(), self.ref_emb))
+        except Exception:  # noqa: BLE001
+            self.ref_emb = {}
+        self.ref_sources = {Path(f): refclips.read_sources(f) for f in folders}
+        for f in files:
+            try:
+                d = float(audio.info(f)["duration"])
+            except Exception:  # noqa: BLE001
+                continue
+            src = refclips.source_of(f, self.ref_sources.get(Path(f).parent, {}))
+            nm = parse_name(Path(f).name)
+            where = (f" · from {Path(src[0]).name} at {src[1]:.2f} s" if src else
+                     f" · from {nm[0]} at {nm[1]:.2f} s" if nm else "")
+            label = f"{Path(f).name} · {d:.1f} s{where}" + ("" if f in self.ref_emb else " · no embedding yet: not on the map")
+            row = ClipRow(Clip(str(f), 0.0, min(d, 30.0), label, whole_file=True), checked=True)
+            row.cb.hide()
+            row.img.clicked.connect(lambda t, r=row: self._ref_play(r, t, None))
+            row.img.dragged.connect(lambda a, b, r=row: self._ref_play(r, a, b))
+            it = QListWidgetItem()
+            it.setSizeHint(QSize(row.sizeHint().width(), H + 40))
+            self.ref_list.addItem(it)
+            self.ref_list.setItemWidget(it, row)
+            self.ref_rows.append(row)
+        missing = len(files) - len(self.ref_emb)
+        where = "; ".join(str(f) for f in folders)
+        self.ref_head.setText(
+            "This bird has no song reference yet: save clips from the list above." if not files else
+            f"{len(files)} clips in {where}" + (" (the species library: this bird has no reference of its own)"
+                                               if which == "species" else "") +
+            (f". {missing} have no stored Perch embeddings, so they are not on the map: Embed… computes them."
+             if missing else "."))
+        self.ref_embed.setText(f"Embed {missing}…")
+        self.ref_embed.setVisible(missing > 0)
+        if self.ref_rows:
+            self.thumb_timer.start(0)
+        self._ref_map()
+
+    def _ref_play(self, row: ClipRow, a: float, b: float | None):
+        if row not in self.ref_rows:
+            return
+        self.ref_list.blockSignals(True)
+        self.ref_list.setCurrentRow(self.ref_rows.index(row))
+        self.ref_list.blockSignals(False)
+        self.play(row.clip, row.img, a, b)
+        if self.map is not None:
+            self.map.highlight_ref(Path(row.clip.path))
+
+    def _ref_selected(self, i: int):
+        if 0 <= i < len(self.ref_rows):
+            r = self.ref_rows[i]
+            self.play(r.clip, r.img, *(r.img.sel or (0.0, None)))
+            if self.map is not None:
+                self.map.highlight_ref(Path(r.clip.path))
+
+    def _by_stem(self) -> dict:
+        if self._stems is None:
+            self._stems = {}
+            try:
+                con = sqlite3.connect(f"file:{self.cfg.db_path.as_posix()}?mode=ro", uri=True, timeout=30)
+                try:
+                    self._stems = refclips.recordings_by_stem(con)
+                finally:
+                    con.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return self._stems
+
+    def _ref_map(self):
+        if self.map is None:
+            return
+        if not self.ref_show_map.isChecked() or not self.ref_emb:
+            self.map.show_refs({})
+            return
+        from PyQt5.QtWidgets import QApplication
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.map.show_refs(self.map.ref_places(self.ref_files, self.ref_emb, self.ref_sources, self._by_stem()))
+        except Exception as e:  # noqa: BLE001
+            self.map.show_refs({})
+            self.map.info.setText(f"The reference clips could not be placed on the map: {type(e).__name__}: {e}")
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def embed_refs(self):
+        cmds = self.page.win.commands
+        cmds.finished.connect(self._refs_embedded)
+        cmds.run(["embed-reference"], bird=self.bird)
+
+    def _refs_embedded(self, cmd: str, code: int):
+        if cmd == "embed-reference":
+            try:
+                self.page.win.commands.finished.disconnect(self._refs_embedded)
+            except TypeError:
+                pass
+            self.load_current()
 
     # ----------------------------------------------------------------- save --
     def _ticked(self) -> list[Clip]:
@@ -568,6 +717,7 @@ class ClipChooser(QDialog):
             return 0
         folder.mkdir(parents=True, exist_ok=True)
         n = 0
+        sources, embs = {}, {}
         for c in clips:
             dest = folder / c.out_name(prefix)
             if dest.exists():
@@ -586,7 +736,48 @@ class ClipChooser(QDialog):
                 n += 1
             except Exception as err:
                 QMessageBox.warning(self, "Not saved", f"{c.path}\n{err}")
+                continue
+            try:
+                src = self._source(c)
+                if src is not None:
+                    d = float(audio.info(dest)["duration"])
+                    sources[dest.name] = {"recording": src[0], "start": round(src[1], 3), "end": round(src[1] + d, 3)}
+                e = self._window_embedding(c)
+                if e is not None:
+                    embs[dest] = e
+            except Exception:  # noqa: BLE001 - only bookkeeping
+                pass
+        try:  # where each clip comes from, and the embeddings Perch already made of exact 5 s windows
+            refclips.add_sources(self.cfg, folder, sources)
+            if embs:
+                refclips.put(self.cfg, embs)
+        except Exception:  # noqa: BLE001
+            pass
         return n
+
+    def _source(self, c: Clip) -> tuple[str, float] | None:
+        """(recording, where in it) a clip about to be saved comes from."""
+        if c.whole_file or c.src is not None:  # a clip file: its own record, else its name
+            known = refclips.source_of(c.path, refclips.read_sources(Path(c.path).parent), self._by_stem()) \
+                if archives.split(c.path) is None else None
+            if known is None and c.src is not None:
+                known = (self._by_stem().get(Path(c.src[0]).stem, c.src[0]), c.src[1])
+            return None if known is None else (known[0], known[1] + (0.0 if c.whole_file else c.start))
+        return c.path, c.start  # a window or part of a recording
+
+    def _window_embedding(self, c: Clip) -> np.ndarray | None:
+        """The stored Perch embedding of a clip that is exactly one analysed 5 s window."""
+        from chirpwatcher.embstore import FILE, open_embeddings
+        w = float(self.cfg["perch"]["window_seconds"])
+        if c.whole_file or c.src is not None or abs(c.dur - w) > 1e-3 or not (Path(self.cfg.output_dir) / FILE).exists():
+            return None
+        with open_embeddings(Path(self.cfg.output_dir)) as db:
+            got = db.get(c.path)
+        if got is None:
+            return None
+        starts, emb = got
+        i = np.flatnonzero(np.abs(starts - c.start) < 0.01)
+        return emb[i[:1]].astype(np.float32) if len(i) else None
 
     def save_reference(self):
         clips = self._ticked()
@@ -613,6 +804,7 @@ class ClipChooser(QDialog):
                        and (folder / r.to_save().out_name()).exists()], folder)
             self.load_folder(folder)
             self.page.use_reference_folder(folder, f"{n} clips trimmed to their marked parts in\n{folder}")
+            self.load_current()
             return
         replace = False
         if here:
@@ -630,6 +822,7 @@ class ClipChooser(QDialog):
             _move_out(here, folder)
         n = self._write(clips, folder)
         self.page.use_reference_folder(folder, f"{n} clips saved to\n{folder}")
+        self.load_current()
 
     def save_species(self):
         from chirpwatcher.song import ensure_species_folder
@@ -642,6 +835,7 @@ class ClipChooser(QDialog):
             QMessageBox.information(self, "Nothing ticked", "Tick the clips to add.")
             return
         n = self._write(clips, f, prefix=f"{self.bird}__" if self.bird else "")
+        self.load_current()
         QMessageBox.information(self, "Species library",
                                 f"{n} clips added to\n{f}\n\nBirds of this species without their own reference "
                                 "are scored against this library: re-score them to apply it to earlier files.")
@@ -682,6 +876,7 @@ def _move_out(files: list[Path], folder: Path):
             shutil.move(str(f), dest / Path(f).name)
 
 
+REF_HELP = "Stars: the current reference clips, where they land (to look at; they cannot be picked). "
 HELP = ("Point at a dot: its spectrogram below (click or drag over it there to play from a point or a part). "
         "Click: play it. Draw around dots: add them to the list "
         "(the toolbar's magnifier and cross zoom and pan; click them again to draw).")
@@ -763,6 +958,10 @@ class MapPanel(QWidget):
         self.canvas.mpl_connect("draw_event", lambda e: setattr(self, "tree", None))
         self.lasso = LassoSelector(self.ax, self._lasso, props=dict(color="#333", linewidth=1))
         self.tree = None
+        self.refs: dict[Path, np.ndarray] = {}
+        self.ref_art = None
+        self.ref_ring = None
+        self._memb = None
         self.draw()
 
     def draw(self):
@@ -794,7 +993,7 @@ class MapPanel(QWidget):
             self.sc.set_clim(0, 1)
         self.info.setText({"day": "Colour: dark = first days, yellow = last days.",
                            "cluster": "Colour: clusters (islands found automatically), numbered by size."}
-                          .get(mode, "Colour: grey = 0, red = 1.") + " " + HELP)
+                          .get(mode, "Colour: grey = 0, red = 1.") + " " + (REF_HELP if self.refs else "") + HELP)
         self.mark(self.dlg.keys)
 
     def mark(self, keys: set):
@@ -807,6 +1006,67 @@ class MapPanel(QWidget):
         if len(sel):
             self.marked = self.ax.scatter(sel["x"], sel["y"], s=30, facecolors="none", edgecolors=self.mc["edge"],
                                           linewidths=0.9)
+        self.canvas.draw_idle()
+
+    # ---- the current reference clips: stars, to look at only (not in xy: never hovered or picked)
+    def ref_places(self, files, embs: dict, sources: dict, by_stem: dict) -> dict[Path, np.ndarray]:
+        """Where each reference clip's windows land: on the dot of the very window it was cut as,
+        else among its most similar windows of the map."""
+        from chirpwatcher import embedmap
+        cfg = self.dlg.cfg
+        w = float(cfg["perch"]["window_seconds"])
+        exact = {(p, round(float(s), 2)): i for i, (p, s) in enumerate(zip(self.m["path"], self.m["start"]))}
+        out: dict[Path, np.ndarray] = {}
+        for f in files:
+            f = Path(f)
+            e = embs.get(f)
+            if e is None or not len(e):
+                continue
+            xy = np.full((len(e), 2), np.nan, np.float32)
+            src = refclips.source_of(f, sources.get(f.parent, {}), by_stem)
+            if src is not None:
+                try:
+                    ws = refclips.window_starts(cfg, f)
+                    long_enough = float(audio.info(f)["duration"]) >= w - 0.01
+                except Exception:  # noqa: BLE001
+                    ws, long_enough = [], False
+                if long_enough and len(ws) == len(e):
+                    for k, t in enumerate(ws):
+                        j = exact.get((src[0], round(src[1] + float(t), 2)))
+                        if j is not None:
+                            xy[k] = self.xy[j]
+            need = np.flatnonzero(np.isnan(xy[:, 0]))
+            if len(need):
+                if self._memb is None:
+                    ok, E = embedmap._embeddings(Path(cfg.output_dir), self.m)
+                    self._memb = (np.flatnonzero(ok), E)
+                idx, E = self._memb
+                if not len(idx):
+                    continue
+                xy[need] = refclips.place(self.xy[idx], E[idx], e[need])
+            out[f] = xy
+        return out
+
+    def show_refs(self, refs: dict):
+        for a in (self.ref_art, self.ref_ring):
+            if a is not None:
+                a.remove()
+        self.ref_art = self.ref_ring = None
+        self.refs = refs
+        if refs:
+            xy = np.concatenate(list(refs.values()))
+            self.ref_art = self.ax.scatter(xy[:, 0], xy[:, 1], marker="*", s=120, facecolors="#ffb300",
+                                           edgecolors=self.mc["edge"], linewidths=0.7, zorder=5)
+        self.draw()
+
+    def highlight_ref(self, f: Path):
+        if self.ref_ring is not None:
+            self.ref_ring.remove()
+            self.ref_ring = None
+        xy = self.refs.get(Path(f))
+        if xy is not None and len(xy):
+            self.ref_ring = self.ax.scatter(xy[:, 0], xy[:, 1], s=320, facecolors="none", edgecolors="#1e88e5",
+                                            linewidths=2, zorder=6)
         self.canvas.draw_idle()
 
     def _nearest(self, e) -> int:

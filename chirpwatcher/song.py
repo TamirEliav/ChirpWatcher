@@ -130,9 +130,9 @@ def _audio_files(folders: list[str]) -> list[Path]:
 
 
 def reference_centroid(cfg, model, folders: list[str]) -> tuple[np.ndarray, int]:
-    """Embed the reference recordings (cached on disk) and return their centroid."""
-    from chirpwatcher import audio
-    from chirpwatcher.perch import SAMPLE_RATE, frame
+    """Embed the reference recordings (cached on disk) and return their centroid. Each clip's
+    embeddings are also kept next to it (refclips): a clip added later is the only one embedded."""
+    from chirpwatcher import refclips
 
     files = _audio_files(folders)
     if not files:
@@ -144,14 +144,13 @@ def reference_centroid(cfg, model, folders: list[str]) -> tuple[np.ndarray, int]
     cache = cfg.output_dir / "models" / f"reference_{key}.npy"
     if cache.exists():
         emb = np.load(cache)
+        try:  # clips embedded before they were kept one by one
+            refclips.seed(cfg, model.name, files, emb)
+        except Exception:  # noqa: BLE001 - only a cache
+            pass
     else:
-        embs = []
-        for f in files:
-            x, sr = audio.load_mono(f, cfg["perch"]["channel"])
-            wins, _ = frame(audio.resample(x, sr, SAMPLE_RATE), cfg["perch"]["window_seconds"],
-                            cfg["perch"]["window_seconds"])
-            embs.append(model.infer(wins)[0])
-        emb = np.concatenate(embs)
+        per = refclips.file_embeddings(cfg, model, files)
+        emb = np.concatenate([per[Path(f)] for f in files])
         from chirpwatcher import guard
         guard.refuse(cache, cfg)
         cache.parent.mkdir(parents=True, exist_ok=True)

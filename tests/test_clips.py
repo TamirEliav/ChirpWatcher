@@ -160,3 +160,84 @@ def test_marked_part_is_what_is_saved_and_trims_the_reference(app, tmp_path, mon
         assert [f.name for f in (ref.parent / clips.REMOVED / ref.name).rglob("*.wav")] == ["rec__7.00-10.00s.wav"]
     finally:
         dlg.close()
+
+
+def test_current_reference_in_its_list_and_as_stars_on_the_map(app, tmp_path, monkeypatch):
+    from test_embedmap import _store_with_windows
+
+    from chirpwatcher import embedmap, refclips
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.Ok)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    cfg, store = _store_with_windows(tmp_path, 60)
+    embedmap.build(cfg, store, progress=lambda *_: None)
+    store.close()
+
+    class RefPage(Page):  # saving makes the folder the bird's reference
+        def use_reference_folder(self, folder, saved):
+            super().use_reference_folder(folder, saved)
+            if str(folder) not in self.f_ref.v:
+                self.f_ref.v.append(str(folder))
+
+    page = RefPage()
+    dlg = clips.ClipChooser(page, cfg, "ZF1")
+    try:
+        assert dlg.map is not None and not dlg.ref_rows and "no song reference yet" in dlg.ref_head.text()
+        song = str(tmp_path / "song_01.wav")
+        dlg.add([clips.Clip(song, 5.0, 5.0, "a song window")])
+        dlg.save_reference()
+        ref = cfg.output_dir / "song_reference"
+        name = "song_01__5.00-10.00s.wav"
+        assert (ref / name).exists() and (ref / refclips.EMB).exists()  # the window's embedding, no Perch run
+        assert refclips.read_sources(ref)[name] == {"recording": song, "start": 5.0, "end": 10.0}
+
+        # the list below shows it, and the map a star right on the window's own dot
+        assert len(dlg.ref_rows) == 1 and not dlg.ref_rows[0].cb.isVisible() and not dlg.ref_embed.isVisibleTo(dlg)
+        m = dlg.map.m
+        j = int(np.flatnonzero((m["path"] == song).to_numpy() & (m["start"] == 5.0).to_numpy())[0])
+        assert np.allclose(dlg.map.refs[ref / name], dlg.map.xy[j])
+        assert dlg.map.ref_art is not None and "cannot be picked" in dlg.map.info.text()
+
+        # a clip copied in by hand: listed, not on the map until embedded; then among the song windows
+        _wav(ref / "by_hand.wav", 3.0)
+        dlg.load_current()
+        assert len(dlg.ref_rows) == 2 and dlg.ref_embed.isVisibleTo(dlg) and dlg.ref_embed.text() == "Embed 1…"
+        assert set(dlg.map.refs) == {ref / name}
+        from chirpwatcher.embstore import open_embeddings
+        with open_embeddings(cfg.output_dir) as db:
+            e = db.get(str(tmp_path / "song_03.wav"))[1][:1].astype(np.float32)
+        refclips.put(cfg, {ref / "by_hand.wav": e})
+        dlg.load_current()
+        assert not dlg.ref_embed.isVisibleTo(dlg) and set(dlg.map.refs) == {ref / name, ref / "by_hand.wav"}
+        p = dlg.map.refs[ref / "by_hand.wav"][0]
+        is_song = (m["score"] > 0.5).to_numpy()
+        d = np.linalg.norm(dlg.map.xy - p, axis=1)
+        assert is_song[np.argsort(d)[:5]].all()
+
+        # stars are not dots: the map's own picking is unchanged, and they can be hidden
+        assert len(dlg.map.xy) == len(m)
+        dlg.ref_list.setCurrentRow(1)
+        assert dlg.map.ref_ring is not None
+        dlg.ref_show_map.setChecked(False)
+        assert dlg.map.ref_art is None and not dlg.map.refs
+        dlg.ref_show_list.setChecked(False)
+        assert not dlg.ref_list.isVisibleTo(dlg)
+    finally:
+        dlg.close()
+
+
+def test_reference_clips_that_are_analysed_windows_need_no_perch(app, tmp_path):
+    from test_embedmap import _store_with_windows
+
+    from chirpwatcher import embedmap, refclips
+    cfg, store = _store_with_windows(tmp_path, 60)
+    embedmap.build(cfg, store, progress=lambda *_: None)
+    store.close()
+    ref = tmp_path / "starter"
+    _wav(ref / "0.912__song_05__5s.wav", 5.0)       # a starter clip: named after its window
+    _wav(ref / "song_07__0.00-2.00s.wav", 2.0)      # a part: needs Perch
+    dlg = clips.ClipChooser(Page([str(ref)]), cfg, "ZF1")
+    try:
+        assert len(dlg.ref_rows) == 2 and dlg.ref_embed.text() == "Embed 1…"
+        assert set(dlg.map.refs) == {ref / "0.912__song_05__5s.wav"} and (ref / refclips.EMB).exists()
+    finally:
+        dlg.close()

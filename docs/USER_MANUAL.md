@@ -283,7 +283,8 @@ folders:
       index.html              the bird's overview
       YYYY-MM-DD.html         one page per day
       data/days.csv, bouts.csv
-    song_reference/           song clips chosen in the clip chooser
+    song_reference/           song clips chosen in the clip chooser (with _sources.json: where each
+                              comes from, and _perch_embeddings.npz: their Perch embeddings)
     starter_reference/        starter clips to review
     models/                   trained head, sound map, syllable models, calibration
     song_clips/               exported song clips
@@ -462,6 +463,25 @@ chirpwatcher rescore --bird ZF_26251
   [section 7.5](#75-the-sound-map)). Point at a dot to see its spectrogram (click or drag
   over that one too), click to hear it, draw around dots to add them to the list (up to N,
   spread over the days), or add N windows of a cluster.
+
+* **Below the list: the current reference**, the clips the bird is scored against now (its
+  own, else the species library), to look at and listen to (click, or drag over a
+  spectrogram, as above). *Show: list / on the map* turns the list and the map's stars on
+  and off.
+* **Stars on the sound map** mark where the reference clips land (the one selected in the
+  list is ringed). They are only to look at: they cannot be hovered, picked or lassoed. A
+  clip that is exactly an analysed 5 s window sits on that window's dot; any other clip
+  (a marked part, a clip copied in by hand) is placed among the windows that sound most
+  like it, from its Perch embedding. Clips with no embedding yet are listed but not on the
+  map: **Embed N...** runs Perch on just those (`chirpwatcher embed-reference`).
+
+Each reference folder keeps two small files next to the clips: `_sources.json` (where in
+which recording each clip was cut, written when clips are saved) and
+`_perch_embeddings.npz` (each clip's Perch embeddings, also used by the song scorer, so a
+clip added later is the only one embedded again). For a folder ChirpWatcher may not write
+in (an archive, a folder inside the recordings) the embeddings go to
+`<bird output>/models/ref_embeddings/` instead. A clip copied in by hand is found by its
+name when it follows `<recording>__<start>[-<end>]s.wav`.
 
 Untick everything that is not song, then:
 
@@ -1281,6 +1301,7 @@ comma-separate names); without it they run on every enabled bird.
 | Command | What it does |
 |---|---|
 | `map [--points N] [--no-report]` | Rebuild the sound map now |
+| `embed-reference` | Store Perch embeddings of reference clips that have none yet (to show them on the sound map) |
 | `development [--tutor] [--syllables] [--no-report]` | Song development; `--tutor` embeds the tutor song first, `--syllables` redoes syllable types |
 | `export-tables [--out DIR]` | Write `days.csv` and `bouts.csv` |
 | `export-clips --first D --last D --per-day N [--pad S] [--min-score X] [--min-duration S] [--out DIR]` | Cut song bouts to WAV files |
