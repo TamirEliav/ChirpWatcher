@@ -1381,7 +1381,7 @@ SPEC_JS = r"""
       const seen = new Set();
       document.querySelectorAll('.js-plotly-plot').forEach(gd => (gd.data || []).forEach((t, ti) => {
         rowsOf(t).forEach((r, pi) => {
-          if (r.length < 7 || +r[3] !== SYL) return;
+          if (!r || r.length < 7 || +r[3] !== SYL) return;  // (a plot may leave points without data: null)
           const id = boutKey(r[0], r[1]);
           if (seen.has(id)) return;
           seen.add(id);
