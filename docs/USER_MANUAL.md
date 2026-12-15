@@ -923,12 +923,18 @@ panel and the station page.
 ```yaml
 defaults:
   alerts:
-    active_hours: [7, 21]          # lights on; outside these hours only errors count
+    active_hours: [7, 21]          # awake hours (lights on); the rest is sleep time
     no_files_minutes: 30           # no new recording for this long (default: watch.stale_minutes)
     no_song_by: "10:00"            # no song yet by then (while recordings come in)
     low_song_percent: 30           # song so far under 30% of the usual by now
     error_files: 20                # unreadable files in a day
 ```
+
+`active_hours` are the bird's **awake hours**; the rest is sleep time, when no recording or song
+is expected: no alerts then (but errors), and *no new recording* counts awake time only. With
+`[7, 21]` and 30 minutes, after a last file at 20:50 a silent morning first alerts at about 7:20
+(10 awake minutes that evening and 20 that morning), not as soon as the lights come on; the alert
+says both times: "no new recording for 31 min of awake time (newest 10.5 h ago)".
 
 ### 9.4 Alerts off the PC: healthchecks.io
 

@@ -118,7 +118,9 @@ alerts:                        # checked by the watcher about once a minute
                                # honest; healthchecks notifies on a change, so this does not nag)
   stale_minutes: 30            # watcher status not moving this long = frozen: the ping is withheld
   max_per_hour: 10             # at most this many alerts an hour to the check
-  active_hours: [0, 24]        # e.g. [7, 21]: only alert while the lights are on (errors always)
+  active_hours: [0, 24]        # awake hours, e.g. [7, 21] for lights on. The rest is sleep time: no
+                               # alerts then (but errors), and "no new recording" counts awake time only,
+                               # so with [7, 21] and 60 min the first alert of a silent morning is at 8:00
   no_files_minutes: null       # no new recording for this long (null = watch.stale_minutes)
   no_song_by: null             # "10:00": no song yet by this time
   low_song_percent: null       # e.g. 30: song so far below 30% of the usual by now

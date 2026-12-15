@@ -477,3 +477,26 @@ def test_gui_lists_the_checks_by_their_birds():
                                 "no check: NG1 (alerts stay on this PC)"]
     assert color == BAD_C
     assert _healthcheck_text({"checks": [{"birds": ["ZF1"], "last": "ok"}]}, True)[1] == OK_C
+
+
+# ------------------------------------------------------------- awake hours --
+def test_no_new_recording_counts_awake_time_only():
+    ts = lambda h, m=0, d=16: dt.datetime(2026, 7, d, h, m).timestamp()  # noqa: E731
+    hours = [7, 21]
+    assert alerts.awake_seconds(ts(20, 50, 15), ts(7, 30), hours) == 40 * 60  # 20:50-21:00 and 7:00-7:30
+    assert alerts.awake_seconds(ts(3), ts(6), hours) == 0
+    assert alerts.awake_seconds(ts(3), ts(6), [0, 24]) == 3 * 3600
+    assert alerts.awake_seconds(ts(22), ts(2, d=17), [20, 6]) == 4 * 3600  # night birds: wraps midnight
+
+
+def test_silent_morning_first_alerts_an_hour_after_waking(tmp_path):
+    from chirpwatcher.config import load_config
+    cfg = load_config(None)
+    cfg["alerts"]["active_hours"] = [7, 21]
+    cfg["alerts"]["no_files_minutes"] = 60
+    s = {"newest_mtime": dt.datetime(2026, 7, 15, 20, 59).timestamp(), "files_today": 0}
+    at = lambda h, m=0: dt.datetime(2026, 7, 16, h, m)  # noqa: E731
+    assert "no_files" not in alerts.check_bird(cfg, s, now=at(7, 0))
+    assert "no_files" not in alerts.check_bird(cfg, s, now=at(7, 58))
+    msg = alerts.check_bird(cfg, s, now=at(8, 5))["no_files"]
+    assert msg.startswith("no new recording for 66 min of awake time (newest 11.1 h ago)")

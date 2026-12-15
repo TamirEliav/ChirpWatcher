@@ -169,6 +169,28 @@ def _in_hours(hours, now: dt.datetime) -> bool:
     return h0 <= h < h1 if h0 <= h1 else (h >= h0 or h < h1)
 
 
+def awake_seconds(t0: float, t1: float, hours) -> float:
+    """How much of the time from t0 to t1 (epoch seconds, local time) falls in the awake hours
+    (alerts.active_hours; outside them is sleep time, when no recording is expected)."""
+    if t1 <= t0:
+        return 0.0
+    if not hours or (float(hours[0]) == 0 and float(hours[1]) >= 24):
+        return t1 - t0
+    h0, h1 = float(hours[0]), float(hours[1])
+    spans = [(h0, h1)] if h0 <= h1 else [(0.0, h1), (h0, 24.0)]
+    d = dt.date.fromtimestamp(t0) - dt.timedelta(days=1)
+    end = dt.date.fromtimestamp(t1)
+    total = 0.0
+    while d <= end:
+        base = dt.datetime.combine(d, dt.time())
+        for a, b in spans:
+            s = (base + dt.timedelta(hours=a)).timestamp()
+            e = (base + dt.timedelta(hours=b)).timestamp()
+            total += max(0.0, min(e, t1) - max(s, t0))
+        d += dt.timedelta(days=1)
+    return total
+
+
 def _dur(sec: float) -> str:
     return f"{sec / 60:.0f} min" if sec < 5400 else f"{sec / 3600:.1f} h" if sec < 2 * 86400 else f"{sec / 86400:.0f} days"
 
@@ -185,9 +207,13 @@ def check_bird(cfg, s: dict, error: str | None = None, now: dt.datetime | None =
     in_hours = _in_hours(a.get("active_hours"), now)
     no_files = float(a.get("no_files_minutes") or cfg["watch"].get("stale_minutes", 60)) * 60
     if in_hours and s.get("newest_mtime"):
-        age = now.timestamp() - float(s["newest_mtime"])
+        # only awake time counts: with awake hours 7-21 and 60 min, the first alert comes at 8:00
+        newest = float(s["newest_mtime"])
+        age = awake_seconds(newest, now.timestamp(), a.get("active_hours"))
         if age > no_files:
-            out["no_files"] = f"no new recording for {_dur(age)}"
+            full = now.timestamp() - newest
+            out["no_files"] = f"no new recording for {_dur(age)}" + (
+                f" of awake time (newest {_dur(full)} ago)" if full - age >= 60 else "")
     sf = s.get("so_far") or {}
     so_far = float(sf.get("so_far") or 0)
     by = _hhmm(a.get("no_song_by"))

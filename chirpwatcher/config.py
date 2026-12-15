@@ -102,7 +102,9 @@ DEFAULTS: dict[str, Any] = {
         "refail_minutes": 60,        # re-post /fail this often while something critical stands
         "stale_minutes": 30,         # watcher status not moving for this long = frozen: the ping is withheld
         "max_per_hour": 10,          # at most this many alerts an hour to the check
-        "active_hours": [0, 24],     # only alert between these hours (e.g. [7, 21] for lights on)
+        "active_hours": [0, 24],     # awake hours, e.g. [7, 21] for lights on; the rest is sleep time: no
+                                     # recording or song is expected, no alerts but errors, and the time
+                                     # without a new recording counts awake time only
         "no_files_minutes": None,    # no new recording for this long (None = watch.stale_minutes)
         "no_song_by": None,          # "10:00": alert when there is no song yet by this time (recordings needed)
         "low_song_percent": None,    # e.g. 30: song so far below this % of the usual by now (usual >= 5 min)

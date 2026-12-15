@@ -163,8 +163,10 @@ SECTIONS = [
          "check goes down. Long enough for writing a large report."),
         ("alerts.max_per_hour", "At most alerts an hour", "int", (1, 1000),
          "A cap on what is sent to the check; an alert storm teaches people to ignore it."),
-        ("alerts.active_hours", "Only between hours", "pair", (0, 24),
-         "e.g. 7 and 21 for lights on: no alerts at night."),
+        ("alerts.active_hours", "Awake hours", "pair", (0, 24),
+         "e.g. 7 and 21 for lights on. The rest is sleep time: no recording or song is expected, so no "
+         "alerts then (but errors), and 'no new recording' counts awake time only: with 7-21 and 60 min, "
+         "a silent morning first alerts at 8:00, not at 7:00."),
         ("alerts.no_files_minutes", "No new recording for (min)", "optfloat", (1, 10000, 5, 60),
          "Unchecked: the station's stale time (60 min)."),
         ("alerts.no_song_by", "No song yet by (HH:MM)", "str", None, "e.g. 10:00. Empty = off."),
