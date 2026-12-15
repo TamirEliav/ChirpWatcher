@@ -969,7 +969,8 @@ The order of syllables within bouts, looked at both ways:
 
 The embedding sample is updated incrementally (seconds). Syllables are redone with the
 report when a new day of song has come in or the bouts grew by a quarter (only new bouts are
-read), and when new corrections are saved. To redo them at once, for example after
+read), when more than a fifth of the bouts they were cut from are gone (the bouts were re-cut,
+for example after a new song model or new thresholds), and when new corrections are saved. To redo them at once, for example after
 changing syllable settings:
 
 ```powershell

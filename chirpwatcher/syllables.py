@@ -69,6 +69,7 @@ PAD = 0.3                # s read around each bout, so its quiet floor is found
 MIN_SYLLABLES = 50
 MIN_BOUTS = 5
 REBUILD_GROWTH = 0.25
+REBUILD_GONE = 0.2       # redone when this share of the bouts it was cut from is gone (bouts re-cut)
 PARAMS = ("bouts_per_day", "max_bouts", "min_syllable_ms", "min_gap_ms", "threshold_db")
 
 
@@ -139,8 +140,9 @@ def meta(cfg) -> dict | None:
 
 
 def needs_build(cfg, store, bouts: pd.DataFrame | None = None) -> bool:
-    """True when there is no analysis yet, its settings changed, a new day of song came in, or
-    the song bouts grew by REBUILD_GROWTH since it was built."""
+    """True when there is no analysis yet, its settings changed, a new day of song came in, the
+    song bouts grew by REBUILD_GROWTH since it was built, or more than REBUILD_GONE of the bouts it
+    was cut from are gone (the bouts were re-cut: new thresholds, a new song model)."""
     b = _song_bouts(cfg, store, bouts)
     if len(b) < MIN_BOUTS:
         return False
@@ -150,7 +152,22 @@ def needs_build(cfg, store, bouts: pd.DataFrame | None = None) -> bool:
     last = str(max(b["day"]))
     if corrections_pending(cfg) or m.get("reference", "") != _ref_stamp(load_reference(cfg)):
         return True  # new corrections, or the reference was removed or replaced
-    return last > str(m.get("last_day", "")) or len(b) >= (1 + REBUILD_GROWTH) * float(m.get("all_bouts") or 0)
+    if last > str(m.get("last_day", "")) or len(b) >= (1 + REBUILD_GROWTH) * float(m.get("all_bouts") or 0):
+        return True
+    return gone_share(cfg, b) > REBUILD_GONE
+
+
+def gone_share(cfg, bouts: pd.DataFrame) -> float:
+    """Share of the bouts the analysis was cut from that are no longer among `bouts` (song bouts)."""
+    try:
+        with np.load(path(cfg), allow_pickle=False) as z:
+            cut = set(zip(z["path"].astype(str), np.round(z["bout_on" if "bout_on" in z else "onset"], 3)))
+    except Exception:
+        return 0.0
+    if not cut:
+        return 0.0
+    live = set(zip(bouts["path"].astype(str), np.round(bouts["onset"].to_numpy(np.float64), 3)))
+    return len(cut - live) / len(cut)
 
 
 # -------------------------------------------------------------- corrections --

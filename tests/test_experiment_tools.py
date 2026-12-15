@@ -283,6 +283,17 @@ def test_syllable_types_in_the_report(tmp_path):
     assert not sy.needs_build(cfg, store)
     again = sy.build(cfg, store, progress=lambda *_: None)  # every bout from the cache: same result
     assert again["syllables"] == meta["syllables"] and again["types"] == meta["types"]
+    # bouts re-cut (fewer, other times): the analysis is redone when a fifth of its bouts are gone
+    import sqlite3
+    con = sqlite3.connect(cfg.db_path)
+    paths = [r[0] for r in con.execute("SELECT DISTINCT path FROM bouts ORDER BY path")]
+    con.execute("UPDATE bouts SET onset = onset + 0.05 WHERE path = ?", (paths[0],)); con.commit()
+    assert 0 < sy.gone_share(cfg, sy._song_bouts(cfg, store)) <= sy.REBUILD_GONE and not sy.needs_build(cfg, store)
+    con.execute("UPDATE bouts SET onset = onset + 0.05 WHERE path IN (?, ?)", tuple(paths[1:3])); con.commit()
+    assert sy.gone_share(cfg, sy._song_bouts(cfg, store)) > sy.REBUILD_GONE and sy.needs_build(cfg, store)
+    con.close()
+    sy.build(cfg, store, progress=lambda *_: None)
+    assert sy.gone_share(cfg, sy._song_bouts(cfg, store)) == 0 and not sy.needs_build(cfg, store)
     t, mean, _ = sy.load(cfg)
     # the three kinds of syllable land in different types
     t["kind"] = np.tile(list("abc"), len(t) // 3)
