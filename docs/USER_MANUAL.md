@@ -460,7 +460,9 @@ chirpwatcher rescore --bird ZF_26251
   *This bird's reference*, mark the part to keep and save: the whole clips go to
   `_removed_clips` (not deleted).
 * **Left side**: the bird's **sound map** (every analysed window placed by how it sounds,
-  [section 7.5](#75-the-sound-map)). Point at a dot to see its spectrogram (click or drag
+  [section 7.5](#75-the-sound-map)), or with *Map: song bouts* its **bout map** (one dot per
+  song bout, heard from its start with the sound around it masked: a lasso adds whole bouts;
+  built on request, see 7.5). Point at a dot to see its spectrogram (click or drag
   over that one too), click to hear it, draw around dots to add them to the list (up to N,
   spread over the days), or add N windows of a cluster.
 
@@ -774,6 +776,26 @@ and rebuilt with the overview when the windows with sound have grown by 25% (abo
 or with `chirpwatcher map`. Re-scoring recolours it without a rebuild. With song
 development on, a **day slider** under the map shows one day in red over the earlier days in
 grey; ▶ steps through the days, so you can watch the song island form.
+
+**The bout map** (in the control panel's clip chooser, *Map: song bouts*). The sound map's
+windows are cut at 0, 5, 10 s... of each recording, whatever is in them: where a bout falls
+in its windows is chance, and most windows also hold silence, calls or noise next to the
+song. The bout map has one dot per **song bout**, and Perch hears each bout on its own:
+
+* 5 s inputs aligned to the bout: the first starts 0.1 s before its onset, the next ones
+  5 s later each, the last ends with the bout;
+* everything outside the bout is replaced by the recording's own quiet background, so a call
+  or a cage noise next to the bout does not count;
+* the bout's embedding is the mean of its inputs (`map.bout_embedding: mean`), or only the
+  first one (`first`: the start of the song, the same length for every bout).
+
+So renditions of the song land together however they fell in the recording, and a dot you
+add to the clip list is exactly that bout. It needs a Perch run on each bout (1-3 inputs
+for a typical bout), so it is built on request, from the clip chooser or with
+`chirpwatcher bout-map` (`--points N`, `--embedding mean|first`). It holds at most
+`map.bout_max_points` (3,000) bouts spread over the days. Embeddings are kept in
+`models/bout_embeddings.npz`, so a rebuild embeds only bouts it has not seen (switching
+`mean`/`first` needs no Perch run). Bouts re-cut since the map was built drop out of it.
 
 ### 7.6 Spectrograms and playback
 
@@ -1310,6 +1332,7 @@ comma-separate names); without it they run on every enabled bird.
 | Command | What it does |
 |---|---|
 | `map [--points N] [--no-report]` | Rebuild the sound map now |
+| `bout-map [--points N] [--embedding mean\|first]` | Build the bout map (song bouts, one dot each; runs Perch on new bouts) |
 | `embed-reference` | Store Perch embeddings of reference clips that have none yet (to show them on the sound map) |
 | `development [--tutor] [--syllables] [--no-report]` | Song development; `--tutor` embeds the tutor song first, `--syllables` redoes syllable types |
 | `export-tables [--out DIR]` | Write `days.csv` and `bouts.csv` |

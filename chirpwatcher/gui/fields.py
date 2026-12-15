@@ -116,6 +116,13 @@ SECTIONS = [
          "with the overview report, and rebuild it as data grows."),
         ("map.max_points", "Windows on the map", "int", (500, 100000),
          "A sample spread evenly over the days. More = slower to build (about 30 s for 15000)."),
+        ("map.bout_max_points", "Bouts on the bout map", "int", (100, 50000),
+         "The bout map (Choose clips… > Map: song bouts, or `chirpwatcher bout-map`) places song bouts, one dot "
+         "each, heard from their start with the sound around them masked. Built on request: each new bout "
+         "needs a Perch run (about 1-3 inputs per bout)."),
+        ("map.bout_embedding", "Bout map: a bout is", "choice", ["mean", "first"],
+         "mean: the mean of its 5 s Perch inputs (the whole bout); first: its first 5 s only (intro notes and "
+         "first motifs, the same length for every bout). Rebuild the bout map after changing it (no new Perch run)."),
     ]),
     ("Song development", False, [
         ("development.enabled", "Song development analyses", "bool", None,

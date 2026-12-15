@@ -153,6 +153,8 @@ DEFAULTS: dict[str, Any] = {
         "rebuild_growth": 0.25,      # rebuild when windows with sound grew by this fraction
         "n_neighbors": 15,           # UMAP: larger = more global structure
         "min_dist": 0.1,             # UMAP: smaller = tighter islands
+        "bout_max_points": 3000,     # bout map (on request): song bouts on it, spread evenly over the days
+        "bout_embedding": "mean",    # bout map: "mean" of a bout's 5 s inputs, or its "first" (the song's start)
     },
 }
 

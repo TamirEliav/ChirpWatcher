@@ -13,6 +13,9 @@ right-click a clip to mark a bout, or to replace a window by its whole bout; "Wi
 bouts" does that for the whole list, and the map can add the bouts of the windows drawn around
 rather than the windows (so a reference can be just song, cut where the song starts and ends).
 
+The map can also be the bout map (boutmap): one dot per song bout, heard from its start with the
+sound around it masked, so a dot is a bout and adding it adds just that bout.
+
 Below the list, the bird's current reference (the clips it is scored against now), to look at and
 listen to; on the map, stars show where those clips land (from their Perch embeddings, kept next to
 them by refclips; clips without them can be embedded from here). They cannot be picked.
@@ -367,8 +370,24 @@ class ClipChooser(QDialog):
         self.map_lay = QVBoxLayout(self.map_box)
         self.map_lay.setContentsMargins(0, 0, 0, 0)
         self.map = None
+        self.map_kind = QComboBox()
+        self.map_kind.addItem("5 s windows (sound map)", "windows")
+        self.map_kind.addItem("song bouts (bout map)", "bouts")
+        self.map_kind.setToolTip("Sound map: the bird's analysed 5 s windows, cut at fixed times. Bout map: its "
+                                 "song bouts, one dot each, heard from their start with the sound around them "
+                                 "masked (built on request: it needs a Perch run).")
+        self.map_kind.currentIndexChanged.connect(lambda _=0: self.load_map())
+        mk = QHBoxLayout()
+        mk.addWidget(QLabel("Map:"))
+        mk.addWidget(self.map_kind)
+        mk.addStretch()
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.addLayout(mk)
+        ll.addWidget(self.map_box, 1)
         split = QSplitter(Qt.Horizontal)
-        split.addWidget(self.map_box)
+        split.addWidget(left)
         split.addWidget(rsplit)
         split.setSizes([760, 640])
         lay = QVBoxLayout(self)
@@ -569,25 +588,33 @@ class ClipChooser(QDialog):
             if w:
                 w.deleteLater()
         self.map = None
-        from chirpwatcher import embedmap
+        from chirpwatcher import boutmap, embedmap
+        bouts = self.map_kind.currentData() == "bouts"
+        mod = boutmap if bouts else embedmap
         m = None
         err = ""
-        if embedmap.map_path(self.cfg).exists():
+        if mod.map_path(self.cfg).exists():
             try:
                 con = sqlite3.connect(f"file:{self.cfg.db_path.as_posix()}?mode=ro", uri=True, timeout=30)
                 try:
-                    m = embedmap.load(self.cfg, type("S", (), {"con": con})())
+                    m = mod.load(self.cfg, type("S", (), {"con": con})())
                 finally:
                     con.close()
             except Exception as e:  # noqa: BLE001
                 err = f"{type(e).__name__}: {e}"
         if m is None or not len(m):
-            msg = QLabel("<b>No sound map yet.</b><br>It places this bird's analysed 5 s windows by similarity "
-                         "(song, each call type and noise form islands), so you can pick song windows from it. "
-                         "It is built with the overview report once there are enough analysed windows, or now:"
-                         + (f"<br><span style='color:#c0392b'>{err}</span>" if err else ""))
+            what = ("<b>No bout map yet.</b><br>It places this bird's song bouts by similarity, one dot per bout. "
+                    "Each bout is heard by Perch from its start, with the sound around it (calls, noise) masked, "
+                    "so similar songs land together however they fell in the recording's 5 s windows, and a dot "
+                    "you add is just that bout. Building it runs Perch on a sample of the bouts (map.bout_max_points; "
+                    "about 1-3 inputs per bout: minutes on a GPU, longer on a CPU); later builds embed only new bouts."
+                    if bouts else
+                    "<b>No sound map yet.</b><br>It places this bird's analysed 5 s windows by similarity "
+                    "(song, each call type and noise form islands), so you can pick song windows from it. "
+                    "It is built with the overview report once there are enough analysed windows, or now:")
+            msg = QLabel(what + (f"<br><span style='color:#c0392b'>{err}</span>" if err else ""))
             msg.setWordWrap(True)
-            b = QPushButton("Build sound map")
+            b = QPushButton("Build bout map" if bouts else "Build sound map")
             b.clicked.connect(self.build_map)
             r = QPushButton("Reload")
             r.clicked.connect(self.load_map)
@@ -609,10 +636,10 @@ class ClipChooser(QDialog):
     def build_map(self):
         cmds = self.page.win.commands
         cmds.finished.connect(self._map_built)
-        cmds.run(["map"], bird=self.bird)
+        cmds.run(["bout-map"] if self.map_kind.currentData() == "bouts" else ["map"], bird=self.bird)
 
     def _map_built(self, cmd: str, code: int):
-        if cmd == "map":
+        if cmd in ("map", "bout-map"):
             try:
                 self.page.win.commands.finished.disconnect(self._map_built)
             except TypeError:
@@ -796,7 +823,7 @@ class ClipChooser(QDialog):
     def _ref_map(self):
         if self.map is None:
             return
-        if not self.ref_show_map.isChecked() or not self.ref_emb:
+        if not self.ref_show_map.isChecked() or not self.ref_files or (not self.ref_emb and not self.map.bouts):
             self.map.show_refs({})
             return
         from PyQt5.QtWidgets import QApplication
@@ -1013,7 +1040,11 @@ class MapPanel(QWidget):
         from scipy.spatial import cKDTree
         self._kdtree = cKDTree
         self.dlg, self.m = dlg, m.reset_index(drop=True)
-        self.win = float(m.attrs.get("meta", {}).get("window", 5.0))
+        self.meta = m.attrs.get("meta", {})
+        self.bouts = self.meta.get("kind") == "bouts"  # the bout map: a dot is a song bout (start-end)
+        self.win = float(self.meta.get("window", 5.0))
+        self.ends = (self.m["end"] if self.bouts else self.m["start"] + self.win).to_numpy(np.float64)
+        self.noun = "bouts" if self.bouts else "windows"
         self.xy = self.m[["x", "y"]].to_numpy(np.float64)
         from chirpwatcher.gui import theme
         self.mc = theme.mpl_colors()
@@ -1027,7 +1058,7 @@ class MapPanel(QWidget):
         self.ax.set_yticks([])
         self.toolbar = NavigationToolbar2QT(self.canvas, self)
         self.colour = QComboBox()
-        self.colour.addItems(["song score", "cluster", "day", "bird-sound score"])
+        self.colour.addItems(["song score", "cluster", "day", "bout length" if self.bouts else "bird-sound score"])
         self.colour.currentIndexChanged.connect(self.draw)
         self.n_add = QSpinBox()
         self.n_add.setRange(1, 500)
@@ -1038,7 +1069,8 @@ class MapPanel(QWidget):
         thr = dlg.cfg["song"].get("threshold") or 0.5
         for c in cl:
             g = self.m[self.m["cluster"] == c]
-            self.cluster.addItem(f"cluster {c + 1}: {len(g)} windows, {100 * (g['score'] >= thr).mean():.0f}% song", c)
+            self.cluster.addItem(f"cluster {c + 1}: {len(g)} {self.noun}" + ("" if self.bouts else
+                                 f", {100 * (g['score'] >= thr).mean():.0f}% song"), c)
         self.add_as = QComboBox()
         self.add_as.addItems(["as 5 s windows", "as their song bouts"])
         self.add_as.setToolTip("What a lasso or a cluster adds to the list: the map's 5 s windows, or the song "
@@ -1054,6 +1086,7 @@ class MapPanel(QWidget):
         top.addWidget(self.cluster, 1)
         top.addWidget(b)
         top.addWidget(self.add_as)
+        self.add_as.setVisible(not self.bouts)
         self.info = QLabel(HELP)
         self.info.setWordWrap(True)
         self.prev_txt = QLabel(" ")
@@ -1105,6 +1138,11 @@ class MapPanel(QWidget):
             for k, g in m[m["cluster"] >= 0].groupby("cluster"):
                 self.labels.append(self.ax.annotate(str(k + 1), (g["x"].median(), g["y"].median()), fontsize=10,
                                                     weight="bold", ha="center", va="center", color=self.mc["edge"]))
+        elif mode == "bout length":
+            d = self.ends - m["start"].to_numpy()
+            self.sc.set_cmap("viridis")
+            self.sc.set_array(d)
+            self.sc.set_clim(0, max(1.0, float(np.quantile(d, 0.95))))
         elif mode == "day":
             d = ((m["time"] - m["time"].min()).dt.total_seconds() / 86400).to_numpy()
             self.sc.set_cmap("viridis")
@@ -1117,7 +1155,8 @@ class MapPanel(QWidget):
             self.sc.set_array(m[col].fillna(0).to_numpy())
             self.sc.set_clim(0, 1)
         self.info.setText({"day": "Colour: dark = first days, yellow = last days.",
-                           "cluster": "Colour: clusters (islands found automatically), numbered by size."}
+                           "cluster": "Colour: clusters (islands found automatically), numbered by size.",
+                           "bout length": "Colour: bout length, dark = short, yellow = long."}
                           .get(mode, "Colour: grey = 0, red = 1.") + " " + (REF_HELP if self.refs else "") + HELP)
         self.mark()
 
@@ -1131,8 +1170,8 @@ class MapPanel(QWidget):
             sp = getattr(r, "span", None)
             if sp is not None:
                 spans.setdefault(sp[0], []).append(sp[1:])
-        k = [any(s < b - 1e-3 and s + self.win > a + 1e-3 for a, b in spans.get(p, ()))
-             for p, s in zip(self.m["path"], self.m["start"])]
+        k = [any(s < b - 1e-3 and e > a + 1e-3 for a, b in spans.get(p, ()))
+             for p, s, e in zip(self.m["path"], self.m["start"], self.ends)]
         sel = self.m[np.array(k, bool)] if len(k) else self.m.iloc[:0]
         if len(sel):
             self.marked = self.ax.scatter(sel["x"], sel["y"], s=30, facecolors="none", edgecolors=self.mc["edge"],
@@ -1147,6 +1186,8 @@ class MapPanel(QWidget):
         cfg = self.dlg.cfg
         w = float(cfg["perch"]["window_seconds"])
         exact = {(p, round(float(s), 2)): i for i, (p, s) in enumerate(zip(self.m["path"], self.m["start"]))}
+        if self.bouts:
+            return self._ref_places_bouts(files, embs, sources, by_stem, exact)
         out: dict[Path, np.ndarray] = {}
         for f in files:
             f = Path(f)
@@ -1176,6 +1217,35 @@ class MapPanel(QWidget):
                     continue
                 xy[need] = refclips.place(self.xy[idx], E[idx], e[need])
             out[f] = xy
+        return out
+
+    def _ref_places_bouts(self, files, embs, sources, by_stem, exact) -> dict[Path, np.ndarray]:
+        """On the bout map a reference clip is one star: on the bout it was cut as, else among the
+        bouts most like it (the mean of its windows' embeddings)."""
+        from chirpwatcher import boutmap
+        from chirpwatcher.song import _unit
+        out: dict[Path, np.ndarray] = {}
+        for f in files:
+            f = Path(f)
+            src = refclips.source_of(f, sources.get(f.parent, {}), by_stem)
+            j = None if src is None else exact.get((src[0], round(src[1], 2)))
+            if j is not None:
+                try:
+                    d = float(audio.info(f)["duration"])
+                except Exception:  # noqa: BLE001
+                    d = -1.0
+                if abs(d - (self.ends[j] - float(self.m["start"].iloc[j]))) < 0.05:
+                    out[f] = self.xy[j:j + 1].astype(np.float32)
+                    continue
+            e = embs.get(f)
+            if e is None or not len(e):
+                continue
+            if self._memb is None:
+                ok, E = boutmap.embeddings_of(self.dlg.cfg, self.m)
+                self._memb = (np.flatnonzero(ok), E)
+            idx, E = self._memb
+            if len(idx):
+                out[f] = refclips.place(self.xy[idx], E[idx], _unit(_unit(e).mean(0, keepdims=True)))
         return out
 
     def show_refs(self, refs: dict):
@@ -1217,6 +1287,13 @@ class MapPanel(QWidget):
 
     def _clip(self, i: int) -> Clip:
         r = self.m.iloc[i]
+        if self.bouts:
+            on, off = float(r["start"]), float(self.ends[i])
+            return Clip(r["path"], on, off - on,
+                        f"{r['time']:%Y-%m-%d %H:%M:%S} · song bout {on:.2f}-{off:.2f} s ({off - on:.1f} s) · "
+                        f"score {r['score']:.2f} · "
+                        f"{'cluster ' + str(r['cluster'] + 1) if r['cluster'] >= 0 else 'no cluster'} · "
+                        f"{Path(r['path']).name}", float(r["score"]))
         return Clip(r["path"], float(r["start"]), self.win,
                     f"{r['time']:%Y-%m-%d %H:%M:%S} · song {r['score']:.2f} · "
                     f"{'cluster ' + str(r['cluster'] + 1) if r['cluster'] >= 0 else 'no cluster'} · "
@@ -1228,7 +1305,8 @@ class MapPanel(QWidget):
             return
         c = self._clip(i)
         try:
-            self.prev.setPixmap(spectrogram_pixmap(c.path, c.start, c.start + c.dur, pps=80, height=110))
+            self.prev.pps = int(max(20, min(80, 720 / max(c.dur, 0.1))))  # a long bout: narrower, not wider
+            self.prev.setPixmap(spectrogram_pixmap(c.path, c.start, c.start + c.dur, pps=self.prev.pps, height=110))
             self.prev.set_pos(None)
             self.prev.set_sel(None)
             self.prev_txt.setText(c.label)
@@ -1260,11 +1338,11 @@ class MapPanel(QWidget):
             idx = idx[np.argsort(self.m["time"].to_numpy()[idx], kind="stable")]
             idx = idx[np.unique(np.linspace(0, len(idx) - 1, n).round().astype(int))]
         clips = [self._clip(int(i)) for i in idx]
-        if self.add_as.currentIndex() == 1:
+        if self.add_as.currentIndex() == 1 and not self.bouts:
             bouts, none = self.dlg.bout_clips(clips)
             added = self.dlg.add(bouts)
             self.info.setText(f"{added} song bouts added to the list from {len(idx)} windows ({len(bouts) - added} "
                               f"were in it already; windows without a song bout: {none}).")
             return
         added = self.dlg.add(clips)
-        self.info.setText(f"{added} windows added to the list ({len(idx) - added} were in it already).")
+        self.info.setText(f"{added} {self.noun} added to the list ({len(idx) - added} were in it already).")

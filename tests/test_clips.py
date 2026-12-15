@@ -294,3 +294,51 @@ def test_the_window_can_be_maximized(app, tmp_path):
         assert dlg.windowFlags() & Qt.WindowMaximizeButtonHint and dlg.windowFlags() & Qt.WindowMinimizeButtonHint
     finally:
         dlg.close()
+
+
+def test_the_bout_map_in_the_chooser(app, tmp_path, monkeypatch):
+    from test_boutmap import SpectrumModel, song_store
+
+    from chirpwatcher import boutmap
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.Ok)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    cfg, store = song_store(tmp_path)
+    boutmap.build(cfg, store, SpectrumModel(), progress=lambda *_: None)
+    store.close()
+
+    class RefPage(Page):
+        def use_reference_folder(self, folder, saved):
+            if str(folder) not in self.f_ref.v:
+                self.f_ref.v.append(str(folder))
+
+    dlg = clips.ClipChooser(RefPage(), cfg, "ZF1")
+    try:
+        assert dlg.map is None  # the sound map first: none built here (the bout map is)
+        dlg.map_kind.setCurrentIndex(1)
+        mp = dlg.map
+        assert mp is not None and mp.bouts and len(mp.m) == 60 and not mp.add_as.isVisibleTo(dlg)
+        assert "bout length" in [mp.colour.itemText(i) for i in range(mp.colour.count())]
+        mp.colour.setCurrentText("bout length")
+
+        c = mp._clip(0)
+        r = mp.m.iloc[0]
+        assert (c.path, c.start, round(c.dur, 2)) == (r["path"], r["start"], round(r["end"] - r["start"], 2))
+        assert "song bout" in c.label
+        song = np.flatnonzero((mp.m["score"] > 0.5).to_numpy())
+        mp.n_add.setValue(3)
+        mp.add_rows(song)
+        assert len(dlg.rows) == 3 and "3 bouts added" in mp.info.text()
+        assert len(mp.marked.get_offsets()) == 3  # each bout circles its own dot
+
+        # saved as the reference: a star right on its dot, no Perch needed
+        for row in dlg.rows[1:]:
+            row.cb.setChecked(False)
+        dlg.save_reference()
+        f = next((cfg.output_dir / "song_reference").glob("*.wav"))
+        j = int(np.flatnonzero((mp.m["path"] == dlg.rows[0].clip.path).to_numpy())[0])
+        assert np.allclose(mp.refs[f], mp.xy[j:j + 1])
+
+        dlg.map_kind.setCurrentIndex(0)  # back: no sound map built in this test
+        assert dlg.map is None
+    finally:
+        dlg.close()

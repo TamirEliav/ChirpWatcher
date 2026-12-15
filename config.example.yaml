@@ -170,3 +170,5 @@ map:                           # sound map: 5 s windows placed by similarity (UM
   rebuild_growth: 0.25         # rebuild when the windows with sound grew by this fraction
   n_neighbors: 15              # UMAP: larger = more global structure
   min_dist: 0.1                # UMAP: smaller = tighter islands
+  bout_max_points: 3000        # bout map (built on request, needs Perch): song bouts on it, spread over the days
+  bout_embedding: mean         # bout map: mean of a bout's 5 s inputs, or first (just the start of the song)
